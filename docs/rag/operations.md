@@ -171,3 +171,14 @@ Reindex stale files after enabling or disabling OCR. Pages with missing or visib
 corrupted native text are eligible for OCR, up to 64 pages with a 20-second limit per
 page inside the overall deadline. The stored region, page hash and confidence identify
 the recovered text. Check numerical values against the original scan.
+
+To verify a local OCR installation from the development checkout, run
+`python scripts/smoke_ocr.py`. For a portable installation, pass
+`--tesseract PATH` and `--tessdata DIR`. The data directory must contain
+`eng.traineddata` and `configs/tsv`.
+
+The check creates an image-only PDF and a temporary library. It verifies the
+disabled path, imports the file with OCR, reopens the catalog and searches
+for the measured value. It compares the citation coordinates with the
+original text position. It uses real Tesseract and constant test vectors,
+so no inference server is required.
