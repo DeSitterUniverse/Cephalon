@@ -2,12 +2,13 @@
 
 import csv
 import io
+import json
 import re
 import time
 
 from .. import storage
 from ..schemas import SourceChunk
-from . import document_scope, evidence_spans
+from . import document_scope, evidence_spans, pdf_parser
 from .evidence_ledger import EVIDENCE_NEED_PATTERNS, LEDGER_STOPWORDS, REFERENCE_ONLY_RE
 
 
@@ -52,12 +53,31 @@ def _passages(conn, document: dict, *, gaps: list[str] | None = None, after: int
         extra = [after, *(f"%{term}%" for term in terms)]
         limit = FOLLOWUP_LIMIT
     return storage.fetchall(
-        conn, f"""SELECT c.id, c.text, c.page_number, c.block_type, c.section_heading, c.chunk_index
+        conn, f"""SELECT c.id, c.text, c.page_number, c.page_end, c.bounding_box,
+                         c.block_type, c.section_heading, c.chunk_index
                   FROM chunks AS c JOIN documents ON documents.id = c.doc_id
-                  WHERE c.doc_id = ? AND documents.content_hash = ? AND {predicate} {where}
+                  WHERE c.doc_id = ? AND documents.content_hash = ?
+                    AND documents.active_generation IS ? AND {predicate} {where}
                   ORDER BY c.chunk_index, c.id LIMIT ?""",
-        (document["id"], document["content_hash"], *args, *extra, limit),
+        (document["id"], document["content_hash"], document["active_generation"], *args, *extra, limit),
     )
+
+
+def _page_region(row) -> tuple[float, float, float, float] | None:
+    """A chunk spanning multiple pages has no single reliable rectangle."""
+    page = row["page_number"]
+    if not row["bounding_box"] or not page or page < 1 or row["page_end"] not in (None, page):
+        return None
+    try:
+        box = json.loads(row["bounding_box"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(box, list) or len(box) != 4 or any(type(v) not in (int, float) for v in box):
+        return None
+    left, top, right, bottom = box
+    if 0 <= left < right <= pdf_parser.MAX_PAGE_POINTS and 0 <= top < bottom <= pdf_parser.MAX_PAGE_POINTS:
+        return left, top, right, bottom
+    return None
 
 
 def _focus(question: str) -> set[str]:
@@ -149,7 +169,9 @@ def review_document(conn, document: dict, position: int, question: str) -> dict:
                     rank=rank, source_id=f"S{rank}", doc_id=document["id"], doc_name=name,
                     document_version=document["content_hash"], chunk_id=row["id"], score=0,
                     snippet=excerpt, evidence_text=excerpt, source_kind="text",
-                    page_number=row["page_number"], section_heading=row["section_heading"],
+                    page_number=row["page_number"], page_end=row["page_end"], bounding_box=_page_region(row),
+                    provenance={"index_generation": document["active_generation"]},
+                    section_heading=row["section_heading"],
                     block_type=row["block_type"], retrieval_round=retrieval_round,
                 )
             evidence.append(sources[key])
@@ -163,6 +185,7 @@ def review_document(conn, document: dict, position: int, question: str) -> dict:
         cell["evidence"] = [source.model_dump(exclude_none=True, exclude_defaults=True) for source in cell["evidence"]]
     return {
         "doc_id": document["id"], "doc_name": name, "document_version": document["content_hash"],
+        "index_generation": document["active_generation"],
         "cells": cells, "followup": followup, "initial_candidates": len(initial),
     }
 

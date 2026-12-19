@@ -14,6 +14,7 @@ from typing import Any
 
 from .. import storage
 from . import document_scope
+from .table_models import EXPLICIT_UNIT_REQUEST, canonical_unit, measurement_pattern
 
 
 ALLOWED_OPERATIONS = {
@@ -337,7 +338,7 @@ def _best_column(columns: list[Any], prompt_terms: set[str]) -> tuple[int | None
 
 
 def _target_unit(prompt: str) -> str | None:
-    match = re.search(r"\bexpressed\s+in\s+([A-Za-zµμ%]+|percent)\b", prompt)
+    match = EXPLICIT_UNIT_REQUEST.search(prompt)
     if not match:
         return "%" if re.search(r"\bpercent(?:age)?\b", prompt, re.IGNORECASE) else None
     value = match.group(1)
@@ -358,14 +359,10 @@ def _unit_match_count(conn, table_id: str, unit: str | None) -> int:
 
 
 def _cell_has_unit(raw: str, stored: str | None, target: str) -> bool:
-    if stored == target or (len(target) > 1 and stored and stored.casefold() == target.casefold()):
-        return True
-    number = r"[-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
-    uncertainty = rf"(?:\s*(?:±|\+/-)\s*{number})?"
-    if target == "%":
-        return re.search(rf"{number}{uncertainty}\s*%", raw) is not None
-    flags = 0 if len(target) == 1 else re.IGNORECASE
-    return re.search(rf"{number}{uncertainty}\s*{re.escape(target)}(?![A-Za-zµμ])", raw, flags) is not None
+    return (
+        canonical_unit(stored or "") == canonical_unit(target)
+        or measurement_pattern(target).search(raw) is not None
+    )
 
 
 def _terms(value: str) -> set[str]:

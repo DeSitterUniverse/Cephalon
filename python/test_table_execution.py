@@ -9,16 +9,15 @@ from cephalon_core import storage
 from cephalon_core.config import Settings
 from cephalon_core.services.evidence_ledger import build_evidence_ledger
 from cephalon_core.services.generation import _deterministic_unit_answer
-from cephalon_core.services import evaluation, support
+from cephalon_core.services import evaluation, evidence_ledger, support, table_planning, table_retrieval
 from cephalon_core.services.table_ingestion import persistence_rows
-from cephalon_core.services.table_models import build_table
+from cephalon_core.services.table_models import build_table, type_value
 from cephalon_core.services.table_planning import (
     TableFilter,
     TablePlan,
     UnsafeTablePlan,
     plan_table_query,
 )
-from cephalon_core.services import table_retrieval
 from cephalon_core.services.table_retrieval import (
     TableExecutionError,
     _sources_for_execution,
@@ -324,6 +323,36 @@ def test_requested_unit_candidates_preserve_central_values_and_case():
         "40 percent", "12.5%"
     ]
     assert requested_unit_values("What is expressed in M?", "The limit was 0. 02 M.") == ["0.02 M"]
+
+
+@pytest.mark.parametrize(("wrong", "unit"), [("mV", "MV"), ("MW", "mW"), ("GB", "Gb"), ("m/s", "m"), ("cm2", "cm")])
+def test_plan_execute_and_raw_lookup_require_the_same_complete_unit(wrong, unit):
+    raw = f"7 {wrong}"
+    cell = {"unit": wrong, "normalized_value": "7", "raw_value": raw}
+    assert not table_planning._cell_has_unit(raw, wrong, unit)
+    assert not table_retrieval._unit_values(cell, unit)
+    assert requested_unit_values(f"Value expressed in {unit}?", raw) == []
+    assert not evidence_ledger._contains_unit(unit, raw)
+    assert table_planning._cell_has_unit(raw, wrong, wrong)
+    assert table_retrieval._unit_values(cell, wrong) == [("7", None)]
+
+
+@pytest.mark.parametrize("unit", ["m/s", "cm2", "mm^2", "°C", "%"])
+def test_requested_compound_unit_is_preserved_in_planning_and_verification(unit):
+    prompt = f"Value expressed in {unit}?"
+    raw = f"−1.2e−3 {unit}"
+    assert table_planning._target_unit(prompt) == unit
+    assert evidence_ledger.UNIT_REQUEST.findall(prompt) == [unit]
+    assert evidence_ledger._contains_unit(unit, raw)
+    assert requested_unit_values(prompt, raw) == [raw]
+    assert type_value(raw).normalized_value == "-0.0012"
+
+
+def test_unit_lookup_preserves_quotes_and_recognizes_both_micro_signs():
+    raw = "Noise was 1.4 ± 0.1 µV, with a 2 MV reference."
+    assert table_planning._cell_has_unit(raw, None, "μV")
+    assert table_retrieval._unit_values({"raw_value": raw}, "μV") == [("1.4", "1.4 ± 0.1 µV")]
+    assert requested_unit_values("Value expressed in μV?", raw) == ["1.4 ± 0.1 µV"]
 
 
 def test_named_document_unit_fallback_is_bounded_repeatable_and_provenance_preserving():

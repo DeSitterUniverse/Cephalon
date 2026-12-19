@@ -706,6 +706,13 @@ def run_migrations(conn: sqlite3.Connection, settings: Settings) -> None:
         """)
         mark_migration(conn, "031_pending_reviews")
 
+    if not migration_applied(conn, "032_review_generations"):
+        # A NULL generation is a valid snapshot of a legacy index. Pre-upgrade
+        # reviews never recorded one, so keep their selections and require a
+        # refresh before showing excerpts, even if the file bytes still match.
+        add_column_if_missing(conn, "review_documents", "index_generation", "TEXT DEFAULT 'unverified'")
+        mark_migration(conn, "032_review_generations")
+
     execute(
         conn,
         "INSERT OR IGNORE INTO documents (id, path, display_name, content_hash, chunk_count, status, type) VALUES (?, ?, ?, ?, ?, ?, ?)",

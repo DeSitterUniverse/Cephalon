@@ -91,6 +91,8 @@ The backend checks the local GGUF checksum and manifest before starting the embe
 
 ## Reindex and degraded behavior
 
+When upgrading an existing Q8 library, use **Settings → Reindex stale** to rebuild documents affected by the new chunking profile or table parser. Wait for indexing to finish, then choose **Resume** on paused collection reviews. Older reviews keep their selected files and question. Cephalon hides any excerpt it cannot match to the current index generation, even when the underlying file is unchanged.
+
 After setup, restart Cephalon and run **Reindex all documents**. The new LanceDB table is `vectors_embeddinggemma2_text_270m_q8_0_768`; earlier BF16 and other model vectors remain in separate tables and are never mixed into it. The vector-space fingerprint records Q8_0, the GGUF hash/revision, runtime build, prompts, pooling, and normalization. Migration 025 marks incompatible documents stale and removes incompatible conversation retrieval memories while preserving saved messages and conversations. Reindex preserves the old document on a failed replacement. Check `/reindex/progress`, `/observability/index-health`, and `/models/status` before treating the index as current.
 
 Changing the chat model or reranker leaves an existing EmbeddingGemma 2 Q8 index usable without reindexing. If Jina is unavailable, dense plus FTS5 retrieval continues with explicit degraded status and no reranker score. If EmbeddingGemma 2 is unavailable, keyword search over the existing index still works. Chat generation can run independently.

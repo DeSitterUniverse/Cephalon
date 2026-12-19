@@ -14,6 +14,7 @@ from typing import Any
 from .. import storage
 from ..schemas import SourceChunk
 from . import document_scope
+from .table_models import EXPLICIT_UNIT_REQUEST, canonical_unit, measurement_pattern
 from .table_planning import (
     PlanDecision,
     TableFilter,
@@ -42,26 +43,16 @@ class TableExecutionError(ValueError):
 
 def requested_unit_values(prompt: str, text: str) -> list[str]:
     """Extract bounded explicit number-unit spans without choosing among them."""
-    unit_match = re.search(r"\bexpressed\s+in\s+([A-Za-zµμ%]+|percent)\b", prompt)
+    unit_match = EXPLICIT_UNIT_REQUEST.search(prompt)
     if not unit_match:
         return []
-    requested = unit_match.group(1)
-    requested = "%" if requested.casefold() == "percent" else requested
-    number = r"[−+\-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?"
-    uncertainty = rf"(?:\s*(?:±|\+/-)\s*{number})?"
-    if requested == "%":
-        suffix = r"(?:%|percent(?:age)?)"
-        flags = re.IGNORECASE
-    else:
-        suffix = rf"{re.escape(requested)}(?![A-Za-zµμ])"
-        # SI prefixes retain their case even in multi-letter symbols (mV vs MV).
-        flags = 0
+    pattern = measurement_pattern(unit_match.group(1))
     # PDF text layers often insert spaces around a decimal point (``0. 02``).
     # Removing only digit-adjacent spacing is deterministic and does not join
     # unrelated tokens or alter source storage.
     scan_text = re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", text)
     values = []
-    for match in re.finditer(rf"{number}{uncertainty}\s*{suffix}", scan_text, flags):
+    for match in pattern.finditer(scan_text):
         value = " ".join(match.group(0).split())
         if value not in values:
             values.append(value)
@@ -87,7 +78,7 @@ def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], di
     }
     if not getattr(app_state.settings, "table_execution", True):
         return [], _document_scan_trace("disabled", "feature_disabled", started, bounds)
-    if not re.search(r"\bexpressed\s+in\s+([A-Za-zµμ%]+|percent)\b", prompt):
+    if not EXPLICIT_UNIT_REQUEST.search(prompt):
         return [], _document_scan_trace("skipped", "no_requested_unit", started, bounds)
     document = resolve_named_document(app_state.sqlite, prompt)
     if document is None:
@@ -1024,19 +1015,15 @@ def _unit_values(cell: dict[str, Any], target: str | None) -> list[tuple[str, st
     if not target:
         return []
     stored = cell.get("unit")
-    if stored == target or (len(target) > 1 and stored and stored.casefold() == target.casefold()):
+    if canonical_unit(stored or "") == canonical_unit(target):
         normalized = cell.get("normalized_value")
         if normalized is not None:
             return [(normalized, None)]
     raw = cell.get("raw_value") or ""
-    number = r"[-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
-    flags = 0 if len(target) == 1 else re.IGNORECASE
-    uncertainty = rf"(?:\s*(?:±|\+/-)\s*{number})?"
-    suffix = "%" if target == "%" else rf"{re.escape(target)}(?![A-Za-zµμ])"
     values = []
-    for match in re.finditer(rf"({number}){uncertainty}\s*{suffix}", raw, flags):
+    for match in measurement_pattern(target).finditer(raw):
         try:
-            normalized = _decimal_text(Decimal(match.group(1).replace(",", "")))
+            normalized = _decimal_text(Decimal(match.group(1).replace(",", "").replace("−", "-")))
         except InvalidOperation:
             continue
         values.append((normalized, match.group(0)))

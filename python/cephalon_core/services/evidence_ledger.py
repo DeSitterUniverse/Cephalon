@@ -17,6 +17,7 @@ from typing import Any
 from unicodedata import normalize
 
 from ..schemas import SourceChunk
+from .table_models import UNIT_SYMBOL, measurement_pattern
 
 
 MAX_REQUIREMENTS = 8
@@ -72,7 +73,7 @@ QUALIFIED_ID = re.compile(r"\b(?:run|trial|lot|sample|batch|group)\s+([A-Z])\b",
 QUALIFIERS = re.compile(
     r"\b(?:oldest|youngest|highest|lowest|maximum|minimum|earliest|latest|median|mean|average)\b", re.IGNORECASE,
 )
-UNIT_REQUEST = re.compile(r"\b(?:expressed|measured|given|reported)\s+in\s+([A-Za-zµμ°]+|%)", re.IGNORECASE)
+UNIT_REQUEST = re.compile(rf"\b(?:expressed|measured|given|reported)\s+in\s+({UNIT_SYMBOL})", re.IGNORECASE)
 NUMBER_WITH_UNIT_RE = re.compile(r"(?<!\w)(-?\d+(?:\.\d+)?)\s*(%|[a-zA-Zµμ°]+)?")
 NEGATION_RE = re.compile(r"\b(?:no|not|never|neither|without|failed to|did not|does not)\b", re.IGNORECASE)
 QUOTED_TARGET_RE = re.compile(
@@ -567,10 +568,7 @@ def _fact_terms(text: str) -> set[str]:
 
 
 def _contains_unit(unit: str, evidence: str) -> bool:
-    if unit.casefold() in {"%", "percent"}:
-        return bool(re.search(r"[\d.]\s*(?:%|percent(?:age)?\b)", evidence, re.IGNORECASE))
-    symbol = re.escape(unit.replace("μ", "µ"))
-    return bool(re.search(rf"[\d.]\s*{symbol}(?!\w)", evidence.replace("μ", "µ")))
+    return measurement_pattern(unit).search(evidence) is not None
 
 
 def _factual_lines(evidence: str) -> str:
