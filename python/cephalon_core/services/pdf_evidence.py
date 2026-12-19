@@ -12,6 +12,7 @@ from .. import storage
 from ..schemas import SourceChunk
 from . import document_scope, evidence_ledger as ledger
 from . import section_overview
+from .table_retrieval import MAX_REQUESTED_UNIT_CANDIDATES, unit_passages
 
 
 MAX_DOCUMENTS = 4
@@ -112,6 +113,60 @@ def _best_passage(rows, terms: set[str], requirement: dict, anchors: list[Source
     return best
 
 
+def _page_source(anchor: SourceChunk, row, start: int, text: str, *, rank: int, source_id: int) -> SourceChunk:
+    number = row["page_number"]
+    return SourceChunk(
+        rank=rank, source_id=f"S{source_id}",
+        doc_id=anchor.doc_id, doc_name=anchor.doc_name, document_version=anchor.document_version,
+        chunk_id=f"{anchor.doc_id}:page:{number}", source_kind="page_text", block_type="page_text",
+        page_number=number, page_end=number, score=0, snippet=text[:500], evidence_text=text,
+        provenance={"document_path": row["path"], "index_generation": anchor.provenance["index_generation"],
+                    "page_start": start},
+    )
+
+
+def _reading_key(value: str) -> str:
+    # Keep case, sign and uncertainty. The two micro characters denote the same prefix.
+    return "".join(value.split()).replace("μ", "µ").replace("−", "-")
+
+
+def extra_measurements(
+    conn, prompt: str, anchor: SourceChunk, known: list[str], *, next_id: int, slots: int,
+    unsafe: Callable[[str], bool],
+) -> list[SourceChunk]:
+    """Recover additional readings from a single, already scoped PDF."""
+    remaining = MAX_REQUESTED_UNIT_CANDIDATES - len(known)
+    if not conn or not anchor.document_version or not anchor.provenance.get("index_generation"):
+        return []
+    if remaining <= 0 or slots <= 0:
+        return []
+    seen = {_reading_key(v) for v in known}
+    output = []
+    for row in _pages(conn, anchor):
+        text = row["text"]
+        if unsafe(text):
+            continue
+        if reference := REFERENCES.search(text):
+            text = text[:reference.start() + 1].rstrip()
+        for start, passage, values in unit_passages(prompt, text, set(), max_end=MAX_PAGE_CHARS):
+            added = []
+            for value in values:
+                key = _reading_key(value)
+                if key not in seen and len(added) < remaining:
+                    added.append(value)
+                    seen.add(key)
+            if not added:
+                continue
+            index = next_id + len(output)
+            source = _page_source(anchor, row, start, passage, rank=index, source_id=index)
+            source.provenance["requested_unit_candidates"] = added
+            output.append(source)
+            remaining -= len(added)
+            if not remaining or len(output) == slots:
+                return output
+    return output
+
+
 def supplements(
     conn, prompt: str, sources: list[SourceChunk], requirements: list[dict], *, next_id: int,
     unsafe: Callable[[str], bool],
@@ -146,14 +201,8 @@ def supplements(
         if not match:
             continue
         row, start, text = match
-        number = row["page_number"]
-        output.append(SourceChunk(
-            rank=next_rank + len(output), source_id=f"S{next_id + len(output)}",
-            doc_id=anchor.doc_id, doc_name=anchor.doc_name, document_version=anchor.document_version,
-            chunk_id=f"{anchor.doc_id}:page:{number}", source_kind="page_text", block_type="page_text",
-            page_number=number, page_end=number, score=0, snippet=text[:500], evidence_text=text,
-            provenance={"document_path": row["path"], "index_generation": anchor.provenance["index_generation"],
-                        "page_start": start},
+        output.append(_page_source(
+            anchor, row, start, text, rank=next_rank + len(output), source_id=next_id + len(output),
         ))
     return output
 

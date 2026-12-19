@@ -167,14 +167,29 @@ def prepare(
             query_meta["grounding_required"] = True
     table = trace.get("table_execution") or {}
     unit_rows = _visible_unit_rows(prompt, eligible, table, requirements)
-    if table.get("requested_unit_candidates"):
+    next_id = 1 + max((int(s.source_id[1:]) for s in sources if re.fullmatch(r"S[1-9]\d*", s.source_id or "")), default=0)
+    scan = table.get("text_fallback") or {}
+    if (
+        settings.layout_evidence and eligible and len(requirements) == 1
+        and requirements[0].get("requested_unit") and requirements[0].get("resolved_doc_id")
+        and scan.get("document_id") == requirements[0]["resolved_doc_id"]
+        and (scan.get("status") == "executed" or scan.get("fallback_reason") == "requested_unit_not_found")
+        and not any(s.table_id or s.table_operation for s in eligible)
+    ):
+        additional = pdf_evidence.extra_measurements(
+            conn, prompt, eligible[0], [v for row in unit_rows for v in row["values"]],
+            next_id=next_id, slots=MAX_LEDGER_SOURCES - len(unit_rows), unsafe=_unsafe_page,
+        )
+        for page in additional:
+            unit_rows.append({"source_id": page.source_id, "values": page.provenance["requested_unit_candidates"]})
+        eligible.extend(additional)
+    if unit_rows or table.get("requested_unit_candidates"):
         table["requested_unit_candidates"] = unit_rows
         table["requested_unit_candidate_count"] = sum(len(row["values"]) for row in unit_rows)
     if unit_rows:
         used = {row["source_id"] for row in unit_rows}
         eligible = [s for s in eligible if s.source_id in used]
     elif settings.layout_evidence and eligible and len(eligible) < MAX_LEDGER_SOURCES:
-        next_id = 1 + max(int(s.source_id[1:]) for s in sources if re.fullmatch(r"S[1-9]\d*", s.source_id or ""))
         eligible.extend(pdf_evidence.supplements(
             conn, prompt, eligible, requirements, next_id=next_id, unsafe=_unsafe_page,
         )[:MAX_LEDGER_SOURCES - len(eligible)])

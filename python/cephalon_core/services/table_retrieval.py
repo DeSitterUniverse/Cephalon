@@ -64,25 +64,31 @@ def requested_unit_values(prompt: str, text: str) -> list[str]:
     return [value for _, _, value in _unit_matches(prompt, text)]
 
 
-def _unit_passages(prompt: str, text: str, seen: set[str]) -> Iterator[tuple[str, list[str]]]:
+def unit_passages(
+    prompt: str, text: str, seen: set[str], *, max_end: int | None = None,
+) -> Iterator[tuple[int, str, list[str]]]:
     """Cover unique readings with bounded continuous passages of published text."""
     limit = MAX_DOCUMENT_SOURCE_CHARACTERS
+    stop = len(text) if max_end is None else min(len(text), max_end)
     left = right = 0
     values = []
     for start, end, value in _unit_matches(prompt, text):
+        # A caller can include a lookahead character to verify the last unit.
+        if end > stop:
+            break
         if value in seen or end - start > limit:
             continue
         if end > right:
             if values:
-                yield text[left:right], values
+                yield left, text[left:right], values
             # Leave context on either side. Never crop a matched sign,
             # decimal or uncertainty to make the passage fit.
-            left = max(0, end - limit, min(start - limit // 3, len(text) - limit))
-            right = min(len(text), left + limit)
+            left = max(0, end - limit, min(start - limit // 3, stop - limit))
+            right = min(stop, left + limit)
             values = []
         values.append(value)
     if values:
-        yield text[left:right], values
+        yield left, text[left:right], values
 
 
 def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], dict[str, Any]]:
@@ -136,7 +142,7 @@ def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], di
                 "fallback", "document_scan_timeout", started, bounds,
                 document_id=document["id"], scanned_chunks=len(rows),
             )
-        for evidence, values in _unit_passages(prompt, row["text"], seen_values):
+        for _, evidence, values in unit_passages(prompt, row["text"], seen_values):
             values = values[:MAX_REQUESTED_UNIT_CANDIDATES - candidate_count]
             seen_values.update(values)
             candidate_count += len(values)
