@@ -8,7 +8,7 @@ import pytest
 from cephalon_core import storage
 from cephalon_core.config import Settings
 from cephalon_core.schemas import RagSettings, SourceChunk
-from cephalon_core.services import document_scope, evidence_spans, generation, pdf_evidence, retrieval
+from cephalon_core.services import document_scope, evidence_packing, evidence_spans, generation, pdf_evidence, retrieval
 
 
 QUESTION = 'What did "Quartz dynamics" report about sensor drift at low pressure?'
@@ -179,3 +179,20 @@ def test_section_overview_needs_actual_prose_in_the_requested_section(catalog, q
 def test_request_for_a_specific_fact_or_another_section_cannot_use_any_abstract(catalog, question):
     prompt = f'{question} Use "Quartz dynamics" as the target paper.'
     assert _pack(catalog, question=prompt)[2]["no_answer"]
+
+
+def test_reading_guide_points_to_a_complete_passage_without_removing_other_sources(catalog):
+    text = PASSAGE.replace("We measured", "We propose a drift model. We measured")
+    catalog.execute("UPDATE pdf_page_texts SET text=? WHERE page_number=1", (text,))
+    prompt = 'Compare the contribution and results in the paper "Quartz dynamics".'
+    context, sources, meta = _pack(catalog, question=prompt)
+    assert len(sources) == 2
+    assert '"start_with": "S2"' in context.splitlines()[0]
+    assert context.count("[[src:S2]]") == 1
+    assert sources[0].evidence_text in context and sources[1].evidence_text in context
+    ledger = meta["evidence_ledger"]
+    ledger["requirements"][0]["status"] = "conflicting"
+    assert "start_with" not in evidence_packing._checklist(ledger)
+    ledger["requirements"][0]["status"] = "sufficient"
+    ledger["comparison_matrix"][0]["cells"]["result"]["source_ids"] = ["S1"]
+    assert "start_with" not in evidence_packing._checklist(ledger)

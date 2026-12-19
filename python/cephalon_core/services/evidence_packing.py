@@ -75,11 +75,22 @@ def _checklist(ledger: dict) -> str:
     items = ledger.get("requirements") or []
     if not items or (len(items) == 1 and not items[0].get("named_document") and not ledger.get("conflicts")):
         return ""
+    # A source may mention the right paper and still cover only one part
+    # of a comparison. Point to a continuous reading only if the ledger
+    # assigns it every requested aspect of that paper. This hint is rebuilt
+    # after each budget cut. It grants neither a citation nor support credit.
+    pages = {e["source_id"] for e in ledger["evidence"] if e["source_kind"] == "page_text"}
+    comparisons = {entry["title"]: entry["cells"] for entry in ledger["comparison_matrix"]}
     rows = []
     for item in items:
         row = {"topic": item.get("requested_title") or item["text"], "status": item["status"]}
         if item.get("missing_needs"):
             row["unresolved"] = item["missing_needs"]
+        cells = comparisons.get(item.get("requested_title"))
+        if cells and item["status"] == "sufficient" and len(item["matched_document_ids"]) == 1:
+            complete = pages.intersection(*(cell["source_ids"] for cell in cells.values()))
+            if len(complete) == 1:
+                row["start_with"] = next(iter(complete))
         rows.append(row)
     return "Coverage hints (verify against the excerpts): " + _plain_data(json.dumps(rows, ensure_ascii=False))
 
