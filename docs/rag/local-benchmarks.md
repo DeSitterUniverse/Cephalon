@@ -5,6 +5,10 @@ Measured on 19 December 2026 on an actively used Windows workstation with a
 Use the timings to size future experiments. Cache state and scheduling varied
 between runs.
 
+The [full scientific PDF benchmark](scientific-benchmark.md) covers four
+complete Qwen runs on the rebuilt index. It separates document retrieval,
+page and passage citations, supported claims and correct refusals.
+
 ## End-to-end application check
 
 The default [Qwen3.5 4B Q5_K_M](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/tree/e87f176479d0855a907a41277aca2f8ee7a09523)

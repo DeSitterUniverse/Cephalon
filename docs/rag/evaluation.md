@@ -2,6 +2,8 @@
 
 The [December measurements](local-benchmarks.md) separate managed Qwen checks,
 generation on fixed excerpts, paired retrieval and synthetic vector search.
+See [the full Qwen evaluation](scientific-benchmark.md) for the rebuilt PDF
+index, complete answer schedule and citation failure analysis.
 
 ## Reading current reports
 
