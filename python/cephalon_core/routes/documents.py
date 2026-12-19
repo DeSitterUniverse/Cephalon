@@ -2,11 +2,11 @@ import asyncio
 import os
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from .. import storage
 from ..schemas import DocumentUpdateRequest, TagRequest
-from ..services import document_assets, document_scope, ingestion, retrieval
+from ..services import document_assets, document_scope, ingestion, parser_worker, pdf_preview, retrieval
 from ..validators import validate_document_id, validate_tag
 
 
@@ -40,6 +40,26 @@ def get_document(request: Request, doc_id: str):
     if not payload:
         raise HTTPException(status_code=404, detail="Document not found.")
     return payload
+
+
+@router.post("/documents/{doc_id}/page-preview", response_class=Response, responses={200: {"content": {"image/png": {}}}})
+def document_page_preview(request: Request, doc_id: str, body: pdf_preview.PagePreviewRequest):
+    """Render an authenticated citation using only the library's registered PDF path."""
+    doc_id = validate_document_id(doc_id)
+    try:
+        png, highlighted = pdf_preview.preview(request.app.state.sqlite, doc_id, body)
+    except pdf_preview.SourceChanged as exc:
+        raise HTTPException(status_code=409, detail="The cited PDF changed or is unavailable. Refresh the source.") from exc
+    except pdf_preview.PreviewBusy as exc:
+        raise HTTPException(status_code=429, detail="Page previews are busy. Retry shortly.") from exc
+    except parser_worker.ParserTimeout as exc:
+        raise HTTPException(status_code=504, detail="PDF preview timed out.") from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Unable to preview this PDF page or region.") from exc
+    return Response(png, media_type="image/png", headers={
+        "Cache-Control": "no-store", "X-Region-Highlighted": str(highlighted).lower(),
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 @router.get("/documents/{doc_id}/assets/{asset_id}")

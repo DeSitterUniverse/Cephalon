@@ -32,6 +32,7 @@ impl NativeApp {
         self.research.private = private;
         self.data.conversation = None;
         self.selected_answer_id = None;
+        self.clear_page_preview(cx);
         self.evidence = Default::default();
         self.outputs = Default::default();
         self.set_input_text(InputTarget::Correction, "", cx);

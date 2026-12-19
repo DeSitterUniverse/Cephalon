@@ -208,26 +208,18 @@ fn qwen_setup_is_explicit_and_external_servers_are_opt_in(cx: &mut TestAppContex
     .unwrap();
 }
 
-fn serve_model_requests(
+fn loopback_request(
     cx: &mut TestAppContext,
     server: &std::net::TcpListener,
-    replies: [(&str, &str, &serde_json::Value); 4],
-) {
-    use std::io::{BufRead, BufReader, Read, Write};
+) -> (std::net::TcpStream, String, Vec<u8>) {
+    use std::io::{BufRead, BufReader, Read};
     use std::time::{Duration, Instant};
 
-    let mut replies = std::collections::HashMap::from(
-        replies.map(|(route, status, value)| (route, (status, value))),
-    );
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !replies.is_empty() {
+    loop {
         cx.run_until_parked();
-        assert!(
-            Instant::now() < deadline,
-            "Missing requests: {:?}",
-            replies.keys()
-        );
-        let (mut stream, _) = match server.accept() {
+        assert!(Instant::now() < deadline, "Timed out waiting for a request");
+        let (stream, _) = match server.accept() {
             Ok(connection) => connection,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(5));
@@ -235,6 +227,7 @@ fn serve_model_requests(
             }
             Err(e) => panic!("{e}"),
         };
+        // Accepted sockets can inherit the listener's nonblocking mode on Windows.
         stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -261,9 +254,25 @@ fn serve_model_requests(
         }
         assert!(authorized);
         assert!(size < 4096);
-        reader.read_exact(&mut vec![0; size]).unwrap();
+        let mut body = vec![0; size];
+        reader.read_exact(&mut body).unwrap();
+        return (stream, route, body);
+    }
+}
+
+fn serve_model_requests(
+    cx: &mut TestAppContext,
+    server: &std::net::TcpListener,
+    replies: [(&str, &str, &serde_json::Value); 4],
+) {
+    use std::io::Write;
+    let mut replies = std::collections::HashMap::from(
+        replies.map(|(route, status, value)| (route, (status, value))),
+    );
+    while !replies.is_empty() {
+        let (mut stream, route, request) = loopback_request(cx, server);
         if route == "POST /models/unload" {
-            assert_eq!(size, 0);
+            assert!(request.is_empty());
         }
         let (status, body) = replies
             .remove(route.as_str())
@@ -509,6 +518,137 @@ fn narrow_viewport_keeps_drawers_reachable_and_shortcuts_work(cx: &mut TestAppCo
         window.press("ctrl-k", cx);
         assert!(app.read(cx).left_open);
         assert!(!app.read(cx).right_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
+    use std::io::{Cursor, Write};
+    use std::time::{Duration, Instant};
+
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    let (window, app) = workspace(cx, 760., 540.);
+    app.update(cx, |app, cx| {
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.data.documents = vec![super::Document {
+            id: "paper 1".into(),
+            name: "Trial".into(),
+            path: "Trial.PDF".into(),
+            status: "ready".into(),
+            chunks: 2,
+            content_hash: Some("saved".into()),
+            active_generation: Some("idx".into()),
+            ..Default::default()
+        }];
+        app.invalidate_document_views();
+        app.messages = vec![super::ChatMessage::from(&crate::api::StoredMessage {
+            id: "answer".into(),
+            role: "assistant".into(),
+            content: "A [[src:S1]] B [[src:S2]]".into(),
+            sources: (1..=2)
+                .map(|page| super::SourceChunk {
+                    rank: page,
+                    source_id: Some(format!("S{page}")),
+                    doc_id: "paper 1".into(),
+                    doc_name: "Trial".into(),
+                    chunk_id: format!("chunk-{page}"),
+                    document_version: Some("saved".into()),
+                    page_number: Some(page),
+                    provenance: serde_json::json!({"index_generation":"idx"}),
+                    evidence_text: Some(format!("saved excerpt {page}")),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })];
+        app.show_evidence(Some("answer".into()), 0, cx);
+    });
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    let wait_for = |cx: &mut TestAppContext, id: &'static str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if cx
+                .update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    window.try_find(id).is_some()
+                })
+                .unwrap()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Expected {id}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let mut encoded = Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(60, 90, image::Rgba([250, 245, 220, 255]))
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    let respond = |mut stream: std::net::TcpStream| {
+        let png = encoded.get_ref();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nX-Region-Highlighted: false\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",png.len()).unwrap();
+        stream.write_all(png).unwrap();
+    };
+    click(cx, "preview-page");
+    let (delayed, route, body) = loopback_request(cx, &server);
+    assert_eq!(route, "POST /documents/paper%201/page-preview");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"document_version":"saved","index_generation":"idx","page_number":1,"bounding_box":null})
+    );
+    click(cx, "next-source");
+    click(cx, "preview-page");
+    let (mut failed, _, body) = loopback_request(cx, &server);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["page_number"],
+        2
+    );
+    // Page 1 arrives while page 2 is pending. It must not replace the saved
+    // text or turn page 2's retry into a link to an unrelated page.
+    respond(delayed);
+    write!(
+        failed,
+        "HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    )
+    .unwrap();
+    drop(failed);
+    wait_for(cx, "preview-page");
+    click(cx, "preview-page");
+    let (stream, _, _) = loopback_request(cx, &server);
+    respond(stream);
+    wait_for(cx, "expand-page");
+    click(cx, "expand-page");
+    cx.update_window(window.into(), |_, window, cx| {
+        assert_eq!(window.find("page-zoom-out").disabled(), Some(true));
+        window.click("page-zoom-in", cx);
+        assert!(!window.find("page-zoom-out").disabled().unwrap_or_default());
+        window.press("ctrl-0", cx);
+        assert_eq!(window.find("page-zoom-out").disabled(), Some(true));
+        window.press("escape", cx);
+        assert!(window.try_find("expand-page").is_some());
+        assert_eq!(
+            app.read(cx).messages[0].sources[1].quote(),
+            "saved excerpt 2"
+        );
+        app.update(cx, |app, cx| {
+            app.data.documents[0].content_hash = Some("replacement".into());
+            app.invalidate_document_views();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("expand-page").is_none());
+        assert!(window.try_find("preview-page").is_none());
+        assert!(window.try_find("citation-copy").is_some());
     })
     .unwrap();
 }

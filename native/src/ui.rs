@@ -1197,6 +1197,9 @@ impl NativeApp {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
+        if self.handle_page_reader_key(event, cx) {
+            return;
+        }
         if self.right_open
             && self.panel == Panel::Sources
             && modifiers.alt
@@ -1270,9 +1273,7 @@ impl NativeApp {
     fn select_document(&mut self, id: String, cx: &mut Context<Self>) {
         let name = self
             .data
-            .documents
-            .iter()
-            .find(|document| document.id == id)
+            .document(&id)
             .map(|document| document.name.clone())
             .unwrap_or_default();
         self.set_input_text(InputTarget::RenameDocument, name, cx);
@@ -1396,6 +1397,7 @@ impl NativeApp {
         turn.remember_position(self.selected_answer_id.clone(), &self.chat_scroll);
         self.pending_turn = Some(turn);
         self.selected_answer_id = None;
+        self.clear_page_preview(cx);
         self.evidence = Default::default();
         self.query_generation = self.query_generation.wrapping_add(1);
         let request_generation = self.query_generation;
@@ -2765,7 +2767,10 @@ fn phase_label(phase: &str) -> &'static str {
 
 impl Render for NativeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut root = if self.boot == BootState::Ready {
+        self.reconcile_page_preview(cx);
+        let mut root = if let Some(reader) = self.render_page_reader(window, cx) {
+            reader
+        } else if self.boot == BootState::Ready {
             self.render_shell(window, cx)
         } else {
             self.render_boot(cx)

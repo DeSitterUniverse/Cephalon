@@ -1,0 +1,165 @@
+"""Transient PDF page previews tied to an indexed citation."""
+
+from contextlib import closing
+import hashlib
+import io
+import math
+import os
+from pathlib import Path
+import stat
+import threading
+
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat
+
+from . import parser_limits, parser_worker, pdf_parser
+
+
+MAX_PNG_BYTES = 8 * 1024 * 1024
+MAX_EDGE = 1600
+TIMEOUT_SECONDS = 15
+_SLOTS = threading.BoundedSemaphore(2)
+_PNG = b"\x89PNG\r\n\x1a\n"
+_CHANGED = b"changed"
+
+
+class PagePreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_version: str = Field(min_length=1, max_length=64)
+    index_generation: str | None = Field(max_length=64)
+    page_number: int = Field(strict=True, ge=1, le=pdf_parser.MAX_PAGES)
+    bounding_box: tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat] | None = None
+
+
+class SourceChanged(Exception):
+    pass
+
+
+class PreviewBusy(Exception):
+    pass
+
+
+def _current_path(conn, doc_id: str, request: PagePreviewRequest) -> Path:
+    from . import document_scope
+
+    document = document_scope.current_documents(conn, [doc_id]).get(doc_id)
+    if (not document or document["content_hash"] != request.document_version
+            or document["active_generation"] != request.index_generation):
+        raise SourceChanged
+    path = Path(document["path"])
+    if path.suffix.lower() != ".pdf":
+        raise ValueError("Only PDFs can be previewed.")
+    return path
+
+
+def _file_size(path: Path) -> int:
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= parser_limits.MAX_SOURCE_BYTES:
+        raise SourceChanged
+    return info.st_size
+
+
+def _verify_current_bytes(path: Path, expected: str) -> None:
+    """Detect edits during rendering, including same-size edits with preserved mtime."""
+    try:
+        remaining = _file_size(path)
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            while remaining:
+                block = source.read(min(remaining, 1024 * 1024))
+                if not block:
+                    raise SourceChanged
+                digest.update(block)
+                remaining -= len(block)
+            if source.read(1) or digest.hexdigest() != expected:
+                raise SourceChanged
+    except OSError as exc:
+        raise SourceChanged from exc
+
+
+def preview(conn, doc_id: str, request: PagePreviewRequest) -> tuple[bytes, bool]:
+    path = _current_path(conn, doc_id, request)
+    if request.bounding_box:
+        left, top, right, bottom = request.bounding_box
+        if not (0 <= left < right <= pdf_parser.MAX_PAGE_POINTS and 0 <= top < bottom <= pdf_parser.MAX_PAGE_POINTS):
+            raise ValueError("Invalid page coordinates.")
+    if not _SLOTS.acquire(blocking=False):
+        raise PreviewBusy
+    try:
+        result = parser_worker.run(
+            {"path": os.fspath(path.absolute()), "page_preview": request.model_dump()},
+            timeout=TIMEOUT_SECONDS, max_bytes=MAX_PNG_BYTES + 1,
+        )
+        if result == _CHANGED:
+            raise SourceChanged
+        if len(result) > MAX_PNG_BYTES + 1 or result[:1] not in (b"0", b"1") or not result.startswith(_PNG, 1):
+            raise ValueError("Invalid page preview.")
+        _verify_current_bytes(path, request.document_version)
+        if _current_path(conn, doc_id, request) != path:
+            raise SourceChanged
+        return result[1:], result[:1] == b"1"
+    finally:
+        _SLOTS.release()
+
+
+def _region(page, box, size):
+    """Map pdfplumber's top-left points only for an unambiguous page frame."""
+    if not box or page.get_rotation() != 0:
+        return None
+    width, height = page.get_size()
+    media = page.get_mediabox(fallback_ok=False)
+    if media != (0, 0, width, height) or page.get_bbox() != media or page.get_cropbox() != media:
+        return None
+    left, top, right, bottom = box
+    if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+        raise ValueError("Region outside the page.")
+    sx, sy = size[0] / width, size[1] / height
+    if (right - left) * sx < 1 or (bottom - top) * sy < 1:
+        return None
+    return (
+        max(0, math.floor(left * sx) - 3), max(0, math.floor(top * sy) - 3),
+        min(size[0] - 1, math.ceil(right * sx) + 3), min(size[1] - 1, math.ceil(bottom * sy) + 3),
+    )
+
+
+def render_worker(path: str, payload: dict) -> bytes:
+    """Child process only. Return one highlight flag byte followed by PNG bytes."""
+    from PIL import ImageDraw
+    import pypdfium2
+
+    request = PagePreviewRequest.model_validate(payload)
+    source = Path(path)
+    if source.suffix.lower() != ".pdf":
+        raise ValueError("Expected PDF input.")
+    try:
+        size = _file_size(source)
+        with source.open("rb") as stream:
+            data = stream.read(size + 1)
+    except (OSError, SourceChanged):
+        return _CHANGED
+    if len(data) != size or hashlib.sha256(data).hexdigest() != request.document_version:
+        return _CHANGED
+    # Render the verified snapshot. Opening the path again here could display
+    # a replacement file under an earlier citation.
+    with pypdfium2.PdfDocument(data) as document:
+        if not request.page_number <= len(document) <= pdf_parser.MAX_PAGES:
+            raise ValueError("Unsupported page count or index.")
+        with closing(document.get_page(request.page_number - 1)) as page:
+            width, height = page.get_size()
+            if not all(0 < d <= pdf_parser.MAX_PAGE_POINTS for d in (width, height)):
+                raise ValueError("Unsupported page dimensions.")
+            scale = min(2.0, (MAX_EDGE - 1) / max(width, height))
+            with closing(page.render(scale=scale, limit_image_cache=True, may_draw_forms=False)) as bitmap:
+                with bitmap.to_pil() as image:
+                    if max(image.size) > MAX_EDGE:
+                        raise ValueError("Image exceeds the preview limit.")
+                    region = _region(page, request.bounding_box, image.size)
+                    if region:
+                        ImageDraw.Draw(image, "RGBA").rectangle(
+                            region, fill=(255, 207, 32, 52), outline=(202, 95, 4, 220), width=2,
+                        )
+                    with io.BytesIO() as output:
+                        image.save(output, format="PNG")
+                        if output.tell() > MAX_PNG_BYTES:
+                            raise ValueError("PNG exceeds the preview limit.")
+                        return (b"1" if region else b"0") + output.getvalue()

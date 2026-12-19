@@ -1,6 +1,8 @@
 """Verify a frozen Cephalon backend and child parser with an empty offline profile."""
 
 import argparse
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,8 @@ import time
 
 import httpx
 import openpyxl
+from PIL import Image
+from pypdf import PdfWriter
 
 
 def verify(engine: Path) -> None:
@@ -68,7 +72,26 @@ def verify(engine: Path) -> None:
         payload = json.loads(parsed.stdout)
         if "error" in payload or "North" not in json.dumps(payload):
             raise RuntimeError(f"Frozen Office parser failed: {payload.get('error', 'missing content')}")
-    print("Verified offline startup, authentication, library APIs and XLSX parsing.")
+        pdf = root / "preview.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=300)
+        writer.write(pdf)
+        request = {
+            "path": str(pdf),
+            "page_preview": {
+                "document_version": hashlib.sha256(pdf.read_bytes()).hexdigest(),
+                "index_generation": None, "page_number": 1, "bounding_box": [20, 40, 120, 60],
+            },
+        }
+        preview = subprocess.run(
+            [engine, "--parse-document"], env=env, cwd=root, creationflags=flags, check=True,
+            input=json.dumps(request).encode(), stdout=subprocess.PIPE, timeout=60,
+        )
+        if not preview.stdout.startswith(b"1\x89PNG") or len(preview.stdout) > 8 * 1024 * 1024 + 1:
+            raise RuntimeError("Frozen PDF preview did not return a highlighted PNG.")
+        with Image.open(io.BytesIO(preview.stdout[1:])) as image:
+            image.verify()
+    print("Verified offline startup, authentication, library APIs, XLSX parsing and PDF previews.")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 //! Citations resolve inside a single answer, including after history pagination.
 //! A source excerpt is the saved evidence, never a replacement from today's index.
 use super::*;
+mod preview;
 
 #[derive(Default)]
 pub(super) struct Evidence {
@@ -8,6 +9,17 @@ pub(super) struct Evidence {
     index: usize,
     diagnostics: bool,
     origin: Option<gpui_kit::ListOffset>,
+    preview: Option<preview::PagePreview>,
+}
+
+impl Evidence {
+    fn current_index(&self, answer: &ChatMessage) -> usize {
+        if self.answer_id == answer.id {
+            self.index.min(answer.sources.len().saturating_sub(1))
+        } else {
+            0
+        }
+    }
 }
 
 impl SourceChunk {
@@ -63,8 +75,23 @@ impl SourceChunk {
         {
             return "changed";
         }
-        if self.document_version.is_none() {
+        if self
+            .document_version
+            .as_deref()
+            .is_none_or(|version| version.trim().is_empty())
+        {
             return "unknown";
+        }
+        // A parser change can move evidence without changing the file hash.
+        // Indexes without a generation explicitly record null. An absent field
+        // on a legacy citation provides no such guarantee.
+        let saved_generation = match self.provenance.get("index_generation") {
+            Some(Value::String(id)) if !id.trim().is_empty() => Some(id.as_str()),
+            Some(Value::Null) => None,
+            _ => return "unverified_index",
+        };
+        if saved_generation != current.and_then(|doc| doc.active_generation.as_deref()) {
+            return "reindexed";
         }
         if self.version_status.as_deref() == Some("current")
             || current.is_some_and(|doc| doc.content_hash.is_some())
@@ -134,24 +161,23 @@ impl NativeApp {
         index: usize,
         cx: &mut Context<Self>,
     ) {
+        self.clear_page_preview(cx);
         self.evidence = Evidence {
             origin: Some(self.chat_scroll.logical_scroll_top()),
             answer_id: answer_id.clone(),
             index,
             diagnostics: false,
+            preview: None,
         };
         self.selected_answer_id = answer_id;
         self.choose_panel(Panel::Sources, cx);
     }
 
     pub(super) fn cycle_evidence(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.clear_page_preview(cx);
         if let Some(answer) = self.selected_answer().filter(|a| !a.sources.is_empty()) {
             let count = answer.sources.len();
-            let index = if self.evidence.answer_id == answer.id {
-                self.evidence.index
-            } else {
-                0
-            };
+            let index = self.evidence.current_index(answer);
             self.evidence.answer_id = answer.id.clone();
             self.evidence.index = (index as isize + delta).rem_euclid(count as isize) as usize;
             self.evidence.diagnostics = false;
@@ -162,6 +188,7 @@ impl NativeApp {
     }
 
     pub(super) fn return_to_answer(&mut self, cx: &mut Context<Self>) {
+        self.clear_page_preview(cx);
         self.right_open = false;
         if let Some(offset) = self.evidence.origin.take() {
             self.chat_scroll.pause_following_tail();
@@ -178,11 +205,7 @@ impl NativeApp {
                 .child("Select a citation in an answer to inspect its evidence.");
         };
         let count = answer.sources.len();
-        let current = if self.evidence.answer_id == answer.id {
-            self.evidence.index.min(count - 1)
-        } else {
-            0
-        };
+        let current = self.evidence.current_index(answer);
         let source = &answer.sources[current];
         let mut list = div()
             .flex()
@@ -215,6 +238,9 @@ impl NativeApp {
                             .on_click(cx.listener(|app, _, _, cx| app.cycle_evidence(1, cx))),
                     ),
             )
+            .when_some(self.render_page_preview(source, cx), |list, preview| {
+                list.child(preview)
+            })
             .child(self.evidence_card(source, "citation", cx))
             .child(
                 div()
@@ -283,7 +309,7 @@ impl NativeApp {
         key: &str,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
-        let document = self.data.documents.iter().find(|d| d.id == source.doc_id);
+        let document = self.data.document(&source.doc_id);
         let version = source.version_state(document);
         let location = source.location();
         let text_to_copy = source.quote().to_owned();
@@ -317,6 +343,8 @@ impl NativeApp {
                     card.child(div().text_color(yellow()).text_size(px(12.)).child(match version {
                 "unavailable"=>"Original unavailable. Showing the saved excerpt.",
                 "changed"=>"The document has changed. This excerpt belongs to an earlier version.",
+                "reindexed"=>"The document was reindexed. Showing the saved excerpt.",
+                "unverified_index"=>"The index version is unknown. Showing the saved excerpt.",
                 _=>"Version not verified.",
             }))
                 })
@@ -332,12 +360,7 @@ impl NativeApp {
                         .whitespace_normal()
                         .child(text_to_copy.clone()),
                 );
-        if let Some(bounds) = source
-            .bounding_box
-            .as_ref()
-            .or(source.table_bounding_box.as_ref())
-            .filter(|bounds| bounds.len() == 4)
-        {
+        if let Some(bounds) = source.page_region() {
             card = card.child(div().text_size(px(12.)).text_color(muted()).child(format!(
                 "Page region · ({:.1}, {:.1}) to ({:.1}, {:.1})",
                 bounds[0], bounds[1], bounds[2], bounds[3]

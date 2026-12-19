@@ -815,6 +815,7 @@ def document_payload(conn: sqlite3.Connection, row: sqlite3.Row, tags: list[str]
         "name": display_name if display_name != row["path"] else os.path.basename(row["path"]),
         "path": row["path"],
         "content_hash": row["content_hash"],
+        "active_generation": row["active_generation"],
         "status": row["status"],
         "chunks": row["chunk_count"] or 0,
         "type": row["type"],

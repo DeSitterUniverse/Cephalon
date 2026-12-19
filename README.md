@@ -70,7 +70,7 @@ The desktop app supports Windows and Linux. You can open the workspace and inspe
 
 4. Run `cargo run` from the repository root. Choose **Start Qwen** in the workspace. Use **Settings → Chat model → Stop Qwen** to release its memory while keeping your library open.
 
-5. Import [the example support policy](docs/demo-files/support-policy.md) and ask “What is the target for P2 when a model fails to load?” The answer should cite the row containing **1 business day**. Open **Sources** to check the excerpt. If upgrading, choose **Reindex stale** to rebuild older chunks with intact Markdown rows.
+5. Import [the example support policy](docs/demo-files/support-policy.md) and ask “What is the target for P2 when a model fails to load?” The answer should cite the row containing **1 business day**. Open **Sources** to check the excerpt. Current PDF citations can also open the page and highlight a matching region. If upgrading, choose **Reindex stale** to rebuild older chunks with intact Markdown rows.
 
 For a repeatable check with installed models and an isolated temporary database, run `.\.venv\Scripts\python.exe scripts\smoke_qwen.py`.
 
@@ -197,10 +197,14 @@ Run the native app or the smoke scripts in that same shell. When finished, stop 
 
 | Endpoint                          | Purpose                                                     |
 | --------------------------------- | ----------------------------------------------------------- |
+| `POST /documents/{doc_id}/page-preview` | View a verified current PDF page and highlight its cited region when possible |
 | `GET /documents/search?q=term`    | Search the current index without models                    |
 | `GET /privacy/storage`            | Local chat, trace and memory record counts                  |
 | `POST /reviews`                   | Compare a selection of papers and save each evidence row    |
 | `GET /health`                     | Overall backend and retrieval-stack health                  |
+| `GET /models/server` | Read the selected local or external chat provider |
+| `POST /models/load` | Start Qwen or connect to the saved external endpoint |
+| `POST /models/unload` | Stop Cephalon’s Qwen process and release its memory |
 | `GET /models/status`              | Installed models, integrity state, and reindex requirements |
 | `GET /runtime/embedder/status`    | Embedding-server process and health                         |
 | `GET /runtime/reranker/status`    | Reranker worker and queue health                            |
@@ -217,10 +221,10 @@ All endpoints are local by default and are served from `http://127.0.0.1:8765`.
 Run the complete validation suite before packaging or submitting substantial changes:
 
 ```powershell
-py -3.14 -m pytest python -q
+.\.venv\Scripts\python.exe -m pytest python -q
 cargo fmt --check
-cargo check
-cargo test
+cargo check --locked
+cargo test --locked
 ```
 
 ## License

@@ -191,6 +191,38 @@ impl ApiClient {
         )
     }
 
+    pub fn page_preview(&self, request: &PagePreviewRequest) -> Result<PreviewPng, ApiError> {
+        let path = format!("/documents/{}/page-preview", path_segment(&request.doc_id));
+        let response = self
+            .client
+            .post(self.url(&path))
+            .timeout(Duration::from_secs(30))
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
+            .json(request)
+            .send()?;
+        if !response.status().is_success() {
+            return Err(parse_error_response(response));
+        }
+        let headers = response.headers();
+        let highlighted = headers
+            .get("X-Region-Highlighted")
+            .is_some_and(|h| h == "true");
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(';').next());
+        if content_type != Some("image/png") {
+            return Err(ApiError {
+                status: None,
+                message: "The service returned an unexpected page format.".into(),
+            });
+        }
+        Ok(PreviewPng {
+            bytes: read_page_png(response)?,
+            highlighted,
+        })
+    }
+
     pub fn rename_document(&self, id: &str, display_name: &str) -> Result<Document, ApiError> {
         self.request_json(
             Method::PATCH,
@@ -645,6 +677,8 @@ pub struct Message {
 pub struct Document {
     #[serde(default)]
     pub content_hash: Option<String>,
+    #[serde(default)]
+    pub active_generation: Option<String>,
     pub id: String,
     pub name: String,
     pub status: String,
@@ -680,6 +714,35 @@ pub struct Document {
     pub last_retrieved_at: Option<i64>,
     #[serde(default)]
     pub retrieval_count: i64,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PagePreviewRequest {
+    #[serde(skip)]
+    pub doc_id: String,
+    pub document_version: String,
+    pub index_generation: Option<String>,
+    pub page_number: i64,
+    pub bounding_box: Option<[f64; 4]>,
+}
+
+pub struct PreviewPng {
+    pub bytes: Vec<u8>,
+    pub highlighted: bool,
+}
+
+fn read_page_png(reader: impl std::io::Read) -> Result<Vec<u8>, ApiError> {
+    use std::io::Read;
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(ApiError {
+            status: None,
+            message: "This preview exceeds the 8 MiB limit.".into(),
+        });
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1177,6 +1240,19 @@ mod tests {
         decode_event_stream_event, decode_query_event, merge_conversation_messages, path_segment,
         Conversation, EventStreamEvent, EventStreamRefresh, QueryEvent, StoredMessage,
     };
+
+    #[test]
+    fn preview_streams_stop_at_the_eight_mib_limit() {
+        use std::io::Read;
+        let cap = 8 * 1024 * 1024;
+        assert_eq!(
+            super::read_page_png(std::io::repeat(0).take(cap))
+                .unwrap()
+                .len() as u64,
+            cap
+        );
+        assert!(super::read_page_png(std::io::repeat(0)).is_err());
+    }
 
     #[test]
     fn path_segments_are_url_encoded() {

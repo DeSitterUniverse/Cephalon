@@ -7,7 +7,7 @@ impl NativeApp {
         let document = self
             .selected_document
             .as_ref()
-            .and_then(|id| self.data.documents.iter().find(|item| &item.id == id))
+            .and_then(|id| self.data.document(id))
             .cloned();
         let Some(document) = document else {
             return div()

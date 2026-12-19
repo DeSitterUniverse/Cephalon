@@ -1,6 +1,6 @@
 //! Explicit research scope. A changed or empty selection must never widen a query.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) enum Scope {
@@ -40,7 +40,8 @@ impl Document {
 /// documents or allocate a complete vector of IDs to decide whether Send works.
 #[derive(Debug, Default)]
 pub(super) struct DocumentIndex {
-    current: HashSet<String>,
+    positions: HashMap<String, usize>,
+    current: usize,
     pub(super) stale: usize,
     pub(super) collections: BTreeMap<String, Collection>,
 }
@@ -52,14 +53,18 @@ pub(super) struct Collection {
 }
 
 impl WorkspaceData {
+    pub(super) fn document(&self, id: &str) -> Option<&Document> {
+        let position = *self.index().positions.get(id)?;
+        self.documents.get(position).filter(|doc| doc.id == id)
+    }
+
     pub(super) fn index(&self) -> &DocumentIndex {
         self.document_index.get_or_init(|| {
             let mut index = DocumentIndex::default();
-            for document in &self.documents {
+            for (position, document) in self.documents.iter().enumerate() {
+                index.positions.insert(document.id.clone(), position);
                 let current = document.current();
-                if current {
-                    index.current.insert(document.id.clone());
-                }
+                index.current += usize::from(current);
                 if document.stale_embedding {
                     index.stale += 1;
                 }
@@ -76,7 +81,7 @@ impl WorkspaceData {
 
 impl DocumentIndex {
     pub(super) fn current_count(&self) -> usize {
-        self.current.len()
+        self.current
     }
 }
 
@@ -88,7 +93,7 @@ impl Research {
                 if self
                     .selected
                     .iter()
-                    .any(|id| !data.index().current.contains(id))
+                    .any(|id| !data.document(id).is_some_and(Document::current))
                 {
                     return Err(
                         "A selected document is missing or stale. Update the selection or reindex.",
