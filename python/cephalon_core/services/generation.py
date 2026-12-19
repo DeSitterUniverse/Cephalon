@@ -15,6 +15,7 @@ from .inference_http import open_completion
 from ..schemas import Message, RagSettings, SourceChunk
 from . import evidence_packing, models, prompt_budget, support
 from .claim_verification import ENTAILMENT_STATES, VisibleAnswerFilter, claim_support_label, strip_hidden_reasoning
+from .evidence_ledger import plan_requirements
 from .table_models import EXPLICIT_UNIT_REQUEST, measurement_pattern
 
 
@@ -37,6 +38,10 @@ GROUNDED_INSTRUCTION = (
     "check every excerpt. Point out missing facts and cite both sides of conflicts."
 )
 EXTERNAL_CITATIONS = "Cite all and only the supporting sources after each fact using their exact tags, e.g. [[src:S1]]."
+COMPARISON_CITATIONS = (
+    "Lead with the answer. Use one claim per sentence or bullet. Immediately after each claim, "
+    "place all and only its supporting source tags inline. Copy tags exactly, e.g. [[src:S1]]."
+)
 MANAGED_CITATIONS = (
     "Lead with the answer. For a single finding, give one or two sentences unless asked for detail. "
     "For comparisons, address each requested source. Omit tangents. Use one claim per sentence. "
@@ -307,7 +312,12 @@ def build_system_instruction(
     if any(term in prompt.lower() for term in ("architecture", "how do you work", "tech stack", "cephalon internals", "your codebase")):
         architecture = getattr(app_state, "architecture_context", "")
     if context:
-        citations = MANAGED_CITATIONS if models.server_settings(app_state).managed else EXTERNAL_CITATIONS
+        citations = EXTERNAL_CITATIONS
+        if models.server_settings(app_state).managed:
+            # Use the question, not the retrieved count. An absent paper
+            # remains part of a comparison. Excluded titles never count.
+            comparison = sum(r["named_document"] for r in plan_requirements(prompt, [])) > 1
+            citations = COMPARISON_CITATIONS if comparison else MANAGED_CITATIONS
         instruction = GROUNDED_INSTRUCTION.format(citations=citations)
     else:
         instruction = (

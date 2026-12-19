@@ -263,3 +263,15 @@ def test_reading_guide_points_to_a_complete_passage_without_removing_other_sourc
     ledger["requirements"][0]["status"] = "sufficient"
     ledger["comparison_matrix"][0]["cells"]["result"]["source_ids"] = ["S1"]
     assert "start_with" not in evidence_packing._checklist(ledger)
+
+
+def test_reading_guide_for_several_papers_keeps_gaps_without_prioritizing_one_passage(catalog):
+    text = PASSAGE.replace("We measured", "We propose a drift model. We measured")
+    catalog.execute("UPDATE pdf_page_texts SET text=? WHERE page_number=1", (text,))
+    prompt = 'Compare contributions and results in the papers "Quartz dynamics" and "Other sensors".'
+    context, sources, meta = _pack(catalog, question=prompt)
+    hints = context.splitlines()[0]
+    assert "Quartz dynamics" in hints and "Other sensors" in hints
+    assert "missing" in hints and "start_with" not in hints
+    assert any(source.source_kind == "page_text" for source in sources)
+    assert len(meta["evidence_ledger"]["requirements"]) == 2

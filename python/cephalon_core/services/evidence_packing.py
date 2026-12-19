@@ -88,7 +88,9 @@ def _checklist(ledger: dict) -> str:
         if item.get("missing_needs"):
             row["unresolved"] = item["missing_needs"]
         cells = comparisons.get(item.get("requested_title"))
-        if cells and item["status"] == "sufficient" and len(item["matched_document_ids"]) == 1:
+        # Across papers a preferred passage can crowd out another paper's
+        # citation. Keep each paper's coverage and gaps equally visible.
+        if len(items) == 1 and cells and item["status"] == "sufficient" and len(item["matched_document_ids"]) == 1:
             complete = pages.intersection(*(cell["source_ids"] for cell in cells.values()))
             if len(complete) == 1:
                 row["start_with"] = next(iter(complete))
