@@ -245,6 +245,8 @@ def test_packed_sibling_and_caption_locators_control_attribution():
         [("chunk-1", "Background paragraph.", 1), ("chunk-2", "Intro. Latency was 4 ms.", 2),
          ("caption", "Figure 3. The curve flattens.", 3)],
     )
+    state.sqlite.execute("UPDATE chunks SET bounding_box='[12,30,90,72]' WHERE id='chunk-2'")
+    state.sqlite.execute("UPDATE chunks SET bounding_box='[14,40,160,71]', page_end=4 WHERE id='caption'")
     source = _source(1, "Latency was 4 ms.\nThe curve flattens.", context_assembly={
         "expanded_chunk_ids": ["chunk-1", "chunk-2"], "layout_chunk_ids": ["caption"],
     })
@@ -254,6 +256,8 @@ def test_packed_sibling_and_caption_locators_control_attribution():
     assert [s["chunk_id"] for s in spans] == ["chunk-2", "caption"]
     assert [(s["start"], s["end"]) for s in spans] == [(7, 24), (10, 29)]
     assert [s["page_number"] for s in spans] == [2, 3]
+    assert list(spans[0]["bounding_box"]) == [12, 30, 90, 72]
+    assert spans[1].get("bounding_box") is None
     assert all(s["parser_version"] == "parser-5" for s in spans)
     ids = [span["id"] for span in spans]
     assert meta["prompt_packing"]["span_ids_by_source"]["S1"] == ids

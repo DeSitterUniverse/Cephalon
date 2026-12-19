@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -87,9 +88,10 @@ def verify(engine: Path) -> None:
             [engine, "--parse-document"], env=env, cwd=root, creationflags=flags, check=True,
             input=json.dumps(request).encode(), stdout=subprocess.PIPE, timeout=60,
         )
-        if not preview.stdout.startswith(b"1\x89PNG") or len(preview.stdout) > 8 * 1024 * 1024 + 1:
+        expected = struct.pack(">4H", 37, 77, 243, 123)
+        if not preview.stdout.startswith(expected + b"\x89PNG") or len(preview.stdout) > 8 * 1024 * 1024 + 8:
             raise RuntimeError("Frozen PDF preview did not return a highlighted PNG.")
-        with Image.open(io.BytesIO(preview.stdout[1:])) as image:
+        with Image.open(io.BytesIO(preview.stdout[8:])) as image:
             image.verify()
     print("Verified offline startup, authentication, library APIs, XLSX parsing and PDF previews.")
 

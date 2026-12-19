@@ -92,6 +92,7 @@ def test_authentic_highlight_is_translucent_and_uses_page_coordinates(reader, ci
     assert result.headers["content-type"] == "image/png"
     assert result.headers["cache-control"] == "no-store"
     assert result.headers["x-region-highlighted"] == "true"
+    assert result.headers["x-region-bounds"] == "57,57,283,111"
     assert 0 < len(result.content) <= 8 * 1024 * 1024
     with Image.open(io.BytesIO(result.content)) as image:
         assert image.format == "PNG" and image.size == (480, 600)
@@ -102,6 +103,7 @@ def test_authentic_highlight_is_translucent_and_uses_page_coordinates(reader, ci
         assert image.getpixel((160, 525)) == (255, 255, 255)
     plain = reader.post(ROUTE, json={**body, "bounding_box": None, "page_number": 1}, headers=AUTH)
     assert plain.status_code == 200 and plain.headers["x-region-highlighted"] == "false"
+    assert "x-region-bounds" not in plain.headers
     with Image.open(io.BytesIO(plain.content)) as image:
         assert image.getpixel((90, 75)) == (255, 255, 255)
     assert reader.app.state.sqlite.total_changes == changes_before
@@ -165,7 +167,7 @@ def test_conflict_after_child_returns_never_leaks_old_preview(reader, citation, 
 
     def interleave(*args, **kwargs):
         response = render(*args, **kwargs)
-        assert response.startswith(b"1\x89PNG")
+        assert response.startswith(b"\x89PNG", 8)
         if change == "edit":
             path.write_bytes(path.read_bytes().replace(b"0 0 0 rg", b"1 0 0 rg"))
         elif change == "reindex":

@@ -47,7 +47,7 @@ def document_page_preview(request: Request, doc_id: str, body: pdf_preview.PageP
     """Render an authenticated citation using only the library's registered PDF path."""
     doc_id = validate_document_id(doc_id)
     try:
-        png, highlighted = pdf_preview.preview(request.app.state.sqlite, doc_id, body)
+        png, bounds = pdf_preview.preview(request.app.state.sqlite, doc_id, body)
     except pdf_preview.SourceChanged as exc:
         raise HTTPException(status_code=409, detail="The cited PDF changed or is unavailable. Refresh the source.") from exc
     except pdf_preview.PreviewBusy as exc:
@@ -57,7 +57,8 @@ def document_page_preview(request: Request, doc_id: str, body: pdf_preview.PageP
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="Unable to preview this PDF page or region.") from exc
     return Response(png, media_type="image/png", headers={
-        "Cache-Control": "no-store", "X-Region-Highlighted": str(highlighted).lower(),
+        "Cache-Control": "no-store", "X-Region-Highlighted": str(bounds is not None).lower(),
+        **({"X-Region-Bounds": ",".join(map(str, bounds))} if bounds else {}),
         "X-Content-Type-Options": "nosniff",
     })
 

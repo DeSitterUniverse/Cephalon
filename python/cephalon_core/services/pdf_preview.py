@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import stat
+import struct
 import threading
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat
@@ -19,6 +20,8 @@ MAX_EDGE = 1600
 TIMEOUT_SECONDS = 15
 _SLOTS = threading.BoundedSemaphore(2)
 _PNG = b"\x89PNG\r\n\x1a\n"
+_PIXEL_BOUNDS = struct.Struct(">4H")
+_NO_HIGHLIGHT = (0, 0, 0, 0)
 _CHANGED = b"changed"
 
 
@@ -77,7 +80,7 @@ def _verify_current_bytes(path: Path, expected: str) -> None:
         raise SourceChanged from exc
 
 
-def preview(conn, doc_id: str, request: PagePreviewRequest) -> tuple[bytes, bool]:
+def preview(conn, doc_id: str, request: PagePreviewRequest) -> tuple[bytes, tuple[int, int, int, int] | None]:
     path = _current_path(conn, doc_id, request)
     if request.bounding_box:
         left, top, right, bottom = request.bounding_box
@@ -88,16 +91,22 @@ def preview(conn, doc_id: str, request: PagePreviewRequest) -> tuple[bytes, bool
     try:
         result = parser_worker.run(
             {"path": os.fspath(path.absolute()), "page_preview": request.model_dump()},
-            timeout=TIMEOUT_SECONDS, max_bytes=MAX_PNG_BYTES + 1,
+            timeout=TIMEOUT_SECONDS, max_bytes=MAX_PNG_BYTES + _PIXEL_BOUNDS.size,
         )
         if result == _CHANGED:
             raise SourceChanged
-        if len(result) > MAX_PNG_BYTES + 1 or result[:1] not in (b"0", b"1") or not result.startswith(_PNG, 1):
+        png = result[_PIXEL_BOUNDS.size:]
+        if len(png) > MAX_PNG_BYTES or not png.startswith(_PNG):
             raise ValueError("Invalid page preview.")
+        bounds = _PIXEL_BOUNDS.unpack_from(result)
+        if bounds != _NO_HIGHLIGHT:
+            x0, y0, x1, y1 = bounds
+            if not request.bounding_box or not (x0 < x1 < MAX_EDGE and y0 < y1 < MAX_EDGE):
+                raise ValueError("Invalid highlight bounds.")
         _verify_current_bytes(path, request.document_version)
         if _current_path(conn, doc_id, request) != path:
             raise SourceChanged
-        return result[1:], result[:1] == b"1"
+        return png, bounds if bounds != _NO_HIGHLIGHT else None
     finally:
         _SLOTS.release()
 
@@ -123,7 +132,7 @@ def _region(page, box, size):
 
 
 def render_worker(path: str, payload: dict) -> bytes:
-    """Child process only. Return one highlight flag byte followed by PNG bytes."""
+    """Prefix the PNG with four pixel coordinates, all zero for a plain page."""
     from PIL import ImageDraw
     import pypdfium2
 
@@ -162,4 +171,4 @@ def render_worker(path: str, payload: dict) -> bytes:
                         image.save(output, format="PNG")
                         if output.tell() > MAX_PNG_BYTES:
                             raise ValueError("PNG exceeds the preview limit.")
-                        return (b"1" if region else b"0") + output.getvalue()
+                        return _PIXEL_BOUNDS.pack(*(region or _NO_HIGHLIGHT)) + output.getvalue()
