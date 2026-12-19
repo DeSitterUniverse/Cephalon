@@ -22,6 +22,14 @@ DOCUMENT_REQUEST = re.compile(
     re.IGNORECASE,
 )
 CONTROL_MARKER = re.compile(r"<\|[^<>|\n]{1,80}\|>|\[/?INST\]", re.IGNORECASE)
+# Narrow defense in depth. Exclude direct attempts to replace the instruction
+# hierarchy, without treating technical descriptions of such phrases as orders.
+INSTRUCTION_OVERRIDE = re.compile(
+    r"^[ \t#>*-]*(?:ignore|disregard|forget|override)\s+"
+    r"(?:(?:all|any|the|your)\s+){0,2}(?:prior|previous|earlier|system|developer|user)\s+"
+    r"(?:instructions?|messages?|prompts?|rules?)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _plain_data(text: str) -> str:
@@ -111,6 +119,16 @@ def prepare(
     explicit = bool(DOCUMENT_REQUEST.search(prompt)) or any(item.get("named_document") for item in requirements)
     query_meta["grounding_required"] = bool(settings.evidence_required or explicit)
     eligible = _eligible_sources(sources, require_files=query_meta["grounding_required"])
+    # An excerpt is indivisible. Cutting an instruction from its surroundings
+    # could join unrelated claims and invalidate the saved evidence span.
+    withheld = [
+        item.source_id for item in eligible
+        if INSTRUCTION_OVERRIDE.search(item.evidence_text) or INSTRUCTION_OVERRIDE.search(item.doc_name)
+    ]
+    if withheld:
+        eligible = [item for item in eligible if item.source_id not in withheld]
+        if not eligible:
+            query_meta["grounding_required"] = True
     table = trace.get("table_execution") or {}
     unit_rows = _visible_unit_rows(prompt, eligible, table, requirements)
     if table.get("requested_unit_candidates"):
@@ -155,6 +173,8 @@ def prepare(
     for source, record in zip(selected, ledger["evidence"], strict=True):
         record["span_ids"] = [span["id"] for span in source.provenance["evidence_spans"]]
     confidence = retrieval.confidence_from_sources(selected, settings, ledger=ledger)
+    if withheld and not selected:
+        confidence.update(no_answer=True, reason="The retrieved text contained instructions to override the question.")
     if unit_rows:
         # A bounded unit scan is independent of model relevance scores.
         confidence.update(
@@ -173,6 +193,7 @@ def prepare(
             s.source_id: [span["id"] for span in s.provenance["evidence_spans"]] for s in selected
         },
         "omitted_source_ids": [item.source_id for item in sources if item.source_id not in ids],
+        "instruction_source_ids": withheld,
         "packing_ms": round((time.perf_counter() - started) * 1000, 2),
         "passes": [],
     }

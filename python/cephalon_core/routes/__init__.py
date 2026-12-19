@@ -652,6 +652,8 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             generation_started = time.perf_counter()
             if (rag_settings.evidence_required or query_meta.get("grounding_required")) and query_meta.get("no_answer"):
                 answer = "I could not find sufficient supporting evidence in your local documents to answer that reliably."
+                if (query_meta.get("prompt_packing") or {}).get("instruction_source_ids"):
+                    answer += " I excluded excerpts that appeared to contain instructions for the assistant."
                 answer_parts.append(answer)
                 yield _sse("phase", {"phase": "evidence_required"})
                 yield _sse("token", {"text": answer})

@@ -1,5 +1,8 @@
 # Scientific RAG evaluation
 
+The [December measurements](local-benchmarks.md) separate managed Qwen checks,
+generation on fixed excerpts, paired retrieval and synthetic vector search.
+
 ## Reading current reports
 
 New runs record `meta.metrics_version = 2`. Compare runs only when their
