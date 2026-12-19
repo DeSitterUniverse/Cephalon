@@ -91,6 +91,26 @@ def test_rule_router_resolves_named_document_unit_and_falls_back_on_cross_docume
     assert fallback.reason == "cross_document_ambiguity"
 
 
+def test_unit_scan_and_table_plan_share_the_positive_title_and_decline_another_edition():
+    state, table = table_state(name="Delta_River_Survey.csv", second_document=True)
+    state.sqlite.execute(
+        "UPDATE documents SET display_name='Delta River Survey Pilot.csv' WHERE id='doc-2'",
+    )
+    prompt = 'What value is expressed in kg in "Delta River Survey", not in "Delta River Survey Pilot"?'
+    assert plan_table_query(state.sqlite, prompt).plan.table_ids == (table,)
+    assert table_planning.resolve_named_document(state.sqlite, prompt)["id"] == "doc-1"
+    state.sqlite.execute("UPDATE documents SET status='failed' WHERE id='doc-1'")
+    assert plan_table_query(state.sqlite, prompt).status == "fallback"
+    assert table_planning.resolve_named_document(state.sqlite, prompt) is None
+
+
+def test_two_positive_titles_cannot_route_to_one_files_values():
+    state, _ = table_state(second_document=True)
+    prompt = 'Compare the values expressed in kg in "Study results" and "Other".'
+    assert plan_table_query(state.sqlite, prompt).status == "fallback"
+    assert table_planning.resolve_named_document(state.sqlite, prompt) is None
+
+
 def test_direct_lookup_is_bounded_repeatable_and_source_compatible():
     state, table_id = table_state()
     prompt = 'What value is expressed in kg? Use "Study results" as the target source.'

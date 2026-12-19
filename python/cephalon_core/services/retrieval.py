@@ -25,6 +25,8 @@ from .evidence_ledger import (
     document_identity_matches,
     named_evidence_score,
     plan_requirements,
+    requires_bound_title,
+    resolve_answer_title,
     resolve_title,
 )
 from .claim_verification import strip_hidden_reasoning
@@ -558,21 +560,14 @@ def _recover_named_passages(
     stats = {"searched": 0, "added": 0}
     if not named:
         return [], stats
-    predicate, params = document_scope.current_filter()
-    catalog_limit = 4096
-    catalog = storage.fetchall(
-        app_state.sqlite,
-        f"""SELECT id AS doc_id, display_name AS document_name, path AS document_path
-            FROM documents WHERE {predicate} LIMIT ?""",
-        (*params, catalog_limit + 1),
-    )
-    if len(catalog) > catalog_limit:
+    documents = document_scope.named_catalog(app_state.sqlite)
+    if documents is None:
         return [], {**stats, "skipped": "catalog_limit"}
-    documents = [dict(row) for row in catalog]
     added = []
     seen = {row["id"] for row in rows}
     for requirement in named:
-        target = resolve_title(requirement["requested_title"], documents)
+        resolver = resolve_answer_title if requires_bound_title(requirement) else resolve_title
+        target = resolver(requirement["requested_title"], documents)
         if not target:
             continue
         requirement["resolved_doc_id"] = target
@@ -1570,7 +1565,7 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
     if not document_scope.sources_current(app_state.sqlite, all_sources):
         raise _IndexChanged("The library changed while assembling evidence. Retry the query.")
     ledger = (
-        build_evidence_ledger(query_id, prompt, subqueries, all_sources)
+        build_evidence_ledger(query_id, prompt, subqueries, all_sources, requirements=requirements)
         if settings.evidence_ledger
         else {"ledger_id": query_id, "state": "disabled", "retrieval_round": 0, "requirements": [], "evidence": [], "conflicts": [], "summary": {}}
     )

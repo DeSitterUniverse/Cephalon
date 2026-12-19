@@ -8,9 +8,10 @@ import time
 from typing import Any
 
 from ..schemas import RagSettings, SourceChunk
-from . import evidence_spans, pdf_evidence, prompt_budget, retrieval, support
+from . import document_scope, evidence_spans, pdf_evidence, prompt_budget, retrieval, support
 from .evidence_ledger import (
-    MAX_LEDGER_SOURCES, UNIT_REQUEST, _contains_unit, build_evidence_ledger, document_identity_matches, plan_requirements,
+    MAX_LEDGER_SOURCES, UNIT_REQUEST, _contains_unit, build_evidence_ledger, document_identity_matches,
+    plan_requirements, requires_bound_title, resolve_answer_title,
 )
 from .table_retrieval import requested_unit_values
 
@@ -137,7 +138,15 @@ def prepare(
     explicit = bool(DOCUMENT_REQUEST.search(prompt)) or any(item.get("named_document") for item in requirements)
     query_meta["grounding_required"] = bool(settings.evidence_required or explicit)
     eligible = _eligible_sources(sources, require_files=query_meta["grounding_required"])
-    if any(item.get("excluded_titles") for item in requirements):
+    if any(requires_bound_title(item) for item in requirements):
+        # Recheck the complete current selection, even when coverage planning
+        # or the ledger is off. A single retrieved hit is no proof of uniqueness.
+        catalog = document_scope.named_catalog(conn) if conn is not None else [
+            {"doc_id": s.doc_id, "document_name": s.doc_name, "document_path": s.provenance.get("document_path")}
+            for s in sources
+        ]
+        for item in requirements:
+            item["resolved_doc_id"] = resolve_answer_title(item["requested_title"], catalog or [])
         eligible = [
             source for source in eligible
             if any(document_identity_matches(item, source) for item in requirements)
@@ -170,6 +179,7 @@ def prepare(
         ledger = build_evidence_ledger(
             str(query_meta.get("query_id") or ""), prompt, subqueries, items,
             retrieval_round=int(selected_ledger.get("retrieval_round") or 0),
+            requirements=requirements,
         )
         if "gap_retrieval" in selected_ledger:
             ledger["gap_retrieval"] = selected_ledger["gap_retrieval"]

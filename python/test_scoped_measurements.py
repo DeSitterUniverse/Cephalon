@@ -1,0 +1,108 @@
+"""Scope is a document identity, including when only one candidate survived retrieval."""
+
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from cephalon_core import storage
+from cephalon_core.config import Settings
+from cephalon_core.schemas import RagSettings, SourceChunk
+from cephalon_core.services import document_scope, evidence_ledger, generation, retrieval
+from cephalon_core.services.table_retrieval import requested_unit_values
+
+
+QUESTION = 'What pressure is expressed in kPa in the paper "Delta River Survey", not in "Delta River Survey Pilot"?'
+
+
+def pack(prompt, *filenames, conn=None, **options):
+    sources, rows = [], []
+    for index, filename in enumerate(filenames, start=1):
+        text = f"Reactor pressure was {index * 4} kPa."
+        source = SourceChunk(
+            rank=index, doc_id=f"doc-{index}", doc_name=filename, source_id=f"S{index}", chunk_id=f"c{index}",
+            score=1, snippet=text, evidence_text=text,
+        )
+        sources.append(source)
+        rows.append({"source_id": source.source_id, "values": requested_unit_values(prompt, text)})
+    meta = {
+        "trace": {"table_execution": {"requested_unit_candidates": rows}},
+        "subqueries": retrieval.plan_subqueries(prompt),
+    }
+    context, visible = generation.prepare_answer_evidence(
+        SimpleNamespace(sqlite=conn), prompt, "", sources, [], RagSettings(**options), meta,
+    )
+    return context, visible, meta, generation._deterministic_unit_answer(prompt, meta)
+
+
+@pytest.mark.parametrize(("prompt", "other"), [
+    (QUESTION, "Delta River Notes.pdf"),
+    (QUESTION, "Delta River Survey_Pilot.pdf"),
+    (QUESTION.split(",")[0] + "?", "Delta River Survey Pilot.pdf"),
+    ('What pressure is expressed in kPa in "Delta River Survey Revised"?', "Delta River Survey.pdf"),
+    ('What pressure is expressed in kPa in "Aster Revised", not in "Aster"?', "Aster.pdf"),
+    ('What pressure is expressed in kPa in "Aster Revised"?', "Aster.pdf"),
+    ('What was measured in kPa? Use "Aster Revised" as the target source.', "Aster.pdf"),
+])
+def test_another_document_cannot_answer_a_scoped_unit_question(prompt, other):
+    context, visible, meta, answer = pack(prompt, other)
+    assert answer is None
+    assert meta["no_answer"] and meta["grounding_required"]
+    assert not visible and "4 kPa" not in context
+    assert meta["trace"]["table_execution"]["requested_unit_candidate_count"] == 0
+
+
+@pytest.mark.parametrize("ledger_enabled", [True, False])
+def test_scope_survives_compression_with_an_excluded_edition_and_a_similar_title(ledger_enabled):
+    context, visible, meta, answer = pack(
+        QUESTION, "Delta River Notes.pdf", "Delta_River_Survey.pdf", "Delta River Survey Pilot.pdf",
+        evidence_ledger=ledger_enabled,
+    )
+    assert [s.source_id for s in visible] == ["S2"]
+    assert "4 kPa" not in context and "12 kPa" not in context
+    assert not meta["no_answer"]
+    assert answer == "The named document reports **8 kPa**. [[src:S2]]"
+
+
+def test_two_distinct_files_with_the_same_display_name_are_ambiguous():
+    _, visible, meta, answer = pack(QUESTION, "Delta River Survey.pdf", "Delta_River_Survey.pdf")
+    assert answer is None and not visible and meta["no_answer"]
+
+
+def test_a_missing_search_hit_does_not_disambiguate_files_but_reader_selection_can():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        storage.run_migrations(conn, Settings())
+        conn.executemany(
+            """INSERT INTO documents(id, path, display_name, content_hash, status, type, chunk_count)
+               VALUES (?, ?, 'Delta River Survey.pdf', 'v1', 'ready', 'file', 1)""",
+            [("doc-1", "a/Delta River Survey.pdf"), ("doc-2", "b/Delta River Survey.pdf")],
+        )
+        assert document_scope.named_catalog(conn, limit=1) is None
+        assert pack(QUESTION, "Delta River Survey.pdf", conn=conn)[-1] is None
+        with document_scope.selected_documents(["doc-1"]):
+            answer = pack(QUESTION, "Delta River Survey.pdf", conn=conn)[-1]
+            assert answer == "The named document reports **4 kPa**. [[src:S1]]"
+        with document_scope.selected_documents(["doc-2"]):
+            assert pack(QUESTION, "Delta River Survey.pdf", conn=conn)[-1] is None
+    finally:
+        conn.close()
+
+
+def test_ledger_does_not_assign_a_rejected_edition_to_a_shorter_title():
+    source = SourceChunk(
+        rank=1, doc_id="other", doc_name="Delta River Survey_Pilot.pdf", source_id="S1",
+        chunk_id="c", score=1, snippet="Reactor pressure was 12 kPa.",
+    )
+    ledger = evidence_ledger.build_evidence_ledger("id", QUESTION, [], [source])
+    assert ledger["requirements"][0]["status"] == "missing"
+
+
+def test_download_name_needs_a_distinctive_ordered_prefix_and_no_competing_file():
+    title = "Lake measurements of vegetation in Göteborg during spring"
+    file = {"doc_id": "first", "document_name": "collection-01-lake-measurements-of-vegetation-in-g-teb.pdf"}
+    assert evidence_ledger.resolve_answer_title(title, [file]) == "first"
+    assert evidence_ledger.resolve_answer_title(title, [file, {**file, "doc_id": "second"}]) is None
+    wrong = {"doc_id": "other", "document_name": "collection-01-lake-measurements-of-vegetation-in-Leeds.pdf"}
+    assert evidence_ledger.resolve_answer_title(title, [wrong]) is None

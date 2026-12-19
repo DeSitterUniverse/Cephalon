@@ -51,6 +51,18 @@ def has_current_documents(conn, document_ids: Iterable[str] | None = None) -> bo
         return storage.fetchone(conn, f"SELECT 1 FROM documents WHERE {predicate} LIMIT 1", params) is not None
 
 
+def named_catalog(conn, *, limit: int = 4096) -> list[dict] | None:
+    """Never infer a unique name from a partial or out-of-scope catalog."""
+    predicate, params = current_filter()
+    rows = storage.fetchall(
+        conn,
+        f"""SELECT id AS doc_id, display_name AS document_name, path AS document_path
+            FROM documents WHERE {predicate} LIMIT ?""",
+        (*params, limit + 1),
+    )
+    return [dict(row) for row in rows] if len(rows) <= limit else None
+
+
 def current_documents(conn, document_ids: Iterable[str]) -> dict[str, dict]:
     """Re-check only the referenced documents, never the entire library."""
     ids = tuple(dict.fromkeys(document_ids))

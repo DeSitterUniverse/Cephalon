@@ -116,6 +116,7 @@ def build_evidence_ledger(
     sources: list[SourceChunk],
     *,
     retrieval_round: int = 0,
+    requirements: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build and return a compact JSON-compatible evidence ledger.
 
@@ -126,7 +127,8 @@ def build_evidence_ledger(
     numeric values with the same explicit unit.
     """
 
-    requirements = plan_requirements(raw_query, subqueries)
+    if requirements is None:
+        requirements = plan_requirements(raw_query, subqueries)
     evidence: list[dict[str, Any]] = []
     assignments: dict[str, list[dict[str, Any]]] = {item["id"]: [] for item in requirements}
     identities: dict[str, str] = {}
@@ -312,7 +314,7 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
     """
 
     scoped, excluded = _without_excluded_titles(raw_query)
-    named_targets = extract_named_document_targets(scoped)
+    named_targets = extract_named_document_targets(scoped, has_exclusions=bool(excluded))
     if named_targets:
         # A title identifies the source, never the fact. In particular, a
         # title containing "results" must not turn a lookup into a synthesis.
@@ -362,11 +364,14 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
     ]
 
 
-def extract_named_document_targets(raw_query: str) -> list[str]:
+def extract_named_document_targets(raw_query: str, *, has_exclusions: bool = False) -> list[str]:
     """Extract explicit quoted paper/study targets in first-use order."""
 
-    if not re.search(
-        r"\b(?:target|paper|study|studies|reports\b|the\s+report\b|source|according\s+to|synthesi[sz]|contribut|"
+    # "in A, not in B" is itself a source instruction. A unit lookup can
+    # also name a file directly without a noun like "report" or "study".
+    unit_source = UNIT_REQUEST.search(raw_query) and re.search(r"""\b(?:in|from|by|for)\s+["“‘']""", raw_query, re.I)
+    if not has_exclusions and not unit_source and not re.search(
+        r"\b(?:target|paper|study|studies|reports\b|the\s+report\b|source|document|according\s+to|synthesi[sz]|contribut|"
         r"result|finding|method|approach|performance|limitation|compare)\w*\b",
         raw_query,
         re.IGNORECASE,
@@ -423,6 +428,49 @@ def document_aliases(title: str) -> list[str]:
     return list(dict.fromkeys(alias for alias in aliases if alias))
 
 
+def requires_bound_title(requirement: dict[str, Any]) -> bool:
+    """A shortcut reporting measurements or excluding files needs a unique identity."""
+    return bool(requirement.get("named_document") and (
+        requirement.get("requested_unit") or requirement.get("excluded_titles")
+    ))
+
+
+def resolve_answer_title(title: str, documents: list[dict[str, Any]]) -> str | None:
+    """Bind a scoped answer more strictly than a search hint.
+
+    Prefer the complete filename, then the exact main title before a
+    subtitle. For truncated downloads require a distinctive ordered title
+    prefix continuing to the end of a numbered filename. An unordered
+    overlap or an extra edition suffix cannot supply a measurement.
+    """
+    aliases = [_normalized_identifier(value) for value in document_aliases(title)]
+    if not aliases or not aliases[0]:
+        return None
+    full = aliases[0]
+    first = full.split()[0]
+    ascii_slug = re.sub(r"[^a-z0-9]+", " ", full).strip()
+    exact, main, truncated = set(), set(), set()
+    for row in documents:
+        for name in (row.get("document_name"), row.get("document_path")):
+            if not name:
+                continue
+            key = _normalized_identifier(re.split(r"[\\/]", name)[-1])
+            if key == full:
+                exact.add(row["doc_id"])
+            elif key in aliases[1:]:
+                main.add(row["doc_id"])
+            else:
+                # An archive may prepend a collection name and sequence ID.
+                start = (" " + key + " ").find(f" {first} ")
+                if start <= 0 or not any(ch.isdigit() for ch in key[:start]):
+                    continue
+                suffix = key[start:]
+                if (full.startswith(suffix) or ascii_slug.startswith(suffix)) and len(_identifier_tokens(suffix)) >= 3:
+                    truncated.add(row["doc_id"])
+    matches = exact or (main | truncated)
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def document_identity_matches(requirement: dict[str, Any], candidate: SourceChunk | dict[str, Any]) -> bool:
     """Match a named requirement only against document identity metadata.
 
@@ -437,19 +485,22 @@ def document_identity_matches(requirement: dict[str, Any], candidate: SourceChun
     identities = _candidate_identity_strings(candidate)
     normalized_identities = [_normalized_identifier(value) for value in identities]
     if excluded := requirement.get("excluded_titles"):
-        names = [_normalized_identifier(re.split(r"[\\/]", value)[-1]) for value in identities]
         requested = _normalized_identifier(requirement["requested_title"])
         # A short title can also be the prefix of a later edition. Prefer
         # the longest complete identity over a shared prefix in either order.
         def matches(name: str) -> bool:
-            return bool(name and any(f" {name} " in f" {value} " for value in names))
+            return bool(name and any(f" {name} " in f" {value} " for value in normalized_identities))
 
         for value in excluded:
             name = _normalized_identifier(value)
             if matches(name) and (not matches(requested) or len(requested) <= len(name)):
                 return False
-    if resolved := requirement.get("resolved_doc_id"):
-        return (candidate.get("doc_id") if isinstance(candidate, dict) else candidate.doc_id) == resolved
+    if "resolved_doc_id" in requirement:
+        resolved = requirement["resolved_doc_id"]
+        doc_id = candidate.get("doc_id") if isinstance(candidate, dict) else candidate.doc_id
+        return bool(resolved) and doc_id == resolved
+    if requires_bound_title(requirement):
+        return any(_normalized_identifier(alias) in normalized_identities for alias in aliases)
     identity_tokens = set().union(*(_identifier_tokens(value) for value in identities)) if identities else set()
     for alias in aliases:
         normalized_alias = _normalized_identifier(alias)
@@ -523,14 +574,14 @@ def _candidate_identity_strings(candidate: SourceChunk | dict[str, Any]) -> list
 
 
 def _normalized_identifier(value: str) -> str:
-    clean = normalize("NFKC", str(value or "")).casefold()
-    clean = re.sub(r"\.(?:pdf|txt|md|csv|json)$", "", clean)
+    clean = normalize("NFKC", str(value or "")).casefold().replace("_", " ")
+    clean = re.sub(r"\.(?:pdf|txt|md|csv|json|xlsx?|tsv|docx?)$", "", clean)
     return " ".join(re.findall(r"[\wµμ]+", clean, flags=re.UNICODE))
 
 
 def _identifier_tokens(value: str) -> set[str]:
     return {
-        token for token in re.findall(r"[\wµμ]+", normalize("NFKC", str(value or "")).casefold(), flags=re.UNICODE)
+        token for token in _normalized_identifier(value).split()
         if len(token) >= 2 and token not in LEDGER_STOPWORDS and token not in {"pdf", "txt", "md"}
     }
 

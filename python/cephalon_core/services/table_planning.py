@@ -14,6 +14,7 @@ from typing import Any
 
 from .. import storage
 from . import document_scope
+from .evidence_ledger import plan_requirements, resolve_answer_title
 from .table_models import EXPLICIT_UNIT_REQUEST, canonical_unit, measurement_pattern
 
 
@@ -39,10 +40,6 @@ STOPWORDS = {
     "a", "an", "and", "as", "at", "by", "does", "for", "from", "in", "is",
     "of", "on", "or", "paper", "report", "source", "study", "target", "the",
     "to", "use", "what", "which", "with",
-}
-GENERIC_IDENTITY_TERMS = {
-    "analysis", "augmented", "benchmark", "data", "evaluation", "generation",
-    "language", "learning", "model", "models", "paper", "retrieval", "study",
 }
 
 
@@ -151,7 +148,9 @@ def plan_table_query(conn, prompt: str) -> PlanDecision:
     if not TABLE_CUES.search(prompt):
         return PlanDecision("fallback", reason="not_a_table_question")
     operation = _operation_for_prompt(prompt)
-    targets = QUOTED_TARGET.findall(prompt)
+    targets = _document_targets(prompt)
+    if len(targets) > 1:
+        return PlanDecision("fallback", reason="cross_document_ambiguity")
     current, params = document_scope.current_filter()
     documents = storage.fetchall(
         conn,
@@ -165,7 +164,7 @@ def plan_table_query(conn, prompt: str) -> PlanDecision:
     )
     if not documents:
         return PlanDecision("fallback", reason="no_typed_tables")
-    selected_document = _resolve_document(documents, targets[-1] if targets else None)
+    selected_document = _resolve_document(documents, targets[0] if targets else None)
     if selected_document is None:
         return PlanDecision(
             "fallback",
@@ -185,7 +184,7 @@ def plan_table_query(conn, prompt: str) -> PlanDecision:
     if len(tables) > MAX_CANDIDATE_TABLES:
         return PlanDecision("fallback", reason="candidate_table_limit")
     unit = _target_unit(prompt)
-    prompt_terms = _terms(prompt) - (_terms(targets[-1]) if targets else set())
+    prompt_terms = _terms(prompt) - (_terms(targets[0]) if targets else set())
     scored: list[tuple[int, Any, int | None, int]] = []
     for table in tables:
         if time.perf_counter() > deadline:
@@ -250,10 +249,16 @@ def plan_table_query(conn, prompt: str) -> PlanDecision:
     return PlanDecision("planned", plan, candidate_table_ids=(table["id"],))
 
 
+def _document_targets(prompt: str) -> list[str]:
+    """Use the same positive titles as the answer, before looking for a table."""
+    names = [r["requested_title"] for r in plan_requirements(prompt, []) if r.get("named_document")]
+    return names or QUOTED_TARGET.findall(prompt)
+
+
 def resolve_named_document(conn, prompt: str):
     """Resolve one explicitly quoted file document without fuzzy guessing."""
-    targets = QUOTED_TARGET.findall(prompt)
-    if not targets:
+    targets = _document_targets(prompt)
+    if len(targets) != 1:
         return None
     current, params = document_scope.current_filter()
     documents = storage.fetchall(
@@ -266,7 +271,7 @@ def resolve_named_document(conn, prompt: str):
         """,
         params,
     )
-    return _resolve_document(documents, targets[-1])
+    return _resolve_document(documents, targets[0])
 
 
 def _operation_for_prompt(prompt: str) -> str:
@@ -311,20 +316,11 @@ def _filter_for_prompt(prompt: str, column: int | None, unit: str | None) -> Tab
 def _resolve_document(documents: list[Any], target: str | None):
     if not target:
         return documents[0] if len(documents) == 1 else None
-    target_terms = _terms(target)
-    scored = []
-    for document in documents:
-        identity = f"{document['display_name'] or ''} {document['path'] or ''}"
-        identity_terms = _terms(identity)
-        overlap = target_terms & identity_terms
-        score = sum(1 if term in GENERIC_IDENTITY_TERMS else 10 for term in overlap)
-        scored.append((score, document))
-    scored.sort(key=lambda item: (-item[0], item[1]["id"]))
-    if not scored or scored[0][0] == 0:
-        return None
-    if len(scored) > 1 and scored[0][0] == scored[1][0]:
-        return None
-    return scored[0][1]
+    doc_id = resolve_answer_title(target, [
+        {"doc_id": row["id"], "document_name": row["display_name"], "document_path": row["path"]}
+        for row in documents
+    ])
+    return next((row for row in documents if row["id"] == doc_id), None)
 
 
 def _best_column(columns: list[Any], prompt_terms: set[str]) -> tuple[int | None, int]:
