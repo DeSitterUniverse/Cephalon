@@ -398,6 +398,28 @@ def test_named_document_unit_fallback_is_bounded_repeatable_and_provenance_prese
     assert first_sources[0].page_number == 3
     assert first_sources[0].provenance["element_ids"] == ["box-1"]
     assert first_sources[0].provenance["requested_unit_candidates"] == ["4.2 kg"]
+    assert first_sources[0].evidence_text == "A result of 4.2 kg was reported."
+
+
+def test_long_measurement_scan_cites_original_passages_including_the_late_negative_decimal():
+    from cephalon_core.services import evidence_spans
+
+    state, _ = table_state(name="Laboratory.pdf")
+    text = "Initial load was 12 kg. " + "Waiting for the scale. " * 120 + "Correction was − 0 . 25 kg."
+    state.sqlite.execute(
+        "INSERT INTO chunks(id, doc_id, text, page_number) VALUES ('long', 'doc-1', ?, 6)", (text,),
+    )
+    sources, trace = document_unit_sources(state, 'Which value is expressed in kg in "Laboratory"?')
+    assert trace["candidate_count"] == 2
+    assert len(sources) == 2
+    assert sources[1].provenance["requested_unit_candidates"] == ["− 0.25 kg"]
+    assert "− 0 . 25 kg" in sources[1].evidence_text
+    evidence_spans.bind_visible_evidence(state.sqlite, sources)
+    for source in sources:
+        assert len(source.evidence_text) <= table_retrieval.MAX_DOCUMENT_SOURCE_CHARACTERS
+        span, = source.provenance["evidence_spans"]
+        assert span["resolution"] == "exact" and span["page_number"] == 6
+        assert text[span["start"]:span["end"]] == source.evidence_text
 
 
 def test_deterministic_unit_answer_lists_every_unique_candidate_with_valid_citations():

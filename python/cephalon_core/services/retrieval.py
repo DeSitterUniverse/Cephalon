@@ -1516,12 +1516,11 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
         requested_candidates = []
         remaining_candidates = MAX_REQUESTED_UNIT_CANDIDATES
         table_source_ids = {source.source_id for source in table_sources}
-        document_value_source_ids = {source.source_id for source in document_value_sources}
-        priority_source_ids = table_source_ids | document_value_source_ids
+        scanned_values = {s.source_id: s.provenance["requested_unit_candidates"] for s in document_value_sources}
         candidate_inputs = sorted(
             enumerate(compression_inputs),
             key=lambda pair: (
-                0 if pair[1].source_id in document_value_source_ids
+                0 if pair[1].source_id in scanned_values
                 else 1 if pair[1].source_id in table_source_ids
                 else 2,
                 pair[0],
@@ -1530,15 +1529,11 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
         for _, item in candidate_inputs:
             if remaining_candidates <= 0:
                 break
-            values = requested_unit_values(prompt, item.text)[:remaining_candidates]
+            values = (scanned_values.get(item.source_id) or requested_unit_values(prompt, item.text))[:remaining_candidates]
             if not values:
                 continue
             remaining_candidates -= len(values)
             requested_candidates.append({"source_id": item.source_id, "values": values})
-            item.text = (
-                "Deterministic requested-unit matches in this retrieved evidence "
-                f"(bounded candidates, retrieval order): {'; '.join(values)}.\n{item.text}"
-            )
         trace["table_execution"]["requested_unit_candidates"] = requested_candidates
         trace["table_execution"]["requested_unit_candidate_count"] = sum(
             len(item["values"]) for item in requested_candidates
@@ -1555,7 +1550,9 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
         if compressed_context:
             context_chunks = memory_context + [compressed_context]
             for source in all_sources:
-                if source.doc_id != CORE_MEMORY_DOC_ID:
+                # The bounded scan already selected an original passage
+                # around the measurement. Compression can split its decimal.
+                if source.doc_id != CORE_MEMORY_DOC_ID and not source.provenance.get("document_unit_scan"):
                     # An explicit empty string means compression omitted this
                     # source. None would permit consumers to reuse its snippet.
                     source.evidence_text = evidence_by_source.get(source.source_id or "", "")

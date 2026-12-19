@@ -106,3 +106,26 @@ def test_download_name_needs_a_distinctive_ordered_prefix_and_no_competing_file(
     assert evidence_ledger.resolve_answer_title(title, [file, {**file, "doc_id": "second"}]) is None
     wrong = {"doc_id": "other", "document_name": "collection-01-lake-measurements-of-vegetation-in-Leeds.pdf"}
     assert evidence_ledger.resolve_answer_title(title, [wrong]) is None
+
+
+def test_answer_cannot_cite_a_unit_candidate_beyond_the_emitted_source_limit():
+    from cephalon_core.services.evidence_ledger import MAX_LEDGER_SOURCES
+
+    prompt = 'What pressure is expressed in kPa in "Observations"?'
+    sources, rows = [], []
+    for i in range(1, MAX_LEDGER_SOURCES + 4):
+        value = f"{i} kPa"
+        sources.append(SourceChunk(
+            rank=i, doc_id="same", doc_name="Observations.pdf", source_id=f"S{i}", chunk_id=f"c{i}",
+            score=1, snippet=value, evidence_text=value,
+        ))
+        rows.append({"source_id": f"S{i}", "values": [value]})
+    table = {"requested_unit_candidates": rows}
+    meta = {"trace": {"table_execution": table}}
+    _, visible = generation.prepare_answer_evidence(
+        SimpleNamespace(), prompt, "", sources, [], RagSettings(), meta,
+    )
+    answer = generation._deterministic_unit_answer(prompt, meta)
+    tags = {m.group(1) for m in generation.support.SOURCE_TAG_PATTERN.finditer(answer)}
+    assert tags == {s.source_id for s in visible}
+    assert table["requested_unit_candidate_count"] == len(visible) == MAX_LEDGER_SOURCES

@@ -16,12 +16,17 @@ MAX_TABLE_COLUMNS = 256
 MAX_TABLE_CELLS = 2_000_000
 MAX_CELL_CHARACTERS = 32_768
 
-_MAGNITUDE = r"(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][−+-]?\d+)?"
+def _magnitude(decimal: str) -> str:
+    return rf"(?:\d+(?:,\d{{3}})*(?:{decimal}\d+)?|\.\d+)(?:[eE][−+-]?\d+)?"
+
+
+_MAGNITUDE = _magnitude(r"\.")
 _NUMBER = rf"[−+-]?{_MAGNITUDE}"
 # A minus can be separated from its operand by PDF kerning. Keep the
 # original lexeme in the citation. An ASCII "- " can be a list marker.
 NEGATIVE_PREFIX = r"(?:−[^\S\r\n]*|(?i:\b(?:minus|negative))[^\S\r\n]+)"
-READING = rf"(?:{NEGATIVE_PREFIX}|(?<![\w.−+-])[+-]?){_MAGNITUDE}"
+_SIGN = rf"(?:{NEGATIVE_PREFIX}|(?<![\w.−+-])[+-]?)"
+READING = _SIGN + _MAGNITUDE
 READING_PATTERN = re.compile(READING)
 _NUMBER_PATTERN = re.compile(rf"^({_NUMBER})$")
 _PERCENT_PATTERN = re.compile(rf"^({_NUMBER})\s*%$")
@@ -43,14 +48,15 @@ def numeric_literal(reading: str) -> str:
 
 
 @lru_cache(maxsize=64)
-def measurement_pattern(unit: str) -> re.Pattern[str]:
+def measurement_pattern(unit: str, *, spaced_decimal: bool = False) -> re.Pattern[str]:
     """Capture the central value and retain the whole measurement for citation."""
     symbol = canonical_unit(unit)
     suffix = r"(?:%|(?i:percent(?:age)?)\b)" if symbol == "%" else (
         re.escape(symbol).replace("µ", "[µμ]") + _UNIT_END
     )
-    uncertainty = rf"(?:\s*(?:±|\+/-)\s*{_NUMBER})?"
-    return re.compile(rf"({READING}){uncertainty}[^\S\r\n]*{suffix}")
+    magnitude = _magnitude(r"[^\S\r\n]*\.[^\S\r\n]*") if spaced_decimal else _MAGNITUDE
+    uncertainty = rf"(?:\s*(?:±|\+/-)\s*[−+-]?{magnitude})?"
+    return re.compile(rf"({_SIGN}{magnitude}){uncertainty}[^\S\r\n]*{suffix}")
 
 
 def stable_id(kind: str, *parts: object) -> str:

@@ -104,6 +104,7 @@ def _visible_unit_rows(prompt: str, sources: list[SourceChunk], table_trace: dic
     unit = UNIT_REQUEST.search(prompt)
     by_id = {s.source_id: s for s in sources}
     candidates = []
+    seen = set()
     for row in table_trace.get("requested_unit_candidates") or []:
         source = by_id.get(row.get("source_id"))
         if not source or (named and not any(document_identity_matches(r, source) for r in named)):
@@ -111,10 +112,13 @@ def _visible_unit_rows(prompt: str, sources: list[SourceChunk], table_trace: dic
         visible = set(requested_unit_values(prompt, source.evidence_text))
         values = [
             value for value in row.get("values", [])
-            if value in visible and unit and _contains_unit(unit.group(1), value)
+            if value not in seen and value in visible and unit and _contains_unit(unit.group(1), value)
         ]
         if values:
             candidates.append({"source_id": source.source_id, "values": values})
+            seen.update(values)
+            if len(candidates) == MAX_LEDGER_SOURCES:
+                break
     return candidates
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -41,24 +42,47 @@ class TableExecutionError(ValueError):
     """A safe plan could not produce an unambiguous bounded result."""
 
 
-def requested_unit_values(prompt: str, text: str) -> list[str]:
-    """Extract bounded explicit number-unit spans without choosing among them."""
+def _unit_matches(prompt: str, text: str) -> Iterator[tuple[int, int, str]]:
+    """Retain offsets into the original PDF even for spaced decimal points."""
     unit_match = EXPLICIT_UNIT_REQUEST.search(prompt)
     if not unit_match:
-        return []
-    pattern = measurement_pattern(unit_match.group(1))
-    # PDF text layers often insert spaces around a decimal point (``0. 02``).
-    # Removing only digit-adjacent spacing is deterministic and does not join
-    # unrelated tokens or alter source storage.
-    scan_text = re.sub(r"(?<=\d)[^\S\r\n]*\.[^\S\r\n]*(?=\d)", ".", text)
+        return
+    pattern = measurement_pattern(unit_match.group(1), spaced_decimal=True)
+    seen = set()
+    for match in pattern.finditer(text):
+        raw = re.sub(r"(?<=\d)[^\S\r\n]*\.[^\S\r\n]*(?=\d)", ".", match.group())
+        value = " ".join(raw.split())
+        if value not in seen:
+            yield match.start(), match.end(), value
+            seen.add(value)
+            if len(seen) >= MAX_REQUESTED_UNIT_CANDIDATES:
+                break
+
+
+def requested_unit_values(prompt: str, text: str) -> list[str]:
+    """Extract bounded explicit number-unit spans without choosing among them."""
+    return [value for _, _, value in _unit_matches(prompt, text)]
+
+
+def _unit_passages(prompt: str, text: str, seen: set[str]) -> Iterator[tuple[str, list[str]]]:
+    """Cover unique readings with bounded continuous passages of published text."""
+    limit = MAX_DOCUMENT_SOURCE_CHARACTERS
+    left = right = 0
     values = []
-    for match in pattern.finditer(scan_text):
-        value = " ".join(match.group(0).split())
-        if value not in values:
-            values.append(value)
-        if len(values) >= MAX_REQUESTED_UNIT_CANDIDATES:
-            break
-    return values
+    for start, end, value in _unit_matches(prompt, text):
+        if value in seen or end - start > limit:
+            continue
+        if end > right:
+            if values:
+                yield text[left:right], values
+            # Leave context on either side. Never crop a matched sign,
+            # decimal or uncertainty to make the passage fit.
+            left = max(0, end - limit, min(start - limit // 3, len(text) - limit))
+            right = min(len(text), left + limit)
+            values = []
+        values.append(value)
+    if values:
+        yield text[left:right], values
 
 
 def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], dict[str, Any]]:
@@ -112,58 +136,13 @@ def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], di
                 "fallback", "document_scan_timeout", started, bounds,
                 document_id=document["id"], scanned_chunks=len(rows),
             )
-        values = [
-            value for value in requested_unit_values(prompt, row["text"])
-            if value not in seen_values
-        ]
-        if not values:
-            continue
-        remaining = MAX_REQUESTED_UNIT_CANDIDATES - candidate_count
-        values = values[:remaining]
-        if not values:
-            break
-        seen_values.update(values)
-        candidate_count += len(values)
-        provenance = _json_object(row["provenance_json"])
-        provenance = {
-            **provenance,
-            "document_unit_scan": True,
-            "requested_unit_candidates": values,
-            "document_path": document["path"],
-            "index_generation": document["active_generation"],
-        }
-        evidence = (
-            "Deterministic requested-unit matches in this named-document text "
-            f"(all remain candidates): {'; '.join(values)}.\n"
-            f"{row['text'][:MAX_DOCUMENT_SOURCE_CHARACTERS]}"
-        )
-        bounding_box = _json_list(row["bounding_box"])
-        heading_path = _json_list(row["heading_path"])
-        rank = len(sources) + 1
-        sources.append(SourceChunk(
-            rank=rank,
-            source_id=f"S{rank}",
-            doc_id=document["id"],
-            document_version=document["content_hash"],
-            doc_name=document["display_name"] or str(document["path"]).rsplit("\\", 1)[-1],
-            chunk_id=row["id"],
-            parent_id=row["parent_id"],
-            source_kind="text",
-            score=1.0,
-            final_score=1.0,
-            snippet=row["text"][:500],
-            evidence_text=evidence,
-            block_type=row["block_type"],
-            section_heading=row["section_heading"],
-            heading_path=heading_path,
-            page_number=row["page_number"],
-            page_end=row["page_end"],
-            block_index=row["block_index"],
-            bounding_box=tuple(bounding_box) if len(bounding_box) == 4 else None,
-            element_ids=provenance.get("element_ids", []),
-            provenance=provenance,
-            context_selection={"decision": "bounded named-document unit fallback", "objective": 1.0},
-        ))
+        for evidence, values in _unit_passages(prompt, row["text"], seen_values):
+            values = values[:MAX_REQUESTED_UNIT_CANDIDATES - candidate_count]
+            seen_values.update(values)
+            candidate_count += len(values)
+            sources.append(_unit_source(document, row, evidence, values, len(sources) + 1))
+            if candidate_count >= MAX_REQUESTED_UNIT_CANDIDATES or len(sources) >= MAX_DOCUMENT_VALUE_SOURCES:
+                break
         if candidate_count >= MAX_REQUESTED_UNIT_CANDIDATES or len(sources) >= MAX_DOCUMENT_VALUE_SOURCES:
             break
 
@@ -178,6 +157,43 @@ def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], di
         scanned_chunks=len(rows),
         source_count=len(sources),
         candidate_count=candidate_count,
+    )
+
+
+def _unit_source(document, row, evidence: str, values: list[str], rank: int) -> SourceChunk:
+    provenance = _json_object(row["provenance_json"])
+    provenance = {
+        **provenance,
+        "document_unit_scan": True,
+        "requested_unit_candidates": values,
+        "document_path": document["path"],
+        "index_generation": document["active_generation"],
+    }
+    bounding_box = _json_list(row["bounding_box"])
+    heading_path = _json_list(row["heading_path"])
+    return SourceChunk(
+        rank=rank,
+        source_id=f"S{rank}",
+        doc_id=document["id"],
+        document_version=document["content_hash"],
+        doc_name=document["display_name"] or str(document["path"]).rsplit("\\", 1)[-1],
+        chunk_id=row["id"],
+        parent_id=row["parent_id"],
+        source_kind="text",
+        score=1.0,
+        final_score=1.0,
+        snippet=evidence[:500],
+        evidence_text=evidence,
+        block_type=row["block_type"],
+        section_heading=row["section_heading"],
+        heading_path=heading_path,
+        page_number=row["page_number"],
+        page_end=row["page_end"],
+        block_index=row["block_index"],
+        bounding_box=tuple(bounding_box) if len(bounding_box) == 4 else None,
+        element_ids=provenance.get("element_ids", []),
+        provenance=provenance,
+        context_selection={"decision": "bounded named-document unit fallback", "objective": 1.0},
     )
 
 
