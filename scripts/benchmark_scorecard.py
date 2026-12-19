@@ -57,6 +57,42 @@ def _keyed(rows):
     return _unique((row.get("eval_id") or row.get("id"), row) for row in rows)
 
 
+def _unwrap_report(data):
+    """Select the graded rows once, leaving raw answers and timing repeats private."""
+    if not isinstance(data, dict) or "run" not in data or "schema_version" not in data:
+        return data
+    run = data["run"]
+    if data["schema_version"] != 1 or not isinstance(run, dict) or not isinstance(run.get("results"), list):
+        raise ValueError("Invalid scientific benchmark report.")
+    repetitions = data.get("retrieval_runs", [])
+    if not isinstance(repetitions, list) or len(repetitions) > 1:
+        raise ValueError("Select one retrieval repetition explicitly before comparing.")
+    rows = _keyed(run["results"])
+    failures = data.get("failures", [])
+    metadata = data.get("answer_meta", {})
+    if not isinstance(failures, list) or not isinstance(metadata, dict):
+        raise ValueError("Invalid scientific run diagnostics.")
+    failed = set()
+    for item in failures:
+        key = item.get("case_id") if isinstance(item, dict) else None
+        if not isinstance(key, str) or key not in rows:
+            raise ValueError("The report contains an unmatched failure.")
+        failed.add(key)
+    results = []
+    for key, row in rows.items():
+        record = dict(row)
+        if key in failed:
+            record["error"] = True
+        details = metadata.get(key, {})
+        if not isinstance(details, dict):
+            raise ValueError("Invalid answer diagnostics.")
+        degraded = details.get("reranker_degraded")
+        if isinstance(degraded, bool):
+            record["rerank_error"] = degraded
+        results.append(record)
+    return {**run, "results": results}
+
+
 def _read_run(data, *, assume_v2: bool):
     if not isinstance(data, dict):
         raise ValueError("Expected a run object or per-case mapping.")
@@ -106,6 +142,8 @@ def _read_run(data, *, assume_v2: bool):
         if not isinstance(case, dict):
             raise ValueError("Invalid case metadata.")
         labels = {field: raw.get(field, case.get(field)) for field in GROUP_FIELDS}
+        if labels["mode"] is None:
+            labels["mode"] = raw.get("response_effort") or case.get("response_effort")
         observed.update(values)
         result[key] = (values, labels, error)
     if top_k is not None and (type(top_k) is not int or top_k < 1):
@@ -118,7 +156,7 @@ def _read_run(data, *, assume_v2: bool):
             version = 2
         if version != 2:
             raise ValueError("Answer metrics require version 2. Supply v2 records or explicitly confirm --assume-v2.")
-    return result, top_k, version, stated_version
+    return result, top_k, version, stated_version, header
 
 
 def _percentile(sorted_values, q):
@@ -205,8 +243,11 @@ def compare(
     """Return aggregate and within-group estimates over identically keyed cases."""
     if not 100 <= bootstrap <= 100_000:
         raise ValueError("Choose between 100 and 100000 bootstrap resamples.")
-    before, k1, v1, stated1 = _read_run(baseline, assume_v2=assume_v2)
-    after, k2, v2, stated2 = _read_run(candidate, assume_v2=assume_v2)
+    before, k1, v1, stated1, meta1 = _read_run(_unwrap_report(baseline), assume_v2=assume_v2)
+    after, k2, v2, stated2, meta2 = _read_run(_unwrap_report(candidate), assume_v2=assume_v2)
+    for field, label in (("cases_sha256", "case definitions"), ("manifest_sha256", "corpus manifests")):
+        if meta1.get(field) and meta2.get(field) and meta1[field] != meta2[field]:
+            raise ValueError(f"The {label} differ.")
     if k1 is not None and k2 is not None and k1 != k2:
         raise ValueError("The top_k settings differ.")
     if v1 is not None and v2 is not None and v1 != v2:
@@ -217,6 +258,9 @@ def compare(
     if not allow_partial and before.keys() != after.keys():
         raise ValueError("The case sets differ. Pass --allow-partial to compare only their intersection.")
     for key in ids:
+        mode1, mode2 = before[key][1]["mode"], after[key][1]["mode"]
+        if mode1 and mode2 and mode1 != mode2:
+            raise ValueError("Response modes differ for a matched case.")
         refusal = {"correct_refusal", "over_refusal"}
         if refusal <= before[key][0].keys() | after[key][0].keys():
             raise ValueError("The expected refusal class differs for a matched case.")

@@ -87,9 +87,10 @@ library and performs no inference or network access.
 .venv/Scripts/python.exe -m pytest python/test_benchmark_scorecard.py
 ```
 
-Supply either two exports from `/eval/runs/{id}` with per-case `results`, or
-two JSON objects keyed by an opaque case ID. Each entry represents one
-measurement. A synthetic retrieval input looks like this.
+The scorecard accepts exports from `/eval/runs/{id}`, scientific benchmark
+reports with a graded `run.results` list, and JSON objects keyed by opaque
+case IDs. Each entry represents one measurement. A synthetic retrieval
+input looks like this.
 
 ```json
 {
@@ -103,6 +104,14 @@ measurement. A synthetic retrieval input looks like this.
   startup, first unique queries, later unique queries and exact repeats.
   `elapsed` is per-case wall time in seconds. A timer around `POST /eval/runs`
   includes API work, retrieval and persistence. It cannot identify GPU time.
+- For scientific reports the tool pairs graded answers by ID, including
+  alternate response modes. Timing-only repeats and raw prompts stay out
+  of the results. A failure, including a failed timing repeat, flags the
+  affected ID once. A degraded reranker counts as an error with scores.
+  If a report includes several retrieval repetitions, select one explicitly.
+  When recorded on both sides, corpus hashes, case definition hashes and
+  matched response modes must agree. Two modes of one question can still
+  be correlated. Treat intervals over those rows as descriptive.
 - Provide `metrics_version: 2` for flat answer rows. The script can infer v2
   from distinctive fields such as `over_refusal` or `end_to_end_pass`. Only
   use `--assume-v2` after checking the original grader. Explicit version or

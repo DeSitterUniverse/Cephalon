@@ -18,6 +18,52 @@ def compare(before, after, **kwargs):
     return scorecard.compare(before, after, bootstrap=250, seed=41, **kwargs)
 
 
+def _scientific_report(mode="balanced"):
+    return {
+        "schema_version": 1, "benchmark_profile": {"logical_case_count": 1},
+        "performance": {"logical_case_count": 1, "primary_answer_count": 1},
+        "run": {
+            "meta": {"metrics_version": 2, "cases_sha256": "private-hash"}, "top_k": 10,
+            "results": [{"eval_id": "sensitive-id", "case": {"response_effort": mode},
+                         "metrics": {"scorable": 1, "end_to_end_pass": 1}}],
+        },
+        "failures": [],
+        "answer_meta": {"sensitive-id": {"prompt": "private-material", "reranker_degraded": False}},
+        "retrieval_runs": [],
+    }
+
+
+def test_official_reports_pair_by_answer_id_including_mode_and_hide_payloads():
+    before, after = _scientific_report(), _scientific_report()
+    after["answer_meta"]["sensitive-id"]["reranker_degraded"] = True
+    after["failures"] = [{"case_id": "sensitive-id", "error": "private-material"}]
+    after["run"]["results"][0]["metrics"]["end_to_end_pass"] = 0
+    summary = compare(before, after)
+    assert summary["paired_cases"] == 1
+    assert summary["groups"]["mode"]["group_01"]["metrics"]["end_to_end_pass"]["delta"] == -1
+    assert summary["all_errors"] == {"baseline": 0, "candidate": 1}
+    assert summary["aggregate"]["metrics"]["rerank_error_rate"]["delta"] == 1
+    assert all(token not in json.dumps(summary) for token in ("private", "sensitive", "balanced"))
+    assert "generation_error" not in after["run"]["results"][0]
+    with pytest.raises(ValueError, match="mode"):
+        compare(before, _scientific_report("thorough"), group_by=["domain"])
+
+
+def test_scientific_reports_reject_incompatible_inputs_and_ambiguous_repetitions():
+    before, after = _scientific_report(), _scientific_report()
+    after["run"]["meta"]["cases_sha256"] = "other"
+    with pytest.raises(ValueError, match="case definitions"):
+        compare(before, after)
+    after = _scientific_report()
+    after["retrieval_runs"] = [after["run"], after["run"]]
+    with pytest.raises(ValueError, match="repetition"):
+        compare(before, after)
+    after = _scientific_report()
+    after["failures"] = [{"case_id": "missing", "error": "private"}]
+    with pytest.raises(ValueError, match="unmatched"):
+        compare(before, after)
+
+
 def test_paired_metrics_measure_actual_pairs_and_direction_not_input_order():
     before = {"x": row(1, 1), "y": row(0, 2), "z": row(0, 9)}
     after = {"z": row(1, 7), "y": row(1, 4), "x": row(1, 1)}
