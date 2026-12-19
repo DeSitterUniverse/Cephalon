@@ -21,10 +21,7 @@ from typing import Any
 
 from ..schemas import RagSettings, SourceChunk
 from . import retrieval
-from .evidence_ledger import (
-    SUFFICIENT_TERM_COVERAGE, build_evidence_ledger, document_identity_matches,
-    evidence_need_coverage, is_qualifying_evidence,
-)
+from .evidence_ledger import build_evidence_ledger, document_identity_matches, named_evidence_score
 from .prompt_budget import estimate_tokens
 
 
@@ -149,8 +146,8 @@ async def retrieve_with_gap_control(
             any(document_identity_matches(gap, candidate) for gap in named_gaps),
             any(
                 document_identity_matches(gap, candidate)
-                and is_qualifying_evidence(
-                    candidate.evidence_text if candidate.evidence_text is not None else candidate.snippet
+                and named_evidence_score(
+                    gap, candidate.evidence_text if candidate.evidence_text is not None else candidate.snippet
                 )
                 for gap in named_gaps
             ),
@@ -172,11 +169,7 @@ async def retrieve_with_gap_control(
             matching_gaps = [gap for gap in named_gaps if document_identity_matches(gap, candidate)]
             # A targeted named-paper round must not spend its bounded slots on
             # an unrelated document or a bibliography-only fragment.
-            if not any(
-                evidence_need_coverage(gap, evidence) >= SUFFICIENT_TERM_COVERAGE
-                if gap.get("fact_query") or gap.get("requested_unit") else is_qualifying_evidence(evidence)
-                for gap in matching_gaps
-            ):
+            if not any(named_evidence_score(gap, evidence) for gap in matching_gaps):
                 continue
         while f"S{next_id}" in used_ids:
             next_id += 1

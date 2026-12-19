@@ -54,7 +54,8 @@ def requested_unit_values(prompt: str, text: str) -> list[str]:
         flags = re.IGNORECASE
     else:
         suffix = rf"{re.escape(requested)}(?![A-Za-zµμ])"
-        flags = 0 if len(requested) == 1 else re.IGNORECASE
+        # SI prefixes retain their case even in multi-letter symbols (mV vs MV).
+        flags = 0
     # PDF text layers often insert spaces around a decimal point (``0. 02``).
     # Removing only digit-adjacent spacing is deterministic and does not join
     # unrelated tokens or alter source storage.

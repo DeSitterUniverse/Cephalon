@@ -144,7 +144,7 @@ def build_evidence_ledger(
             structured = bool(source.table_id and source.table_operation and source.cells)
             matched_needs = []
             if named and requirement.get("requested_unit"):
-                qualifying = _contains_unit(requirement["requested_unit"], text)
+                qualifying = bool(evidence_need_coverage(requirement, text))
                 matched_needs = ["value"] if qualifying else []
                 score = float(qualifying)
             elif named and requirement.get("fact_query") and not structured:
@@ -391,6 +391,8 @@ def document_identity_matches(requirement: dict[str, Any], candidate: SourceChun
 
     if not requirement.get("named_document"):
         return True
+    if resolved := requirement.get("resolved_doc_id"):
+        return (candidate.get("doc_id") if isinstance(candidate, dict) else candidate.doc_id) == resolved
     aliases = requirement.get("requested_aliases") or document_aliases(str(requirement.get("requested_title") or ""))
     identities = _candidate_identity_strings(candidate)
     normalized_identities = [_normalized_identifier(value) for value in identities]
@@ -410,6 +412,39 @@ def document_identity_matches(requirement: dict[str, Any], candidate: SourceChun
             # filenames such as ``astronomy-02-oq-208-...``.
             return True
     return False
+
+
+def resolve_title(title: str, documents: list[dict[str, Any]]) -> str | None:
+    """Select an unambiguous filename for an extra search within the reader's scope.
+
+    A truncated download name must share several distinctive terms and beat
+    competing titles by a clear margin. Never break a tie using row order.
+    """
+    normalized = _normalized_identifier(title)
+    terms = _identifier_tokens(title)
+    if not normalized:
+        return None
+    exact, contained, overlaps = set(), set(), {}
+    for row in documents:
+        doc_id = row["doc_id"]
+        for name in (row["document_name"], row["document_path"]):
+            if not name:
+                continue
+            filename = re.split(r"[\\/]", name)[-1]
+            key = _normalized_identifier(filename)
+            if key == normalized:
+                exact.add(doc_id)
+            elif f" {normalized} " in f" {key} ":
+                contained.add(doc_id)
+            overlap = len(terms & _identifier_tokens(filename))
+            overlaps[doc_id] = max(overlaps.get(doc_id, 0), overlap)
+    matches = exact or contained
+    if matches:
+        return next(iter(matches)) if len(matches) == 1 else None
+    ranked = sorted(overlaps.items(), key=lambda item: item[1], reverse=True)
+    if not ranked or ranked[0][1] < 3 or (len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 2):
+        return None
+    return ranked[0][0]
 
 
 def _candidate_identity_strings(candidate: SourceChunk | dict[str, Any]) -> list[str]:
@@ -488,7 +523,7 @@ def evidence_need_coverage(requirement: dict[str, Any], evidence: str) -> float:
     if requirement.get("fact_query"):
         return _fact_coverage(requirement["fact_query"], evidence)
     if requirement.get("requested_unit"):
-        return float(_contains_unit(requirement["requested_unit"], evidence))
+        return float(_contains_unit(requirement["requested_unit"], _factual_lines(evidence)))
     needs = [str(value).casefold() for value in requirement.get("evidence_need", [])]
     if not needs:
         return 0.0
@@ -498,6 +533,14 @@ def evidence_need_coverage(requirement: dict[str, Any], evidence: str) -> float:
         if (pattern := EVIDENCE_NEED_PATTERNS.get(need)) is not None and pattern.search(evidence or "")
     )
     return matched / len(dict.fromkeys(needs))
+
+
+def named_evidence_score(requirement: dict[str, Any], text: str) -> float:
+    """Score a passage for reservation, independently of its retrieval rank."""
+    if requirement.get("fact_query") or requirement.get("requested_unit"):
+        score = evidence_need_coverage(requirement, text)
+        return score if score >= SUFFICIENT_TERM_COVERAGE else 0.0
+    return evidence_need_coverage(requirement, text) if is_qualifying_evidence(text) else 0.0
 
 
 def _terms(text: str) -> set[str]:
@@ -530,12 +573,20 @@ def _contains_unit(unit: str, evidence: str) -> bool:
     return bool(re.search(rf"[\d.]\s*{symbol}(?!\w)", evidence.replace("μ", "µ")))
 
 
+def _factual_lines(evidence: str) -> str:
+    if REFERENCE_ONLY_RE.search(evidence):
+        return ""
+    return "\n".join(
+        line for line in evidence.splitlines()
+        if not line.lstrip().startswith("#") and not line.rstrip(" \"'”").endswith("?")
+    )
+
+
 def _fact_coverage(question: str, evidence: str) -> float:
     """Conservative lexical check, excluding scope labels and question echoes."""
     question = SCOPE_SUFFIX.sub("", SCOPE_PREFIX.sub("", question))
     # A demo question or heading inside a document cannot answer itself.
-    lines = [line for line in evidence.splitlines() if not line.lstrip().startswith("#") and not line.rstrip(" \"'”").endswith("?")]
-    evidence = "\n".join(lines)
+    evidence = _factual_lines(evidence)
     required = _fact_terms(question)
     if not required or not evidence.strip():
         return 0.0

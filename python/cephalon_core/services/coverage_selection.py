@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .evidence_ledger import document_identity_matches, evidence_need_coverage, is_qualifying_evidence
+from .evidence_ledger import document_identity_matches, named_evidence_score
 
 
 RELEVANCE_WEIGHT = 0.42
@@ -36,7 +36,7 @@ SELECTION_STOPWORDS = {
 
 def select_coverage_aware_results(
     ranked: list[dict[str, Any]],
-    requirements: list[dict[str, str]],
+    requirements: list[dict[str, Any]],
     limit: int,
     *,
     anchor_ids: set[str] | None = None,
@@ -51,8 +51,26 @@ def select_coverage_aware_results(
     minimum, maximum = min(scores), max(scores)
     score_range = max(maximum - minimum, 1e-9)
     named_requirements = [item for item in requirements if item.get("named_document")]
-    requirements_by_id = {str(item["id"]): item for item in requirements}
-    requirement_terms = {item["id"]: _requirement_terms(item) for item in requirements}
+    # Compute identity, topic and unit matches once per candidate. The greedy
+    # pass can revisit the same passage for every available context slot.
+    terms_by_id = {row["id"]: _terms(str(row.get("text", ""))) for row in candidates}
+    generic_terms = {
+        requirement["id"]: _terms(requirement["text"])
+        for requirement in requirements if not requirement.get("named_document")
+    }
+    coverage_by_id = {}
+    for row in candidates:
+        values = {}
+        for requirement in requirements:
+            if requirement.get("named_document"):
+                value = (
+                    named_evidence_score(requirement, str(row.get("text", "")))
+                    if document_identity_matches(requirement, row) else 0.0
+                )
+            else:
+                value = _coverage(generic_terms[requirement["id"]], terms_by_id[row["id"]])
+            values[requirement["id"]] = round(value, 6)
+        coverage_by_id[row["id"]] = values
     eligible = [
         item for item in candidates
         if (
@@ -64,13 +82,11 @@ def select_coverage_aware_results(
     # A low-scoring but qualifying chunk from an explicitly named paper is a
     # higher-value recall target than a generic high-scoring distractor. Keep
     # it in the bounded selection window so the reservation pass can see it.
+    eligible_ids = {row["id"] for row in eligible}
     for item in candidates:
-        if any(
-            document_identity_matches(requirement, item)
-            and is_qualifying_evidence(str(item.get("text", "")))
-            and evidence_need_coverage(requirement, str(item.get("text", ""))) >= MIN_REQUIREMENT_COVERAGE
-            for requirement in named_requirements
-        ) and item not in eligible:
+        if item["id"] not in eligible_ids and any(
+            coverage_by_id[item["id"]][requirement["id"]] > 0 for requirement in named_requirements
+        ):
             eligible.append(item)
 
     selected: list[dict[str, Any]] = []
@@ -90,10 +106,7 @@ def select_coverage_aware_results(
         if len(selected) >= limit:
             break
         matching = [
-            item for item in remaining
-            if document_identity_matches(requirement, item)
-            and is_qualifying_evidence(str(item.get("text", "")))
-            and evidence_need_coverage(requirement, str(item.get("text", ""))) >= MIN_REQUIREMENT_COVERAGE
+            item for item in remaining if coverage_by_id[item["id"]][requirement["id"]] > 0
         ]
         if not matching:
             continue
@@ -103,21 +116,13 @@ def select_coverage_aware_results(
             # a lower-ranked substantive span that actually answers the
             # requested contribution/result/method/limitation need.
             key=lambda item: (
-                evidence_need_coverage(requirement, str(item.get("text", ""))),
+                coverage_by_id[item["id"]][requirement["id"]],
                 float(item.get("score", 0.0)),
                 -int(item.get("rerank_rank", 0) or 0),
             ),
         )
         selected_item = dict(reserved)
-        coverage = {
-            key: round(
-                evidence_need_coverage(requirements_by_id[key], str(reserved.get("text", "")))
-                if requirements_by_id[key].get("named_document")
-                else _coverage(terms, _terms(str(reserved.get("text", "")))),
-                6,
-            )
-            for key, terms in requirement_terms.items()
-        }
+        coverage = coverage_by_id[reserved["id"]]
         payload = {
             "objective": round(float(reserved.get("score", 0.0)), 6),
             "normalized_relevance": 1.0,
@@ -136,7 +141,7 @@ def select_coverage_aware_results(
         reserved_named_ids.append(str(selected_item.get("id")))
         reserved_named_requirement_ids.append(str(requirement["id"]))
         covered_requirements.add(str(requirement["id"]))
-        selected_terms.append(_terms(str(selected_item.get("text", ""))))
+        selected_terms.append(terms_by_id[selected_item["id"]])
         selected_docs.add(str(selected_item.get("doc_id", "")))
         if selected_item.get("parent_id"):
             selected_parents.add(str(selected_item["parent_id"]))
@@ -146,19 +151,9 @@ def select_coverage_aware_results(
         best_item = None
         best_payload = None
         for item in remaining:
-            item_terms = _terms(str(item.get("text", "")))
+            item_terms = terms_by_id[item["id"]]
             normalized_relevance = (float(item.get("score", 0.0)) - minimum) / score_range if maximum != minimum else 1.0
-            coverage = {
-                key: (
-                    evidence_need_coverage(requirements_by_id[key], str(item.get("text", "")))
-                    if requirements_by_id[key].get("named_document")
-                    and document_identity_matches(requirements_by_id[key], item)
-                    else _coverage(terms, item_terms)
-                    if not requirements_by_id[key].get("named_document")
-                    else 0.0
-                )
-                for key, terms in requirement_terms.items()
-            }
+            coverage = coverage_by_id[item["id"]]
             new_coverage = max(
                 (value for key, value in coverage.items() if key not in covered_requirements),
                 default=0.0,
@@ -183,7 +178,7 @@ def select_coverage_aware_results(
             payload = {
                 "objective": round(objective, 6),
                 "normalized_relevance": round(normalized_relevance, 6),
-                "requirement_coverage": {key: round(value, 6) for key, value in coverage.items()},
+                "requirement_coverage": coverage,
                 "new_requirement_coverage": round(new_coverage, 6),
                 "diversity_bonus": bool(diversity),
                 "structural_coherence": bool(coherence),
@@ -200,22 +195,13 @@ def select_coverage_aware_results(
         selected_item["context_selection"] = best_payload
         selected.append(selected_item)
         decisions.append({"chunk_id": selected_item.get("id"), **best_payload})
-        terms = _terms(str(selected_item.get("text", "")))
-        selected_terms.append(terms)
+        selected_terms.append(terms_by_id[selected_item["id"]])
         selected_docs.add(str(selected_item.get("doc_id", "")))
         if selected_item.get("parent_id"):
             selected_parents.add(str(selected_item["parent_id"]))
         covered_requirements.update(
             key for key, value in best_payload["requirement_coverage"].items()
-            if float(value) >= MIN_REQUIREMENT_COVERAGE
-            and (
-                not requirements_by_id[key].get("named_document")
-                or (
-                    document_identity_matches(requirements_by_id[key], selected_item)
-                    and is_qualifying_evidence(str(selected_item.get("text", "")))
-                    and evidence_need_coverage(requirements_by_id[key], str(selected_item.get("text", ""))) >= MIN_REQUIREMENT_COVERAGE
-                )
-            )
+            if value >= MIN_REQUIREMENT_COVERAGE
         )
         remaining = [item for item in remaining if item.get("id") != best_item.get("id")]
 
@@ -251,16 +237,6 @@ def _terms(text: str) -> set[str]:
 
 def _coverage(required: set[str], evidence: set[str]) -> float:
     return len(required & evidence) / len(required) if required else 0.0
-
-
-def _requirement_terms(requirement: dict[str, Any]) -> set[str]:
-    if requirement.get("named_document"):
-        return {
-            str(value).casefold()
-            for value in requirement.get("evidence_need", [])
-            if len(str(value)) >= 3
-        }
-    return _terms(str(requirement.get("text", "")))
 
 
 def _jaccard(left: set[str], right: set[str]) -> float:

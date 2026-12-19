@@ -319,6 +319,7 @@ def test_requested_unit_candidates_preserve_central_values_and_case():
         "197.5 ± 3.8 km", "14.0 +/- 3.2 km"
     ]
     assert requested_unit_values("What is expressed in M?", "33M parameters and 40m distance") == ["33M"]
+    assert requested_unit_values("What is expressed in mV?", "14 MV and 8 mV") == ["8 mV"]
     assert requested_unit_values("What is expressed in percent?", "The result was 40 percent (12.5%).") == [
         "40 percent", "12.5%"
     ]

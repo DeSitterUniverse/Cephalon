@@ -60,6 +60,28 @@ def retrieve(library, prompt, **options):
     return asyncio.run(retrieval.retrieve_context(library, prompt, QUERY, RagSettings(**options)))
 
 
+def test_comparison_recovers_missing_named_study_before_reranking_within_scope(library, tmp_path, monkeypatch):
+    text = "We introduce a novel sensor and demonstrate improved results in the experiment using multiple control groups and calibrated instruments."
+    north = index(library, tmp_path / "North Sensor Study.md", text + " Accuracy was 95%.")
+    south = index(library, tmp_path / "South Sensor Study.md", text + " Accuracy was 98%.")
+    question = 'Compare the results of "North Sensor Study" with "South Sensor Study".'
+
+    async def crowded_search(state, prompt, vector, settings):
+        with document_scope.selected_documents([north]):
+            return retrieval._dense_search(state, retrieval.vector_table_name(state), vector, 1), "dense"
+
+    monkeypatch.setattr(retrieval, "_search_once", crowded_search)
+    monkeypatch.setattr(retrieval, "rerank", lambda state, prompt, rows: rows)
+    _, sources, meta = retrieve(library, question, rerank_top_n=2)
+    assert [source.doc_id for source in sources] == [north, south]
+    assert meta["trace"]["named_recovery"]["added"] == 1
+    with document_scope.selected_documents([north]):
+        _, scoped, _ = retrieve(library, question, rerank_top_n=2)
+        assert [source.doc_id for source in scoped] == [north]
+    storage.execute(library.sqlite, "UPDATE documents SET stale_embedding = 1 WHERE id = ?", (south,))
+    assert [source.doc_id for source in retrieve(library, question, rerank_top_n=2)[1]] == [north]
+
+
 def test_staged_and_superseded_generations_recover_after_restart(library, tmp_path, monkeypatch):
     path = tmp_path / "scan.pdf"
 

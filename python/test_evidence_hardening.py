@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from cephalon_core.schemas import RagSettings, SourceChunk, TableCellCitation
-from cephalon_core.services import evaluation, generation, ingestion, retrieval, retrieval_control, support
+from cephalon_core.services import (
+    coverage_selection, evaluation, evidence_ledger, generation, ingestion, retrieval, retrieval_control, support,
+)
 
 
 POLICY = (Path(__file__).parents[1] / "docs/demo-files/support-policy.md").read_text(encoding="utf-8")
@@ -74,6 +76,30 @@ def test_explicit_document_lookup_accepts_a_short_fact():
     assert meta["evidence_status"] == "sufficient"
 
 
+@pytest.mark.parametrize(("question", "valid", "wrong"), [
+    ("Which voltage was expressed in mV?", "Panel A | 6 mV", "Panel B | 6 MV"),
+    ("What is the target for P2?", "| P2 | Target | 1 business day |", "| P4 | Target | Unknown |"),
+])
+def test_named_lookup_keeps_short_answers_through_selection_and_compression(question, valid, wrong):
+    prompt = question + ' Use "Support Policy" as the target document.'
+    requirements = evidence_ledger.plan_requirements(prompt, [])
+    rows = [
+        {"id": str(i), "doc_id": "d", "document_name": "Support Policy.md", "text": text, "score": score}
+        for i, (text, score) in enumerate([(wrong, 1.0), ("References: " + valid, 0.95), (valid, 0.01)])
+    ]
+    result, trace = coverage_selection.select_coverage_aware_results(rows, requirements, 1)
+    assert [r["text"] for r in result] == [valid]
+    assert trace["reserved_named_requirement_ids"] == ["R1"]
+    spans = [
+        retrieval.CompressionSource(source_id=row["id"], text=row["text"], rank=i + 1, score=row["score"],
+                                    doc_id="d", doc_name=row["document_name"])
+        for i, row in enumerate(rows)
+    ]
+    _, _, evidence = retrieval.compress_context(prompt, spans, 1, requirements)
+    assert evidence == {"2": valid}
+    assert _pack(prompt, "References: " + valid)[2]["no_answer"]
+
+
 def test_quoted_identifiers_keep_their_role_when_the_target_document_is_explicit():
     prompt = 'What is the response target for "P4"? Use "Support Policy" as the target source.'
     meta = _pack(prompt)[2]
@@ -81,6 +107,27 @@ def test_quoted_identifiers_keep_their_role_when_the_target_document_is_explicit
     assert len(meta["evidence_ledger"]["requirements"]) == 1
     assert "P4" in meta["evidence_ledger"]["requirements"][0]["fact_query"]
     assert not _pack(prompt.replace("P4", "P2"))[2]["no_answer"]
+
+
+def test_named_recovery_prefers_exact_names_and_declines_ties_or_directory_matches():
+    catalog = [
+        {"doc_id": "a", "document_name": "Sensor Record annex.pdf", "document_path": None},
+        {"doc_id": "b", "document_name": "Sensor Record.pdf", "document_path": None},
+        {"doc_id": "c", "document_name": None, "document_path": "/Ocean Temperature Series/fish.pdf"},
+    ]
+    assert evidence_ledger.resolve_title("Sensor Record", catalog) == "b"
+    assert evidence_ledger.resolve_title("Ocean Temperature Series", catalog) is None
+    assert evidence_ledger.resolve_title("Sensor", catalog) is None
+    assert evidence_ledger.resolve_title("Sensor Record", [*catalog, {**catalog[1], "doc_id": "d"}]) is None
+
+
+def test_truncated_download_names_require_clear_title_overlap():
+    documents = [
+        {"doc_id": "1", "document_name": "01-remote-radio-sensor-variance.pdf", "document_path": None},
+        {"doc_id": "2", "document_name": "02-remote-radio-signal.pdf", "document_path": None},
+    ]
+    assert evidence_ledger.resolve_title("Remote radio sensor variance in the field", documents) == "1"
+    assert evidence_ledger.resolve_title("Remote radio sensor activity in the field", documents) is None
 
 
 def test_real_comparison_still_requests_per_paper_topics():

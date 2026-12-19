@@ -23,8 +23,9 @@ from .layout_expansion import expand_layout_evidence
 from .evidence_ledger import (
     build_evidence_ledger,
     document_identity_matches,
-    is_qualifying_evidence,
+    named_evidence_score,
     plan_requirements,
+    resolve_title,
 )
 from .claim_verification import strip_hidden_reasoning
 from .coverage_selection import select_coverage_aware_results
@@ -545,6 +546,67 @@ def _attach_document_identities(app_state, results: list[dict[str, Any]]) -> Non
         result["document_path"] = paths.get(str(result.get("doc_id")), "")
 
 
+def _recover_named_passages(
+    app_state, prompt: str, query_vector: list[float], rows: list[dict], requirements: list[dict],
+) -> tuple[list[dict], dict[str, Any]]:
+    """Give a uniquely identified, missing paper a bounded chance at reranking.
+
+    Reuse the original query embedding. Local ranks are not global dense
+    anchors. Current versions are checked by the same searches as the main pass.
+    """
+    named = [r for r in requirements if r.get("named_document")]
+    stats = {"searched": 0, "added": 0}
+    if not named:
+        return [], stats
+    predicate, params = document_scope.current_filter()
+    catalog_limit = 4096
+    catalog = storage.fetchall(
+        app_state.sqlite,
+        f"""SELECT id AS doc_id, display_name AS document_name, path AS document_path
+            FROM documents WHERE {predicate} LIMIT ?""",
+        (*params, catalog_limit + 1),
+    )
+    if len(catalog) > catalog_limit:
+        return [], {**stats, "skipped": "catalog_limit"}
+    documents = [dict(row) for row in catalog]
+    added = []
+    seen = {row["id"] for row in rows}
+    for requirement in named:
+        target = resolve_title(requirement["requested_title"], documents)
+        if not target:
+            continue
+        requirement["resolved_doc_id"] = target
+        if any(
+            row["doc_id"] == target and named_evidence_score(requirement, row["text"])
+            for row in rows
+        ):
+            continue
+        stats["searched"] += 1
+        with document_scope.selected_documents([target]):
+            dense = _dense_search(app_state, vector_table_name(app_state), query_vector, 16)
+            # The title has already served its purpose. Do not let its many
+            # words obscure a short symbol or the question within that file.
+            unit = requirement.get("requested_unit")
+            search = unit or requirement.get("fact_query") or prompt
+            lexical_rows = _lexical_search(app_state, search, 8, keyword=bool(unit))
+        candidates = _fuse_rrf(dense, lexical_rows, 24)
+        qualifying = [
+            (named_evidence_score(requirement, row["text"]), row)
+            for row in candidates if row["id"] not in seen
+        ]
+        qualifying.sort(key=lambda pair: pair[0], reverse=True)
+        for score, row in qualifying[:2]:
+            if not score:
+                break
+            row["subquery_ids"] = [f"named-{requirement['id']}"]
+            seen.add(row["id"])
+            added.append(row)
+    stats["added"] = len(added)
+    if added:
+        _attach_document_identities(app_state, added)
+    return added, stats
+
+
 def _json_metadata(value: str | None, default: Any) -> Any:
     if not value:
         return default
@@ -870,7 +932,7 @@ def compress_context(
     query: str,
     sources: list[CompressionSource],
     max_sentences: int = 10,
-    requirements: list[dict[str, str]] | None = None,
+    requirements: list[dict[str, Any]] | None = None,
     coverage_aware: bool = True,
 ) -> tuple[str, dict[str, Any], dict[str, str]]:
     if not coverage_aware:
@@ -878,14 +940,8 @@ def compress_context(
     query_terms = _term_set(query)
     requirements = requirements or []
     requirement_terms = {
-        item["id"]: (
-            {str(value).casefold() for value in item.get("evidence_need", [])}
-            if item.get("named_document")
-            else _term_set(item["text"])
-        )
-        for item in requirements
+        item["id"]: _term_set(item["text"]) for item in requirements if not item.get("named_document")
     }
-    requirements_by_id = {item["id"]: item for item in requirements}
     named_requirements = [item for item in requirements if item.get("named_document")]
     candidates: list[dict[str, Any]] = []
     for source in sources:
@@ -896,6 +952,12 @@ def compress_context(
                 requirement_id: len(terms & block_terms) / len(terms) if terms else 0.0
                 for requirement_id, terms in requirement_terms.items()
             }
+            for requirement in named_requirements:
+                requirement_coverage[requirement["id"]] = (
+                    named_evidence_score(requirement, text)
+                    if document_identity_matches(requirement, {"doc_id": source.doc_id, "doc_name": source.doc_name})
+                    else 0.0
+                )
             preservation_bonus = _preservation_bonus(block_type, text)
             candidates.append({
                 "source_id": source.source_id,
@@ -932,12 +994,11 @@ def compress_context(
             break
         matching = [
             candidate for candidate in remaining
-            if document_identity_matches(requirement, candidate)
-            and is_qualifying_evidence(candidate["sentence"])
+            if candidate["requirement_coverage"][requirement["id"]] > 0
         ]
         if not matching:
             continue
-        reserved = max(matching, key=lambda item: item["score"])
+        reserved = max(matching, key=lambda item: (item["requirement_coverage"][requirement["id"]], item["score"]))
         kept.append(reserved)
         remaining.remove(reserved)
         terms = reserved["terms"]
@@ -972,13 +1033,6 @@ def compress_context(
         covers_new = any(
             requirement_id not in covered_requirements
             and coverage >= CONTEXT_REQUIREMENT_COVERAGE
-            and (
-                not requirements_by_id[requirement_id].get("named_document")
-                or (
-                    document_identity_matches(requirements_by_id[requirement_id], candidate)
-                    and is_qualifying_evidence(candidate["sentence"])
-                )
-            )
             for requirement_id, coverage in candidate["requirement_coverage"].items()
         )
         represents_new_source = candidate["source_id"] not in represented_sources
@@ -992,13 +1046,6 @@ def compress_context(
             requirement_id
             for requirement_id, coverage in candidate["requirement_coverage"].items()
             if coverage >= CONTEXT_REQUIREMENT_COVERAGE
-            and (
-                not requirements_by_id[requirement_id].get("named_document")
-                or (
-                    document_identity_matches(requirements_by_id[requirement_id], candidate)
-                    and is_qualifying_evidence(candidate["sentence"])
-                )
-            )
         )
 
     if not kept and candidates:
@@ -1246,6 +1293,16 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
         rerank_candidates = anchors + non_anchors
         rerank_started = time.perf_counter()
         await asyncio.to_thread(_attach_document_identities, app_state, rerank_candidates)
+        if not memory_only and settings.coverage_selection and any(r.get("named_document") for r in requirements):
+            recovery_started = time.perf_counter()
+            recovered, recovery = await asyncio.to_thread(
+                _recover_named_passages, app_state, prompt, query_vector, rerank_candidates, requirements,
+            )
+            trace["named_recovery"] = recovery
+            trace["latency"]["named_recovery_ms"] = round((time.perf_counter() - recovery_started) * 1000, 2)
+            if recovered:
+                rerank_candidates.extend(recovered)
+                search_modes.append("named_recovery")
         shortlist_started = time.perf_counter()
         submitted, budget = rerank_budget.shortlist(
             prompt, rerank_candidates, requirements,
