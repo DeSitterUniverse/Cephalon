@@ -23,12 +23,38 @@ _STATEMENT = re.compile(
     r"\b(?:is|are|was|were|has|have|we|our|aims?|addresses|analy[sz]es|"
     r"describes|examines|explores|investigates|presents|proposes|reports|shows)\b", re.I,
 )
+# In flattened page text a capital letter alone cannot distinguish a
+# heading from "see the Abstract". Allow a single wrap inside a reference.
+_REFERENCE_BEFORE = re.compile(
+    r"(?:\b(?:the|an|this|that|its|their|our|your|see|consult|under|in|from|word|term)\b|['’]s)"
+    r"[ \t]*(?:\r?\n[ \t]*)?$", re.I,
+)
+_REFERENCE_AFTER = re.compile(
+    r"(?:of\s+(?:a|an|another|the|this|that|our|their)\b|appears?\b|refers?\b|states?\b)", re.I,
+)
+_AFTER_INTRODUCTION = re.compile(
+    r"(?:(?:materials\s+and\s+)?methods|methodology|results|discussion|conclusions?)[ \t]*[.:\n\r—–]", re.I,
+)
 
 
 @lru_cache(maxsize=8)
 def _heading(section: str) -> re.Pattern:
-    names = "conclusions?" if section == "conclusions" else re.escape(section)
-    return re.compile(rf"\b(?:{names})\b[\s.:—–-]*", re.I)
+    names = "conclusions?" if section == "conclusions" else r"\s+".join(map(re.escape, section.split()))
+    return re.compile(rf"\b(?:{names})\b(?P<separator>[\s.:—–-]*)", re.I)
+
+
+def _is_heading(text: str, match: re.Match) -> bool:
+    before = text[max(0, match.start() - 64):match.start()]
+    separator = match["separator"]
+    if not separator or _REFERENCE_BEFORE.search(before):
+        return False
+    if not separator.isspace() or "\n" in separator:
+        return True
+    # A title and author block may run directly into a heading and prose.
+    # Reject only specific signs of a running sentence in that layout.
+    if _REFERENCE_AFTER.match(text, match.end()):
+        return False
+    return not before.strip() or before.rstrip(" \t").endswith("\n") or match[0][0].isupper()
 
 
 def requested(question: str) -> str | None:
@@ -48,17 +74,16 @@ def requested(question: str) -> str | None:
 def excerpt(text: str, section: str) -> tuple[int, str] | None:
     """Require a heading followed by complete prose before the next section."""
     for heading in islice(_heading(section).finditer(text), 4):
-        # A running sentence such as "see the introduction for..." cannot
-        # establish a section boundary. Retain common PDF title/author blocks.
-        label = text[heading.start():heading.end()]
-        if heading.start() and not (
-            label[0].isupper() or text[heading.start() - 1] == "\n" or label.rstrip().endswith((".", ":", "—", "–"))
-        ):
+        if not _is_heading(text, heading):
             continue
         cap = heading.start() + MAX_SECTION_CHARS
         # Keep lookahead outside the passage so a cutoff after "4." in
         # "4.8 m" cannot manufacture a sentence boundary.
         body = text[heading.end():cap + 64]
+        # Do not borrow the next section's first paragraph for an empty
+        # introduction. Structured abstracts may legitimately lead with Methods.
+        if section == "introduction" and _AFTER_INTRODUCTION.match(body):
+            continue
         if boundary := _NEXT.search(body):
             body = body[:boundary.start()]
         last = max((m.end() for m in re.finditer(r"[.!](?=\s|$)", body)
