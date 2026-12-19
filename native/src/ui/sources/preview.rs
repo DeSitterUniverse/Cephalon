@@ -1,9 +1,10 @@
 //! A single, in-memory page belongs to one citation. Neither the image source
 //! nor its filename is ever interpreted as a URL or opened by the frontend.
+use super::spans::Passage;
 use super::*;
 use crate::api::{PagePreviewRequest, PreviewPng};
 use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis};
-use gpui_kit::{img, point, RenderImage};
+use gpui_kit::{img, point, Pixels, RenderImage};
 use std::io::Cursor;
 
 pub(super) struct PagePreview {
@@ -11,6 +12,7 @@ pub(super) struct PagePreview {
     answer_id: Option<String>,
     chunk_id: String,
     state: PreviewState,
+    reader: Option<Reader>,
 }
 
 enum PreviewState {
@@ -22,7 +24,7 @@ enum PreviewState {
 struct Page {
     image: Arc<RenderImage>,
     highlighted: bool,
-    reader: Option<Reader>,
+    region: Option<[u32; 4]>,
 }
 
 #[derive(Default)]
@@ -36,6 +38,22 @@ impl Reader {
 
     fn scale(&self) -> f32 {
         1. + self.zoom_step as f32 * 0.25
+    }
+
+    fn width(&self, viewport_width: Pixels) -> Pixels {
+        (viewport_width - px(32.)).max(px(1.)).min(px(1200.)) * self.scale()
+    }
+
+    fn reveal(&self, page: &Page, viewport_width: Pixels) {
+        let Some([left, top, _, _]) = page.region else {
+            return;
+        };
+        // The server accounts for PDF rotation, cropping and scaling. Use the
+        // PNG pixel width for both axes because the image keeps its aspect ratio.
+        let width = self.width(viewport_width);
+        let scale = f32::from(width) / page.image.size(0).width.0 as f32;
+        let offset = |pixel: u32| px((40. - pixel as f32 * scale).min(0.));
+        self.scroll.set_offset(point(offset(left), offset(top)));
     }
 
     fn zoom(&mut self, delta: i8) {
@@ -54,27 +72,12 @@ impl Reader {
     }
 }
 
-fn valid_region(bounds: Option<&[f64]>) -> Option<[f64; 4]> {
-    let region: [f64; 4] = bounds?.try_into().ok()?;
-    let [x0, y0, x1, y1] = region;
-    (region.iter().all(|v| v.is_finite() && *v >= 0.) && x1 > x0 && y1 > y0).then_some(region)
-}
-
 impl SourceChunk {
-    pub(super) fn page_region(&self) -> Option<[f64; 4]> {
-        let table = self.table_id.is_some()
-            || self.block_type.as_deref() == Some("table")
-            || matches!(self.source_kind.as_deref(), Some("cell" | "table"));
-        let text_bounds = valid_region(self.bounding_box.as_deref());
-        let table_bounds = valid_region(self.table_bounding_box.as_deref());
-        if table {
-            table_bounds.or(text_bounds)
-        } else {
-            text_bounds.or(table_bounds)
-        }
-    }
-
-    fn page_request(&self, document: &Document) -> Option<PagePreviewRequest> {
+    fn page_request(
+        &self,
+        document: &Document,
+        passage: Passage<'_>,
+    ) -> Option<PagePreviewRequest> {
         if self.doc_id != document.id
             || !document.current()
             || self.version_state(Some(document)) != "current"
@@ -105,13 +108,13 @@ impl SourceChunk {
             index_generation: self.provenance["index_generation"]
                 .as_str()
                 .map(str::to_owned),
-            page_number: self.page_number.filter(|page| *page > 0)?,
-            bounding_box: self.page_region(),
+            page_number: passage.page?,
+            bounding_box: passage.region,
         })
     }
 }
 
-fn decode_page(png: PreviewPng) -> Result<(Arc<RenderImage>, bool), String> {
+fn decode_page(png: PreviewPng) -> Result<Page, String> {
     let mut reader =
         image::ImageReader::with_format(Cursor::new(png.bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
@@ -129,8 +132,15 @@ fn decode_page(png: PreviewPng) -> Result<(Arc<RenderImage>, bool), String> {
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }
+    let region = png.region.filter(|[_, _, right, bottom]| {
+        png.highlighted && *right <= pixels.width() && *bottom <= pixels.height()
+    });
     let image = RenderImage::new(vec![image::Frame::new(pixels)]);
-    Ok((Arc::new(image), png.highlighted))
+    Ok(Page {
+        image: Arc::new(image),
+        highlighted: png.highlighted,
+        region,
+    })
 }
 
 fn preview_error(error: ApiError) -> String {
@@ -158,10 +168,11 @@ impl Page {
 
 impl NativeApp {
     fn pdf_request(&self, source: &SourceChunk) -> Option<PagePreviewRequest> {
-        source.page_request(self.data.document(&source.doc_id)?)
+        let passage = source.passages(self.evidence.passage).selected();
+        source.page_request(self.data.document(&source.doc_id)?, passage)
     }
 
-    fn preview_source(&self) -> Option<(&ChatMessage, &SourceChunk)> {
+    pub(super) fn preview_source(&self) -> Option<(&ChatMessage, &SourceChunk)> {
         if self.boot != BootState::Ready || !self.right_open || self.panel != Panel::Sources {
             return None;
         }
@@ -170,7 +181,34 @@ impl NativeApp {
         Some((answer, source))
     }
 
-    fn request_page_preview(&mut self, cx: &mut Context<Self>) {
+    /// Only follow a selection automatically when the user was already
+    /// previewing this source.
+    pub(super) fn refresh_passage_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.evidence.preview.as_ref() else {
+            return;
+        };
+        let follow = !matches!(preview.state, PreviewState::Failed(_));
+        let zoom = preview.reader.as_ref().map(|r| r.zoom_step);
+        self.clear_page_preview(cx);
+        if follow {
+            self.request_page_preview(zoom, cx);
+        }
+    }
+
+    pub(in crate::ui) fn toggle_page_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(preview) = self.ready_preview() {
+            let open = preview.reader.is_none();
+            self.set_page_reader(open, window, cx);
+        } else {
+            self.request_page_preview(None, cx);
+        }
+    }
+
+    fn request_page_preview(&mut self, zoom: Option<u8>, cx: &mut Context<Self>) {
         let Some((answer, source)) = self.preview_source() else {
             return;
         };
@@ -191,6 +229,10 @@ impl NativeApp {
             answer_id: answer.id.clone(),
             chunk_id: source.chunk_id.clone(),
             state: PreviewState::Loading,
+            reader: zoom.map(|zoom_step| Reader {
+                zoom_step,
+                ..Default::default()
+            }),
         });
 
         let api = self.api.clone();
@@ -214,11 +256,7 @@ impl NativeApp {
                         return;
                     };
                     preview.state = match result {
-                        Ok((image, highlighted)) => PreviewState::Ready(Page {
-                            image,
-                            highlighted,
-                            reader: None,
-                        }),
+                        Ok(page) => PreviewState::Ready(page),
                         Err(error) => PreviewState::Failed(error),
                     };
                     cx.notify();
@@ -254,15 +292,27 @@ impl NativeApp {
         }
     }
 
-    fn ready_page_mut(&mut self) -> Option<&mut Page> {
-        match &mut self.evidence.preview.as_mut()?.state {
-            PreviewState::Ready(page) => Some(page),
-            _ => None,
+    fn ready_preview(&mut self) -> Option<&mut PagePreview> {
+        self.evidence
+            .preview
+            .as_mut()
+            .filter(|p| matches!(p.state, PreviewState::Ready(_)))
+    }
+
+    pub(in crate::ui) fn jump_to_region(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(PagePreview {
+            state: PreviewState::Ready(page),
+            reader: Some(reader),
+            ..
+        }) = self.evidence.preview.as_ref()
+        {
+            reader.reveal(page, window.viewport_size().width);
+            cx.notify();
         }
     }
 
     fn set_page_reader(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(page) = self.ready_page_mut() {
+        if let Some(page) = self.ready_preview() {
             page.reader = open.then(Reader::default);
             self.focus.focus(window, cx);
             cx.notify();
@@ -270,7 +320,7 @@ impl NativeApp {
     }
 
     fn zoom_page(&mut self, step: i8, cx: &mut Context<Self>) {
-        if let Some(reader) = self.ready_page_mut().and_then(|p| p.reader.as_mut()) {
+        if let Some(reader) = self.ready_preview().and_then(|p| p.reader.as_mut()) {
             reader.zoom(step);
             cx.notify();
         }
@@ -281,7 +331,7 @@ impl NativeApp {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(page) = self.ready_page_mut() else {
+        let Some(page) = self.ready_preview() else {
             return false;
         };
         let Some(reader) = page.reader.as_mut() else {
@@ -309,9 +359,10 @@ impl NativeApp {
     pub(super) fn render_page_preview(
         &self,
         source: &SourceChunk,
+        passage: Passage<'_>,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::Div> {
-        let request = self.pdf_request(source)?;
+        let request = source.page_request(self.data.document(&source.doc_id)?, passage)?;
         let mut pane = div().flex().flex_col().gap_2();
         let state = self.evidence.preview.as_ref().map(|preview| &preview.state);
         let mut actions = div().flex().items_center().flex_wrap().gap_1();
@@ -335,6 +386,7 @@ impl NativeApp {
                 actions = actions.child(
                     Button::new("expand-page")
                         .label("Expand page")
+                        .tooltip("Open page reader · Alt + P")
                         .compact()
                         .secondary()
                         .on_click(
@@ -367,10 +419,10 @@ impl NativeApp {
                 actions = actions.child(
                     Button::new("preview-page")
                         .label(label)
-                        .tooltip("Render the cited PDF revision on this device")
+                        .tooltip("Render the cited revision on this device · Alt + P")
                         .secondary()
                         .compact()
-                        .on_click(cx.listener(|app, _, _, cx| app.request_page_preview(cx))),
+                        .on_click(cx.listener(|app, _, _, cx| app.request_page_preview(None, cx))),
                 );
             }
         }
@@ -398,12 +450,12 @@ impl NativeApp {
         let PreviewState::Ready(page) = &preview.state else {
             return None;
         };
-        let reader = page.reader.as_ref()?;
+        let reader = preview.reader.as_ref()?;
         let (_, source) = self.preview_source()?;
-        let width = (window.viewport_size().width - px(32.))
-            .max(px(1.))
-            .min(px(1200.))
-            * reader.scale();
+        let width = reader.width(window.viewport_size().width);
+        if reader.scroll.bounds().size.width == px(0.) {
+            reader.reveal(page, window.viewport_size().width);
+        }
         let title = format!("{} · {}", source.label(), clamp_text(&source.doc_name, 60));
         let controls = div()
             .flex()
@@ -419,6 +471,15 @@ impl NativeApp {
                         cx.listener(|app, _, window, cx| app.set_page_reader(false, window, cx)),
                     ),
             )
+            .when(page.region.is_some(), |controls| {
+                controls.child(
+                    Button::new("page-jump")
+                        .label("Jump to highlight")
+                        .tooltip("Return to the cited region · Alt + J")
+                        .secondary()
+                        .on_click(cx.listener(|app, _, window, cx| app.jump_to_region(window, cx))),
+                )
+            })
             .child(
                 Button::new("page-zoom-out")
                     .label("−")
@@ -448,6 +509,7 @@ impl NativeApp {
                     .disabled(reader.zoom_step == Reader::MAX_STEP)
                     .on_click(cx.listener(|app, _, _, cx| app.zoom_page(1, cx))),
             );
+        let passages = source.passages(self.evidence.passage);
         let header = div()
             .flex()
             .items_center()
@@ -464,7 +526,10 @@ impl NativeApp {
                         .child(page.caption(preview.request.page_number)),
                 ),
             )
-            .child(controls);
+            .child(controls)
+            .when(passages.items.len() > 1, |header| {
+                header.child(self.passage_navigation(&passages, cx))
+            });
         let content = div()
             .id("pdf-reader-scroll")
             .flex_1()
@@ -526,7 +591,9 @@ mod tests {
     #[test]
     fn only_current_versioned_pdf_pages_can_be_requested() {
         let (source, document) = current_pdf();
-        let request = source.page_request(&document).unwrap();
+        let request = source
+            .page_request(&document, source.passages(None).selected())
+            .unwrap();
         assert_eq!(
             json!(request),
             json!({
@@ -551,7 +618,9 @@ mod tests {
                 ..document.clone()
             },
         ] {
-            assert!(source.page_request(&replacement).is_none());
+            assert!(source
+                .page_request(&replacement, source.passages(None).selected())
+                .is_none());
         }
         for old in [
             SourceChunk {
@@ -571,7 +640,9 @@ mod tests {
                 ..source.clone()
             },
         ] {
-            assert!(old.page_request(&document).is_none());
+            assert!(old
+                .page_request(&document, old.passages(None).selected())
+                .is_none());
         }
     }
 
@@ -579,18 +650,29 @@ mod tests {
     fn legacy_and_reindexed_citations_cannot_borrow_a_new_generation() {
         let (mut source, mut document) = current_pdf();
         source.version_status = Some("current".into());
-        assert!(source.page_request(&document).is_some());
+        assert!(source
+            .page_request(&document, source.passages(None).selected())
+            .is_some());
         source.provenance = json!({});
         assert_eq!(source.version_state(Some(&document)), "unverified_index");
-        assert!(source.page_request(&document).is_none());
+        assert!(source
+            .page_request(&document, source.passages(None).selected())
+            .is_none());
         document.active_generation = Some("new".into());
-        assert!(source.page_request(&document).is_none());
+        assert!(source
+            .page_request(&document, source.passages(None).selected())
+            .is_none());
         source.provenance = json!({"index_generation":"old"});
         assert_eq!(source.version_state(Some(&document)), "reindexed");
-        assert!(source.page_request(&document).is_none());
+        assert!(source
+            .page_request(&document, source.passages(None).selected())
+            .is_none());
         source.provenance = json!({"index_generation":"new"});
         assert_eq!(
-            source.page_request(&document).unwrap().index_generation,
+            source
+                .page_request(&document, source.passages(None).selected())
+                .unwrap()
+                .index_generation,
             document.active_generation
         );
     }
@@ -603,13 +685,39 @@ mod tests {
         assert_eq!(source.page_region(), Some([1., 2., 3., 4.]));
         source.source_kind = Some("cell".into());
         assert_eq!(
-            source.page_request(&document).unwrap().bounding_box,
+            source
+                .page_request(&document, source.passages(None).selected())
+                .unwrap()
+                .bounding_box,
             Some([10., 20., 30., 40.])
         );
         source.table_bounding_box = Some(vec![4., 2., 3., 4.]);
         assert_eq!(source.page_region(), Some([1., 2., 3., 4.]));
         source.bounding_box = Some(vec![f64::NAN, 2., 3., 4.]);
-        assert_eq!(source.page_request(&document).unwrap().bounding_box, None);
+        assert_eq!(
+            source
+                .page_request(&document, source.passages(None).selected())
+                .unwrap()
+                .bounding_box,
+            None
+        );
+    }
+
+    #[test]
+    fn reader_positions_the_highlight_from_png_pixels_at_each_zoom() {
+        let page = Page {
+            image: Arc::new(RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(600, 900),
+            )])),
+            highlighted: true,
+            region: Some([10, 480, 490, 510]),
+        };
+        let mut reader = Reader::default();
+        reader.reveal(&page, px(632.));
+        assert_eq!(reader.scroll.offset(), point(px(0.), px(-440.)));
+        reader.zoom(2);
+        reader.reveal(&page, px(632.));
+        assert_eq!(reader.scroll.offset(), point(px(0.), px(-680.)));
     }
 
     #[test]
@@ -622,22 +730,19 @@ mod tests {
             PreviewPng {
                 bytes: encoded.into_inner(),
                 highlighted,
+                region: None,
             }
         };
         for flag in [true, false] {
-            let (image, highlighted) = decode_page(png(1, flag)).unwrap();
-            assert_eq!(image.as_bytes(0), Some(&[240, 10, 7, 255][..]));
-            let page = Page {
-                image,
-                highlighted,
-                reader: None,
-            };
+            let page = decode_page(png(1, flag)).unwrap();
+            assert_eq!(page.image.as_bytes(0), Some(&[240, 10, 7, 255][..]));
             assert_eq!(page.caption(4).contains("Cited region highlighted"), flag);
             assert_eq!(page.caption(4).contains("No highlight"), !flag);
         }
         assert!(decode_page(png(2049, false)).is_err());
         assert!(decode_page(PreviewPng {
             bytes: b"not an image".to_vec(),
+            region: None,
             highlighted: false
         })
         .is_err());

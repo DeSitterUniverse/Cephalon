@@ -29,6 +29,19 @@ excerpt stays readable when a document is superseded. For a current PDF,
 request the page from Sources and choose **Expand page** to zoom. Use
 **Back to excerpt** to continue reading the answer.
 
+Some answers cite a group of passages. Select a passage to see its own
+page and copy its exact text. The viewer does not guess a highlight when
+the same words appear twice or when only page text could be verified.
+These shortcuts are available while **Sources** is open.
+
+| Keys | Action |
+| --- | --- |
+| Alt+Left / Alt+Right | Select the previous or next source |
+| Alt+Up / Alt+Down | Select the previous or next passage in that source |
+| Alt+C | Copy the current passage |
+| Alt+P | Open the PDF preview or toggle its size |
+| Alt+J | Jump to the highlighted region |
+
 A page request includes the content hash, index generation, one-based page
 number and available region in top-left page coordinates. The backend opens
 the registered PDF, checks the indexed generation and renders a verified

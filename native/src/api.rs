@@ -204,9 +204,15 @@ impl ApiClient {
             return Err(parse_error_response(response));
         }
         let headers = response.headers();
-        let highlighted = headers
-            .get("X-Region-Highlighted")
-            .is_some_and(|h| h == "true");
+        let highlighted = request.bounding_box.is_some()
+            && headers
+                .get("X-Region-Highlighted")
+                .is_some_and(|h| h == "true");
+        let region = headers
+            .get("X-Region-Bounds")
+            .filter(|_| highlighted)
+            .and_then(|header| header.to_str().ok())
+            .and_then(parse_region_pixels);
         let content_type = headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|h| h.to_str().ok())
@@ -220,6 +226,7 @@ impl ApiClient {
         Ok(PreviewPng {
             bytes: read_page_png(response)?,
             highlighted,
+            region,
         })
     }
 
@@ -729,6 +736,18 @@ pub struct PagePreviewRequest {
 pub struct PreviewPng {
     pub bytes: Vec<u8>,
     pub highlighted: bool,
+    /// Rendered pixels, distinct from the PDF points in PagePreviewRequest.
+    pub region: Option<[u32; 4]>,
+}
+
+fn parse_region_pixels(value: &str) -> Option<[u32; 4]> {
+    let mut parts = value.split(',');
+    let mut bounds = [0; 4];
+    for coordinate in &mut bounds {
+        *coordinate = parts.next()?.trim().parse().ok()?;
+    }
+    let [left, top, right, bottom] = bounds;
+    (parts.next().is_none() && left < right && top < bottom).then_some(bounds)
 }
 
 fn read_page_png(reader: impl std::io::Read) -> Result<Vec<u8>, ApiError> {
@@ -1240,6 +1259,24 @@ mod tests {
         decode_event_stream_event, decode_query_event, merge_conversation_messages, path_segment,
         Conversation, EventStreamEvent, EventStreamRefresh, QueryEvent, StoredMessage,
     };
+
+    #[test]
+    fn png_region_headers_must_be_four_ordered_pixel_coordinates() {
+        assert_eq!(
+            super::parse_region_pixels("12, 7, 400,32"),
+            Some([12, 7, 400, 32])
+        );
+        for invalid in [
+            "1,2,3",
+            "1,2,3,4,5",
+            "0,-1,2,3",
+            "2,3,2,4",
+            "0,8,1,3",
+            "2.5,1,3,4",
+        ] {
+            assert_eq!(super::parse_region_pixels(invalid), None);
+        }
+    }
 
     #[test]
     fn preview_streams_stop_at_the_eight_mib_limit() {

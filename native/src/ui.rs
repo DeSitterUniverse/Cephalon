@@ -1197,16 +1197,21 @@ impl NativeApp {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
-        if self.handle_page_reader_key(event, cx) {
+        if self.right_open && self.panel == Panel::Sources && modifiers.alt && !modifiers.control {
+            match key {
+                "left" => self.cycle_evidence(-1, cx),
+                "right" => self.cycle_evidence(1, cx),
+                "up" => self.cycle_passage(-1, cx),
+                "down" => self.cycle_passage(1, cx),
+                "c" => self.copy_passage(cx),
+                "p" => self.toggle_page_preview(window, cx),
+                "j" => self.jump_to_region(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
             return;
         }
-        if self.right_open
-            && self.panel == Panel::Sources
-            && modifiers.alt
-            && matches!(key, "left" | "right")
-        {
-            self.cycle_evidence(if key == "left" { -1 } else { 1 }, cx);
-            cx.stop_propagation();
+        if self.handle_page_reader_key(event, cx) {
             return;
         }
         if modifiers.control && !modifiers.alt {

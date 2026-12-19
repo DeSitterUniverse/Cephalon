@@ -522,10 +522,44 @@ fn narrow_viewport_keeps_drawers_reachable_and_shortcuts_work(cx: &mut TestAppCo
     .unwrap();
 }
 
+fn wait_for_button(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if cx
+            .update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(id).is_some()
+            })
+            .unwrap()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Expected {id}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn send_page_png(mut stream: std::net::TcpStream, highlighted: bool) {
+    use std::io::{Cursor, Write};
+    let mut encoded = Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(60, 90, image::Rgba([250, 245, 220, 255]))
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    let png = encoded.get_ref();
+    let bounds = if highlighted {
+        "X-Region-Bounds: 12,60,45,80\r\n"
+    } else {
+        ""
+    };
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nX-Region-Highlighted: {highlighted}\r\n{bounds}Content-Length: {}\r\nConnection: close\r\n\r\n",png.len()).unwrap();
+    stream.write_all(png).unwrap();
+}
+
 #[gpui_kit::test]
 fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
-    use std::io::{Cursor, Write};
-    use std::time::{Duration, Instant};
+    use std::io::Write;
 
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     server.set_nonblocking(true).unwrap();
@@ -573,32 +607,6 @@ fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
         })
         .unwrap();
     };
-    let wait_for = |cx: &mut TestAppContext, id: &'static str| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            cx.run_until_parked();
-            if cx
-                .update_window(window.into(), |_, window, cx| {
-                    window.render_frame(cx);
-                    window.try_find(id).is_some()
-                })
-                .unwrap()
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "Expected {id}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    let mut encoded = Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(60, 90, image::Rgba([250, 245, 220, 255]))
-        .write_to(&mut encoded, image::ImageFormat::Png)
-        .unwrap();
-    let respond = |mut stream: std::net::TcpStream| {
-        let png = encoded.get_ref();
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nX-Region-Highlighted: false\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",png.len()).unwrap();
-        stream.write_all(png).unwrap();
-    };
     click(cx, "preview-page");
     let (delayed, route, body) = loopback_request(cx, &server);
     assert_eq!(route, "POST /documents/paper%201/page-preview");
@@ -615,18 +623,18 @@ fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
     );
     // Page 1 arrives while page 2 is pending. It must not replace the saved
     // text or turn page 2's retry into a link to an unrelated page.
-    respond(delayed);
+    send_page_png(delayed, false);
     write!(
         failed,
         "HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
     )
     .unwrap();
     drop(failed);
-    wait_for(cx, "preview-page");
+    wait_for_button(cx, window, "preview-page");
     click(cx, "preview-page");
     let (stream, _, _) = loopback_request(cx, &server);
-    respond(stream);
-    wait_for(cx, "expand-page");
+    send_page_png(stream, false);
+    wait_for_button(cx, window, "expand-page");
     click(cx, "expand-page");
     cx.update_window(window.into(), |_, window, cx| {
         assert_eq!(window.find("page-zoom-out").disabled(), Some(true));
@@ -649,6 +657,104 @@ fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
         assert!(window.try_find("expand-page").is_none());
         assert!(window.try_find("preview-page").is_none());
         assert!(window.try_find("citation-copy").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sibling_passages_choose_their_own_page_and_exact_clipboard_text(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    let (window, app) = workspace(cx, 760., 540.);
+    let text = "Å🚀試\r\nβ ✓\n???\n...";
+    app.update(cx,|app,cx|{
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.data.documents = vec![super::Document {
+            id:"id".into(),name:"Report".into(),path:"report.pdf".into(),
+            status:"ready".into(),chunks:3,content_hash:Some("v".into()),
+            active_generation:Some("g".into()),..Default::default()
+        }];
+        app.invalidate_document_views();
+        let source = super::SourceChunk {
+            doc_id:"id".into(), doc_name:"Report".into(), document_version:Some("v".into()),
+            source_id:Some("S1".into()),chunk_id:"hit".into(),page_number:Some(1),
+            bounding_box:Some(vec![1.,1.,2.,2.]),evidence_text:Some(text.into()),
+            provenance:json!({"index_generation":"g","evidence_spans":[
+                {"resolution":"exact","chunk_id":"peer","page_number":4,"bounding_box":[4,40,55,75],"evidence_start":0,"evidence_end":3},
+                {"resolution":"exact","chunk_id":"layer","block_type":"page_text","page_number":7,"evidence_start":5,"evidence_end":8},
+                {"resolution":"ambiguous","page_number":1,"evidence_start":9,"evidence_end":12},
+                {"resolution":"unresolved","page_number":1,"evidence_start":13,"evidence_end":16}
+            ]}),..Default::default()
+        };
+        app.messages=vec![super::ChatMessage::from(&crate::api::StoredMessage {
+            id:"answer".into(), role:"assistant".into(), content:"Trial [[src:S1]]".into(),
+            sources:vec![source],..Default::default()
+        })];
+        app.show_evidence(Some("answer".into()),0,cx);
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        app.read(cx).focus_handle(cx).focus(window, cx);
+        assert!(window.try_find("passage-page-1").is_none());
+        window.press("alt-c", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("Å🚀試")
+        );
+        window.click("passage-page-7", cx);
+        window.click("citation-copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("β ✓")
+        );
+        window.click("copy-all-passages", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(text)
+        );
+        window.press("alt-down", cx);
+        assert!(window.try_find("preview-page").is_none());
+        window.click("next-passage", cx);
+        assert!(window.try_find("preview-page").is_none());
+        window.click("passage-page-4", cx);
+        window.press("alt-p", cx);
+    })
+    .unwrap();
+    let (stream, _, body) = loopback_request(cx, &server);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({"page_number":4,"document_version":"v","index_generation":"g","bounding_box":[4.,40.,55.,75.]})
+    );
+    send_page_png(stream, true);
+    wait_for_button(cx, window, "expand-page");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("expand-page", cx);
+        window.click("page-jump", cx);
+        window.click("page-zoom-in", cx);
+        window.press("alt-down", cx);
+    })
+    .unwrap();
+    let (stream, _, body) = loopback_request(cx, &server);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({"page_number":7,"document_version":"v","index_generation":"g","bounding_box":null})
+    );
+    send_page_png(stream, false);
+    wait_for_button(cx, window, "collapse-page");
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(window.try_find("page-jump").is_none());
+        assert!(!window.find("page-zoom-out").disabled().unwrap_or_default());
+        window.press("escape", cx);
+        window.press("alt-down", cx);
+        assert!(window.try_find("expand-page").is_none());
+        assert!(window.try_find("preview-page").is_none());
+        window.press("alt-c", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("???")
+        );
     })
     .unwrap();
 }

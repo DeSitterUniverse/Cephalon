@@ -2,11 +2,14 @@
 //! A source excerpt is the saved evidence, never a replacement from today's index.
 use super::*;
 mod preview;
+mod spans;
+use spans::{Origin, Passages};
 
 #[derive(Default)]
 pub(super) struct Evidence {
     answer_id: Option<String>,
     index: usize,
+    passage: Option<usize>,
     diagnostics: bool,
     origin: Option<gpui_kit::ListOffset>,
     preview: Option<preview::PagePreview>,
@@ -37,12 +40,45 @@ impl SourceChunk {
     }
 
     pub(super) fn location(&self) -> String {
+        self.passage_location(&self.passages(None), false)
+    }
+
+    fn passage_location(&self, passages: &Passages<'_>, selected: bool) -> String {
         let mut parts = Vec::new();
-        if let Some(page) = self.page_number {
-            parts.push(match self.page_end.filter(|&end| end != page) {
-                Some(end) => format!("pp. {page}–{end}"),
-                None => format!("p. {page}"),
-            });
+        let item = passages.selected();
+        if item.origin == Origin::Legacy {
+            if let Some(page) = item.page {
+                parts.push(match self.page_end.filter(|&end| end > page) {
+                    Some(end) => format!("pp. {page}–{end}"),
+                    None => format!("p. {page}"),
+                });
+            }
+        } else if selected {
+            if let Some(page) = item.page {
+                parts.push(format!("p. {page}"));
+            }
+        } else {
+            let pages = passages.pages();
+            match pages.as_slice() {
+                [] => {}
+                [(page, _)] => parts.push(format!("p. {page}")),
+                _ => parts.push(format!(
+                    "pp. {}",
+                    pages
+                        .iter()
+                        .map(|(p, _)| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            }
+            if passages.items.iter().any(|item| item.warning().is_some()) {
+                parts.push("Uncertain location".to_owned());
+            }
+        }
+        // Section and table labels describe the retrieved chunk. Sibling
+        // text, including text on a different page, may have a different heading.
+        if !item.anchor || (!selected && passages.items.iter().any(|item| !item.anchor)) {
+            return parts.join(" · ");
         }
         if !self.heading_path.is_empty() {
             parts.push(self.heading_path.join(" › "));
@@ -166,6 +202,7 @@ impl NativeApp {
             origin: Some(self.chat_scroll.logical_scroll_top()),
             answer_id: answer_id.clone(),
             index,
+            passage: None,
             diagnostics: false,
             preview: None,
         };
@@ -180,6 +217,7 @@ impl NativeApp {
             let index = self.evidence.current_index(answer);
             self.evidence.answer_id = answer.id.clone();
             self.evidence.index = (index as isize + delta).rem_euclid(count as isize) as usize;
+            self.evidence.passage = None;
             self.evidence.diagnostics = false;
             self.details_scroll
                 .set_offset(gpui_kit::point(px(0.), px(0.)));
@@ -207,6 +245,7 @@ impl NativeApp {
         let count = answer.sources.len();
         let current = self.evidence.current_index(answer);
         let source = &answer.sources[current];
+        let passages = source.passages(self.evidence.passage);
         let mut list = div()
             .flex()
             .flex_col()
@@ -238,10 +277,14 @@ impl NativeApp {
                             .on_click(cx.listener(|app, _, _, cx| app.cycle_evidence(1, cx))),
                     ),
             )
-            .when_some(self.render_page_preview(source, cx), |list, preview| {
-                list.child(preview)
+            .when(passages.items.len() > 1, |list| {
+                list.child(self.passage_navigation(&passages, cx))
             })
-            .child(self.evidence_card(source, "citation", cx))
+            .when_some(
+                self.render_page_preview(source, passages.selected(), cx),
+                |list, preview| list.child(preview),
+            )
+            .child(self.source_card(source, "citation", &passages, true, cx))
             .child(
                 div()
                     .flex()
@@ -309,58 +352,79 @@ impl NativeApp {
         key: &str,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
+        self.source_card(source, key, &source.passages(None), false, cx)
+    }
+
+    fn source_card(
+        &self,
+        source: &SourceChunk,
+        key: &str,
+        passages: &Passages<'_>,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
         let document = self.data.document(&source.doc_id);
         let version = source.version_state(document);
-        let location = source.location();
-        let text_to_copy = source.quote().to_owned();
+        let item = passages.selected();
+        let location = source.passage_location(passages, selected);
+        let text_to_copy = if selected { item.text } else { source.quote() }.to_owned();
+        let full_quote = (selected && passages.items.len() > 1).then(|| source.quote().to_owned());
+        let show_location = selected || passages.items.len() == 1;
         let id = source.doc_id.clone();
-        let mut card =
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .rounded_lg()
-                .bg(panel_2())
-                .p_3()
-                .child(
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_lg()
+            .bg(panel_2())
+            .p_3()
+            .child(
+                div()
+                    .text_color(orange_light())
+                    .text_size(px(15.))
+                    .child(format!("{} · {}", source.label(), source.doc_name)),
+            )
+            .when(!location.is_empty(), |card| {
+                card.child(div().text_color(muted()).text_size(px(12.)).child(location))
+            })
+            .when_some(source.document_version.clone(), |card, revision| {
+                card.child(
                     div()
-                        .text_color(orange_light())
-                        .text_size(px(15.))
-                        .child(format!("{} · {}", source.label(), source.doc_name)),
+                        .text_color(muted())
+                        .text_size(px(12.))
+                        .child(format!("Revision {}", clamp_text(&revision, 12))),
                 )
-                .when(!location.is_empty(), |card| {
-                    card.child(div().text_color(muted()).text_size(px(12.)).child(location))
-                })
-                .when_some(source.document_version.clone(), |card, revision| {
-                    card.child(
-                        div()
-                            .text_color(muted())
-                            .text_size(px(12.))
-                            .child(format!("Revision {}", clamp_text(&revision, 12))),
-                    )
-                })
-                .when(version != "current", |card| {
-                    card.child(div().text_color(yellow()).text_size(px(12.)).child(match version {
-                "unavailable"=>"Original unavailable. Showing the saved excerpt.",
-                "changed"=>"The document has changed. This excerpt belongs to an earlier version.",
-                "reindexed"=>"The document was reindexed. Showing the saved excerpt.",
-                "unverified_index"=>"The index version is unknown. Showing the saved excerpt.",
-                _=>"Version not verified.",
-            }))
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{key}-excerpt")))
-                        .bg(panel_3())
-                        .border_l_2()
-                        .border_color(orange())
-                        .p_3()
-                        .text_size(px(14.))
-                        .text_color(text())
-                        .whitespace_normal()
-                        .child(text_to_copy.clone()),
-                );
-        if let Some(bounds) = source.page_region() {
+            })
+            .when(version != "current", |card| {
+                let notice = match version {
+                    "unavailable" => "Original unavailable. Showing the saved excerpt.",
+                    "changed" => {
+                        "The document has changed. This excerpt belongs to an earlier version."
+                    }
+                    "reindexed" => "The document was reindexed. Showing the saved excerpt.",
+                    "unverified_index" => {
+                        "The index version is unknown. Showing the saved excerpt."
+                    }
+                    _ => "Version not verified.",
+                };
+                card.child(div().text_color(yellow()).text_size(px(12.)).child(notice))
+            })
+            .when_some(item.warning().filter(|_| show_location), |card, warning| {
+                card.child(div().text_color(yellow()).text_size(px(12.)).child(warning))
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("{key}-excerpt")))
+                    .bg(panel_3())
+                    .border_l_2()
+                    .border_color(orange())
+                    .p_3()
+                    .text_size(px(14.))
+                    .text_color(text())
+                    .whitespace_normal()
+                    .child(text_to_copy.clone()),
+            );
+        if let Some(bounds) = item.region.filter(|_| show_location) {
             card = card.child(div().text_size(px(12.)).text_color(muted()).child(format!(
                 "Page region · ({:.1}, {:.1}) to ({:.1}, {:.1})",
                 bounds[0], bounds[1], bounds[2], bounds[3]
@@ -419,6 +483,11 @@ impl NativeApp {
                 .child(
                     Button::new(format!("{key}-copy"))
                         .label("Copy quote")
+                        .tooltip(if selected {
+                            "Copy this excerpt · Alt + C"
+                        } else {
+                            "Copy the saved quote"
+                        })
                         .compact()
                         .secondary()
                         .disabled(text_to_copy.is_empty())
@@ -429,6 +498,23 @@ impl NativeApp {
                             app.notify("Quote copied.", green(), cx);
                         })),
                 )
+                .when_some(full_quote, |actions, quote| {
+                    actions.child(
+                        Button::new("copy-all-passages")
+                            .label("Copy all")
+                            .tooltip(
+                                "Copy every excerpt from this source, with original line breaks",
+                            )
+                            .compact()
+                            .secondary()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    quote.clone(),
+                                ));
+                                app.notify("All excerpts copied.", green(), cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new(format!("{key}-open"))
                         .label(if version == "changed" {
