@@ -11,6 +11,7 @@ import re
 from .. import storage
 from ..schemas import SourceChunk
 from . import document_scope, evidence_ledger as ledger
+from . import section_overview
 
 
 MAX_DOCUMENTS = 4
@@ -82,6 +83,14 @@ def _best_passage(rows, terms: set[str], requirement: dict, anchors: list[Source
     for row in rows:
         if unsafe(row["text"]):
             continue
+        if section := requirement.get("requested_section"):
+            passage = section_overview.excerpt(row["text"], section)
+            if passage:
+                start, text = passage
+                if any(text in source.evidence_text for source in anchors):
+                    return None
+                return row, start, text
+            continue
         for start, text, abstract in _passages(row["text"]):
             if len(text) < 90 or ledger.REFERENCE_ONLY_RE.search(text):
                 continue
@@ -125,6 +134,8 @@ def supplements(
     for anchors in documents.values():
         anchor = anchors[0]
         requirement = next((r for r in named if ledger.document_identity_matches(r, anchor)), {})
+        if not named and (section := section_overview.requested(query)):
+            requirement = {"requested_section": section}
         if named and (not requirement or requirement.get("requested_unit")):
             continue
         if searched >= MAX_DOCUMENTS:

@@ -17,6 +17,7 @@ from typing import Any
 from unicodedata import normalize
 
 from ..schemas import SourceChunk
+from . import section_overview
 from .table_models import UNIT_SYMBOL, measurement_pattern
 
 
@@ -290,7 +291,8 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
         for title in named_targets:
             question = re.sub(rf'["“‘\x27]{re.escape(title)}["”’\x27]', " ", question, flags=re.IGNORECASE)
         question = " ".join(question.split()).strip(" .;,")
-        evidence_need = requested_evidence_needs(question)
+        section = section_overview.requested(question)
+        evidence_need = [] if section else requested_evidence_needs(question)
         unit = UNIT_REQUEST.search(question)
         return [
             {
@@ -300,6 +302,7 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
                 "named_document": True,
                 "requested_title": title,
                 "requested_aliases": document_aliases(title),
+                **({"requested_section": section} if section else {}),
                 "evidence_need": ["value"] if unit else evidence_need,
                 **({"requested_unit": unit.group(1)} if unit else {}),
                 **({"fact_query": question} if not evidence_need and not unit else {}),
@@ -583,6 +586,8 @@ def _factual_lines(evidence: str) -> str:
 def _fact_coverage(question: str, evidence: str) -> float:
     """Conservative lexical check, excluding scope labels and question echoes."""
     question = SCOPE_SUFFIX.sub("", SCOPE_PREFIX.sub("", question))
+    if section := section_overview.requested(question):
+        return float(section_overview.excerpt(evidence, section) is not None)
     # A demo question or heading inside a document cannot answer itself.
     evidence = _factual_lines(evidence)
     required = _fact_terms(question)

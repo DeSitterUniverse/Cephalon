@@ -147,3 +147,35 @@ def test_supplement_cannot_outlive_an_omitted_anchor(catalog):
     source = _anchor().model_copy(update={"evidence_text": "sensor drift " * 2000})
     _, visible, meta = _pack(catalog, source)
     assert not visible and meta["no_answer"]
+
+
+@pytest.mark.parametrize("question, heading", [
+    ("What is the main topic of the abstract?", "Abstract"),
+    ("Summarize the executive summary.", "Executive summary"),
+    ("What does the introduction focus on?", "Introduction"),
+    ("What do the authors discuss in the conclusions?", "Conclusions"),
+])
+def test_section_overview_needs_actual_prose_in_the_requested_section(catalog, question, heading):
+    prompt = f'{question} Use "Quartz dynamics" as the target paper.'
+    body = "We study helium transport in glass. The two chambers are connected through a permeable membrane under low pressure."
+    catalog.execute("UPDATE pdf_page_texts SET text = ? WHERE page_number=1",
+                    (f"Quartz dynamics. {heading} — {body} References [1] A. Author.",))
+    context, sources, meta = _pack(catalog, question=prompt)
+    assert not meta["no_answer"] and meta["evidence_status"] == "sufficient"
+    passage = next(s for s in sources if s.source_kind == "page_text")
+    assert passage.evidence_text.startswith(heading)
+    assert body in context and "A. Author" not in context
+    assert passage.requirement_ids == ["R1"]
+    catalog.execute("UPDATE pdf_page_texts SET text = ? WHERE page_number=1", (f"{heading}. References [1] {body}",))
+    assert _pack(catalog, question=prompt)[2]["no_answer"]
+
+
+@pytest.mark.parametrize("question", [
+    "What does the abstract say about lunar tides?",
+    "What is the main topic of the introduction?",
+    "Does the abstract define particle viscosity?",
+    "What does the abstract say about Run 42?",
+])
+def test_request_for_a_specific_fact_or_another_section_cannot_use_any_abstract(catalog, question):
+    prompt = f'{question} Use "Quartz dynamics" as the target paper.'
+    assert _pack(catalog, question=prompt)[2]["no_answer"]
