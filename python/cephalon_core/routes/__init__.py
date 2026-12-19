@@ -554,6 +554,38 @@ async def export_metrics(request: Request):
         return {"status": "failed", "path": None, "error": str(error)}
 
 
+async def _retrieve_for_turn(app_state, req, settings, history):
+    with chat_privacy.retention(req.private), document_scope.selected_documents(req.document_ids):
+        vector = await retrieval.get_query_embedding(app_state, req.prompt)
+        context, sources, meta = await retrieval_control.retrieve_with_gap_control(
+            app_state, req.prompt, vector, settings,
+            enable_gap_round=req.response_effort == "thorough" and settings.gap_retrieval,
+        )
+        context, sources = await asyncio.to_thread(
+            generation.prepare_answer_evidence, app_state, req.prompt, context, sources,
+            history, settings, meta, response_effort=req.response_effort,
+        )
+        if not document_scope.sources_current(app_state.sqlite, sources):
+            raise RuntimeError("The selected documents changed during retrieval. Retry the question.")
+        return context, sources, meta
+
+
+async def _wait_for_retrieval(request, cancellation, operation):
+    """Disconnects and Stop apply during retrieval and packing as well as generation."""
+    task = asyncio.create_task(operation)
+    try:
+        while not task.done():
+            if cancellation.is_cancelled() or await request.is_disconnected():
+                cancellation.abort()
+                return None
+            await asyncio.wait({task}, timeout=0.1)
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 @router.post("/query")
 async def chat_and_remember(request: Request, req: QueryRequest):
     app_state = state(request)
@@ -603,26 +635,20 @@ async def chat_and_remember(request: Request, req: QueryRequest):
 
     async def response_stream():
         answer_parts: list[str] = []
+        history = req.history if req.document_ids is None else []
         try:
             # Send an event immediately so slow embedding/retrieval cannot leave the UI
             # waiting for a response that has not begun streaming yet.
             yield _sse("phase", {"phase": "routing"})
             if retrieval_route["retrieve"]:
                 yield _sse("phase", {"phase": "retrieving"})
-                with chat_privacy.retention(req.private), document_scope.selected_documents(req.document_ids):
-                    query_vector = await retrieval.get_query_embedding(app_state, req.prompt)
-                    context, sources, query_meta = await retrieval_control.retrieve_with_gap_control(
-                        app_state,
-                        req.prompt,
-                        query_vector,
-                        rag_settings,
-                        enable_gap_round=req.response_effort == "thorough" and rag_settings.gap_retrieval,
-                    )
-                    if not document_scope.sources_current(app_state.sqlite, sources):
-                        raise RuntimeError("The selected documents changed during retrieval. Retry the question.")
-                query_meta["retrieval_route"] = retrieval_route
-                if cancellation.is_cancelled():
+                result = await _wait_for_retrieval(
+                    request, cancellation, _retrieve_for_turn(app_state, req, rag_settings, history),
+                )
+                if result is None or cancellation.is_cancelled():
                     return
+                context, sources, query_meta = result
+                query_meta["retrieval_route"] = retrieval_route
             else:
                 context, sources = "", []
                 query_meta = _empty_retrieval_meta(
@@ -670,7 +696,7 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                     app_state,
                     req.prompt,
                     context,
-                    req.history if req.document_ids is None else [],
+                    history,
                     rag_settings,
                     query_meta,
                     response_effort=req.response_effort,
@@ -698,6 +724,9 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             draft_verification = query_meta.get("claim_verification")
             if draft_verification is not None:
                 query_meta["draft_claim_verification"] = draft_verification
+                query_meta["repair_effect"] = support.repair_effect(
+                    draft_verification, support_payload["claim_validation"],
+                )
             # This is deliberately deterministic and runs after the optional
             # one-repair completion. The UI therefore reports the claims in the
             # prose that was actually stored, while the draft audit remains
@@ -721,7 +750,9 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                 key: query_meta[key]
                 for key in (
                     "completion_call_count",
+                    "prompt_packing",
                     "repair_attempted",
+                    "repair_effect",
                     "claim_verification",
                     "draft_claim_verification",
                     "final_answer_sanitized",

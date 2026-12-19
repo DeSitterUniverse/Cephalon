@@ -197,7 +197,7 @@ def _cell_keys(source: dict[str, Any]) -> set[tuple[str, str, str, str]]:
 
 
 def _matches_target(source: dict[str, Any], target: dict[str, Any]) -> bool:
-    for key in ("doc_id", "chunk_id", "table_id", "page_number"):
+    for key in ("doc_id", "table_id"):
         if target.get(key) is not None and source.get(key) != target[key]:
             return False
     if _version(target) and _version(source) != _version(target):
@@ -208,8 +208,22 @@ def _matches_target(source: dict[str, Any], target: dict[str, Any]) -> bool:
         return False
     if target.get("cell_refs") and not _cell_keys(target).intersection(_cell_keys(source)):
         return False
-    text = _source_text(source).casefold()
-    return all(str(term).casefold() in text for term in target.get("text_contains") or [])
+    text = _source_text(source)
+    spans = (source.get("provenance") or {}).get("evidence_spans") or []
+    if target.get("chunk_id") or target.get("page_number") is not None:
+        # A sibling's words cannot qualify the retrieval anchor, or vice versa.
+        locations = spans or [source]
+        matches = [
+            span for span in locations if all(
+                target.get(key) is None or span.get(key) == target[key] for key in ("chunk_id", "page_number")
+            )
+        ]
+        if not matches:
+            return False
+        text = "\n".join(
+            text[span.get("evidence_start", 0):span.get("evidence_end")] for span in matches
+        )
+    return all(str(term).casefold() in text.casefold() for term in target.get("text_contains") or [])
 
 
 def _source_text(source: dict[str, Any]) -> str:
@@ -276,6 +290,7 @@ def answer_metrics(
     cited = [
         s for s in sources
         if (sid := str(s.get("source_id") or "").upper()) in ids and counts[sid] == 1
+        and (s.get("evidence_text") is None or _source_text(s).strip())
     ]
     tag_count = len(ids) + malformed
     if tag_count:
@@ -292,7 +307,9 @@ def answer_metrics(
                 and (not versions[s["doc_id"]] or _version(s) in versions[s["doc_id"]])}
         metrics["citation_source_recall"] = _ratio(len(hits), len(docs))
     if chunks:
-        metrics["citation_chunk_recall"] = _ratio(len(chunks.intersection(s.get("chunk_id") for s in cited)), len(chunks))
+        metrics["citation_chunk_recall"] = _ratio(
+            sum(any(_matches_target(s, {"chunk_id": chunk}) for s in cited) for chunk in chunks), len(chunks),
+        )
 
     targets = gold or [{"chunk_id": c} for c in chunks] or [{"doc_id": d} for d in docs]
     labelled = all(any(t.get(k) for k in ("doc_id", "chunk_id", "table_id", "asset_id", "text_contains")) for t in targets)
@@ -317,7 +334,9 @@ def answer_metrics(
     # Correct source identity is necessary but does not prove that the claim
     # is supported. A wrong number in a compound claim vetoes the joint pass.
     if not expected_refusal and (targets or tag_count or sources):
-        claims = verify_answer_claims(visible, [_claim_source(s) for s in cited])["claims"]
+        audit = verify_answer_claims(visible, [_claim_source(s) for s in cited])
+        claims = audit["claims"]
+        metrics["claim_audit_complete"] = float(not audit["truncated"])
         supported = sum(c["entailment_status"] == "entailed" for c in claims)
         cited_claims = sum(bool(c["source_ids"]) for c in claims)
         metrics["claim_support_precision"] = _ratio(supported, cited_claims)
@@ -331,7 +350,7 @@ def answer_metrics(
                 "accepted_answer_match", "requirement_coverage", "numeric_accuracy", "citation_id_validity",
                 "citation_source_recall", "citation_chunk_recall", "citation_evidence_precision",
                 "citation_evidence_recall", "cell_citation_precision", "cell_citation_recall",
-                "claim_support_precision", "citation_completeness",
+                "claim_support_precision", "citation_completeness", "claim_audit_complete",
             ) if name in metrics
         ]
         metrics["end_to_end_pass"] = float(bool(text) and refused == expected_refusal and all(checks))

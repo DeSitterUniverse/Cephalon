@@ -67,7 +67,11 @@ LEDGER_STOPWORDS = {
 }
 SCOPE_PREFIX = re.compile(r"^\s*according\s+to\s+[^,;?]+[,;]\s*", re.IGNORECASE)
 SCOPE_SUFFIX = re.compile(r"\s+according\s+to\s+[^?;]+[?]?\s*$", re.IGNORECASE)
-YEAR_OR_ID = re.compile(r"\b(?:(?:19|20)\d{2}|[A-Za-z]+-?\d+)\b")
+YEAR_OR_ID = re.compile(r"\b(?:\d+|[A-Za-z]+-?\d+)\b")
+QUALIFIED_ID = re.compile(r"\b(?:run|trial|lot|sample|batch|group)\s+([A-Z])\b", re.IGNORECASE)
+QUALIFIERS = re.compile(
+    r"\b(?:oldest|youngest|highest|lowest|maximum|minimum|earliest|latest|median|mean|average)\b", re.IGNORECASE,
+)
 UNIT_REQUEST = re.compile(r"\b(?:expressed|measured|given|reported)\s+in\s+([A-Za-zµμ°]+|%)", re.IGNORECASE)
 NUMBER_WITH_UNIT_RE = re.compile(r"(?<!\w)(-?\d+(?:\.\d+)?)\s*(%|[a-zA-Zµμ°]+)?")
 NEGATION_RE = re.compile(r"\b(?:no|not|never|neither|without|failed to|did not|does not)\b", re.IGNORECASE)
@@ -135,7 +139,11 @@ def build_evidence_ledger(
                 continue
             structured = bool(source.table_id and source.table_operation and source.cells)
             matched_needs = []
-            if named and not structured:
+            if named and requirement.get("requested_unit"):
+                qualifying = _contains_unit(requirement["requested_unit"], text)
+                matched_needs = ["value"] if qualifying else []
+                score = float(qualifying)
+            elif named and not structured:
                 substantive = is_qualifying_evidence(text)
                 matched_needs = [
                     need for need in requirement["evidence_need"]
@@ -145,6 +153,8 @@ def build_evidence_ledger(
                 score = evidence_need_coverage(requirement, text)
             else:
                 score = _fact_coverage(raw_query if named else requirement["text"], text)
+                if structured and named:
+                    matched_needs = [need for need in requirement["evidence_need"] if need == "result"]
                 qualifying = score >= SUFFICIENT_TERM_COVERAGE or structured
                 if structured:
                     score = 1.0
@@ -209,7 +219,7 @@ def build_evidence_ledger(
             comparison_matrix.append({"title": requirement["requested_title"], "cells": cells})
         if requirement["id"] in conflicting_requirements:
             status = "conflicting"
-        elif qualifying and (len(matched) == len(needs) or any(item["structured"] for item in qualifying)):
+        elif qualifying and len(matched) == len(needs):
             status = "sufficient"
         elif ranked:
             status = "partial"
@@ -267,6 +277,7 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
     named_targets = extract_named_document_targets(raw_query)
     if named_targets:
         evidence_need = requested_evidence_needs(raw_query)
+        unit = UNIT_REQUEST.search(raw_query)
         return [
             {
                 "id": f"R{index}",
@@ -275,7 +286,8 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
                 "named_document": True,
                 "requested_title": title,
                 "requested_aliases": document_aliases(title),
-                "evidence_need": evidence_need,
+                "evidence_need": ["value"] if unit else evidence_need,
+                **({"requested_unit": unit.group(1)} if unit else {}),
             }
             for index, title in enumerate(named_targets[:MAX_REQUIREMENTS], start=1)
         ]
@@ -492,6 +504,12 @@ def _fact_terms(text: str) -> set[str]:
     return terms
 
 
+def _contains_unit(unit: str, evidence: str) -> bool:
+    if unit.casefold() in {"%", "percent"}:
+        return bool(re.search(r"[\d.]\s*(?:%|percent(?:age)?\b)", evidence, re.IGNORECASE))
+    return bool(re.search(rf"[\d.]\s*{re.escape(unit)}(?!\w)", evidence))
+
+
 def _fact_coverage(question: str, evidence: str) -> float:
     """Conservative lexical check, excluding scope labels and question echoes."""
     question = SCOPE_SUFFIX.sub("", SCOPE_PREFIX.sub("", question))
@@ -501,10 +519,11 @@ def _fact_coverage(question: str, evidence: str) -> float:
     required = _fact_terms(question)
     if not required or not evidence.strip():
         return 0.0
-    if not {s.casefold() for s in YEAR_OR_ID.findall(question)} <= {s.casefold() for s in YEAR_OR_ID.findall(evidence)}:
-        return 0.0
+    for pattern in (YEAR_OR_ID, QUALIFIED_ID, QUALIFIERS):
+        if not {s.casefold() for s in pattern.findall(question)} <= {s.casefold() for s in pattern.findall(evidence)}:
+            return 0.0
     for unit in UNIT_REQUEST.findall(question):
-        if not re.search(rf"[\d.]\s*{re.escape(unit)}(?!\w)", evidence):
+        if not _contains_unit(unit, evidence):
             return 0.0
     available = _fact_terms(evidence)
     if not available.difference(required):

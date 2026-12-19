@@ -40,7 +40,10 @@ HIDDEN_THINK_BLOCK_PATTERN = re.compile(
     r"<think\b[^>]*>.*?(?:</think\s*>|$)",
     re.IGNORECASE | re.DOTALL,
 )
-NUMBER_RE = re.compile(r"(?<![\w.-])(-?\d+(?:\.\d+)?)\s*(%|percent|[a-zA-Zµμ°]+)?", re.IGNORECASE)
+NUMBER_RE = re.compile(
+    r"(?<![\w.-])([−+\-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+    r"[ \t]*(%|[a-zA-Zµμ°]+)?", re.IGNORECASE,
+)
 NEGATION_RE = re.compile(r"\b(?:no|not|never|neither|without|failed to|did not|does not|was not|were not)\b", re.IGNORECASE)
 CLAIM_STOPWORDS = {
     "about", "after", "again", "also", "because", "before", "being", "between", "could", "does",
@@ -166,7 +169,7 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         if not clean or clean.startswith("<think>") or clean.startswith("</think>"):
             continue
         cited_ids = _cited_source_ids(clean)
-        claim_text = SOURCE_TAG_PATTERN.sub("", clean).strip(" -*#\t")
+        claim_text = re.sub(r"^(?:[-*•]\s+|#+\s*)", "", SOURCE_TAG_PATTERN.sub("", clean)).strip(" *#\t")
         claim_terms = _terms(claim_text)
         if len(claim_terms) < 2 and not NUMBER_RE.search(claim_text):
             continue
@@ -222,6 +225,10 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
             "claim_id": f"C{len(claims) + 1}",
             "text": claim_text,
             "source_ids": cited_ids,
+            "span_ids": [
+                span["id"] for source in known_sources
+                for span in source.provenance.get("evidence_spans", []) if span.get("id")
+            ],
             "invalid_source_ids": unknown_ids + [sid for sid, text in evidence_by_source.items() if not text.strip()],
             "status": claim_support_label(entailment),
             "entailment_status": entailment,
@@ -578,7 +585,8 @@ def _numeric_values(text: str) -> list[NumericValue]:
     values: list[NumericValue] = []
     for match in NUMBER_RE.finditer(text or ""):
         unit = _normalize_unit(match.group(2) or "")
-        values.append(NumericValue(float(match.group(1)), unit, match.group(0).strip()))
+        value = float(match.group(1).replace("−", "-").replace(",", ""))
+        values.append(NumericValue(value, unit, match.group(0).strip()))
     return values[:32]
 
 
@@ -589,6 +597,8 @@ def _normalize_unit(unit: str) -> str:
     if len(raw) == 1 and raw.isalpha():
         return raw
     lowered = raw.lower()
+    if lowered in {"and", "or", "for", "of", "to", "in", "by", "was", "were", "is", "are", "from"}:
+        return ""
     return UNIT_ALIASES.get(lowered, lowered)
 
 
@@ -597,6 +607,8 @@ def _compatible_units(left: str, right: str) -> bool:
 
 
 def _close(expected: float, actual: float) -> bool:
+    if expected.is_integer() and actual.is_integer():
+        return expected == actual
     tolerance = max(NUMERIC_ABSOLUTE_TOLERANCE, abs(expected) * NUMERIC_RELATIVE_TOLERANCE)
     return abs(expected - actual) <= tolerance
 

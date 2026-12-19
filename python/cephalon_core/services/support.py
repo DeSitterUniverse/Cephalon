@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import re
 from typing import Any
 
@@ -49,6 +50,8 @@ def classify_citation_support(
         "chunk_id": chunk_id,
         "source_id": source.source_id,
         "doc_id": source.doc_id,
+        "document_version": source.document_version,
+        "span_ids": [span["id"] for span in source.provenance.get("evidence_spans", []) if span.get("id")],
         "doc_name": source.doc_name,
         "source_kind": source.source_kind or "text",
         "table_id": source.table_id,
@@ -189,6 +192,36 @@ def validate_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict
     """Return deterministic entailment plus backward-compatible support aliases."""
 
     return verify_answer_claims(answer_text, sources)
+
+
+def repair_effect(draft_verification: dict, final_verification: dict) -> dict:
+    """Compare deterministic checks without assuming claims stayed in order.
+
+    Match normalized statements, ignoring numeric edits and citation changes.
+    Rewritten statements are reported as removals and additions. A removal
+    does not count as a verified fix.
+    """
+    before = draft_verification.get("deterministic") or draft_verification
+
+    def statements(audit, *, verified=False):
+        keys = Counter()
+        for claim in audit.get("claims", []):
+            if (claim.get("entailment_status") == "entailed") != verified:
+                continue
+            text = re.sub(r"(?<!\w)[+\-−]?\d+(?:[,.]\d+)*", "#", claim.get("text", "").casefold())
+            keys[" ".join(text.split()).rstrip(".!?")] += 1
+        return keys
+
+    initial = statements(before)
+    final = statements(final_verification)
+    remaining = initial & final
+    fixed = (initial - remaining) & (statements(final_verification, verified=True) - statements(before, verified=True))
+    return {
+        "fixed": fixed.total(), "remaining": remaining.total(),
+        "removed": (initial - remaining - fixed).total(), "introduced": (final - remaining).total(),
+        "complete": not (before.get("truncated") or final_verification.get("truncated")),
+        "method": "deterministic_statement_match",
+    }
 
 
 def sources_from_context(context: str) -> list[SourceChunk]:

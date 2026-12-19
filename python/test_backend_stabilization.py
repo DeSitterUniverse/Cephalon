@@ -279,9 +279,13 @@ def test_thorough_response_effort_drafts_then_refines(monkeypatch):
     assert calls[1]["settings"].max_tokens == 4096
     assert calls[1]["response_format"]["type"] == "json_schema"
     assert calls[2]["settings"].max_tokens == 6144
-    assert "Draft answer with one gap." in calls[2]["messages"][0]["content"]
-    assert "--- CLAIM AUDIT ---" in calls[2]["messages"][0]["content"]
-    assert '"claims":' in calls[2]["messages"][0]["content"]
+    assert "Draft answer with one gap." not in calls[2]["messages"][0]["content"]
+    assert "--- CLAIM AUDIT ---" not in calls[2]["messages"][0]["content"]
+    assert "The release changed." not in calls[2]["messages"][0]["content"]
+    assert calls[2]["messages"][-1]["role"] == "user"
+    assert "Draft answer with one gap." in calls[2]["messages"][-1]["content"]
+    assert "--- CLAIM AUDIT ---" in calls[2]["messages"][-1]["content"]
+    assert '"claims":' in calls[2]["messages"][-1]["content"]
 
 
 def test_response_effort_reserves_thinking_capacity_separately_from_final_output():

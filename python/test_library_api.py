@@ -1,4 +1,5 @@
 """Library reads and scoped queries must respect the active index."""
+import asyncio
 from unittest.mock import patch
 
 import pytest
@@ -7,6 +8,31 @@ from fastapi.testclient import TestClient
 from cephalon_core.app_factory import create_app
 from cephalon_core.config import Settings
 from cephalon_core.services import ingestion
+
+
+def test_stopping_before_generation_cancels_inflight_retrieval():
+    from cephalon_core.routes import _wait_for_retrieval
+    from cephalon_core.services.generation import CompletionCancellation
+
+    async def exercise():
+        cancelled = asyncio.Event()
+        signal = CompletionCancellation()
+
+        class Reader:
+            async def is_disconnected(self):
+                return False
+
+        async def hanging_search():
+            try:
+                signal.abort()
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        assert await _wait_for_retrieval(Reader(), signal, hanging_search()) is None
+        assert cancelled.is_set()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=2))
 
 
 @pytest.fixture
