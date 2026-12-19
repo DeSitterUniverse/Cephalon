@@ -14,6 +14,7 @@ executes generated code or model-produced expressions.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -41,9 +42,21 @@ HIDDEN_THINK_BLOCK_PATTERN = re.compile(
     r"<think\b[^>]*>.*?(?:</think\s*>|$)",
     re.IGNORECASE | re.DOTALL,
 )
+_UNIT_NAME = r"[a-zA-Zµμ°ΩÅ]+"
+_SUPERSCRIPT = r"[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+"
+_POWER_DIGITS = str.maketrans("⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹", "-+0123456789")
+_UNIT_POWER = rf"(?:\^[−+-]?\d+|[−-]?\d+|{_SUPERSCRIPT})"
+_UNIT_FACTOR = rf"{_UNIT_NAME}{_UNIT_POWER}?"
+_UNIT_PRODUCT = (
+    rf"{_UNIT_FACTOR}(?:[ \t]*[/·⋅][ \t]*{_UNIT_FACTOR}"
+    rf"|[ \t]+{_UNIT_NAME}{_UNIT_POWER})*"
+)
 NUMBER_RE = re.compile(
-    r"(?<![\w.-])([−+\-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
-    r"[ \t]*(%|[a-zA-Zµμ°]+)?", re.IGNORECASE,
+    # U+2212 is an explicit mathematical minus even against a variable.
+    # Do not start again at the unsigned digits of a signed expression.
+    r"((?:−[ \t]*|(?<![\w.−+-])(?:[+-][ \t]*)?)"
+    r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][−+-]?\d+)?)"
+    rf"[ \t]*(%|{_UNIT_PRODUCT})?",
 )
 NEGATION_RE = re.compile(r"\b(?:no|not|never|neither|without|failed to|did not|does not|was not|were not)\b", re.IGNORECASE)
 CLAIM_STOPWORDS = {
@@ -71,7 +84,31 @@ UNIT_ALIASES = {
     "grams": "g",
     "kilogram": "kg",
     "kilograms": "kg",
+    "meter": "m",
+    "meters": "m",
+    "metre": "m",
+    "metres": "m",
+    "liter": "L",
+    "liters": "L",
+    "litre": "L",
+    "litres": "L",
 }
+_UNIT_SYMBOL = re.compile(
+    r"(?:da|[qryzafpnµμmcdhkMGTPEZYRQ])?"
+    r"(?:m|s|g|A|K|mol|cd|rad|sr|Hz|N|Pa|J|W|C|V|F|Ω|S|Wb|T|H|lm|lx|Bq|Gy|Sv|kat|L|l|eV|B|b|cal|bar)"
+    r"|min|h|hr|d|kg|rpm|mph|ppm|ppb|ppt|psi|atm|ft|yd|lb|oz|gal|kWh|dB|bpm|bps|px"
+)
+
+
+def _measurement_unit(match: re.Match) -> str:
+    """A standalone lowercase word following a count is usually prose."""
+    unit = match.group(2) or ""
+    if not unit or match.end(1) == match.start(2):
+        return unit
+    if (unit.casefold() in UNIT_ALIASES or _UNIT_SYMBOL.fullmatch(unit)
+            or not unit.isascii() or not unit.isalpha() or unit.isupper() or any(c.isupper() for c in unit[1:])):
+        return unit
+    return ""
 
 
 @dataclass(frozen=True)
@@ -81,6 +118,7 @@ class NumericValue:
     value: float
     unit: str
     raw: str
+    uncertainty: float | None = None
 
 
 def strip_hidden_reasoning(text: str) -> str:
@@ -199,8 +237,13 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
             source_id: _term_coverage(claim_terms, _terms(evidence))
             for source_id, evidence in evidence_by_source.items()
         }
-        best_coverage = max(coverage_by_source.values(), default=0.0)
-        combined_evidence = "\n".join(evidence_by_source.values())
+        detached = {
+            sid for sid, passage in evidence_by_source.items()
+            if _detached_finding(claim_text, passage)
+        }
+        best_coverage = max((score for sid, score in coverage_by_source.items() if sid not in detached), default=0.0)
+        numeric_evidence = _subject_evidence(claim_text, evidence_by_source)
+        combined_evidence = "\n".join(numeric_evidence.values())
         numeric = _verify_numbers(claim_text, combined_evidence, known_sources)
         negation_conflict = _negation_conflict(claim_text, evidence_by_source)
         scalar_lookup = _is_scalar_lookup(claim_text) and numeric["status"] == "entailed"
@@ -223,6 +266,9 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         elif numeric["status"] in {"unsupported", "missing_cell", "ambiguous_operation"}:
             entailment = "unsupported"
             reason = numeric["reason"]
+        elif detached and len(detached) == len(evidence_by_source):
+            entailment = "unsupported"
+            reason = "The cited finding is stated about a different subject."
         elif scalar_lookup:
             entailment = "entailed"
             reason = "The stated value and unit match the cited evidence."
@@ -243,13 +289,13 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
             if len(known_sources) > 1 and status != "unsupported":
                 # The best matching passage cannot vouch for another tag.
                 # Recheck numbers locally, even when the terms are identical.
-                local = _verify_numbers(claim_text, evidence_by_source[sid], [source])
+                local = _verify_numbers(claim_text, numeric_evidence[sid], [source])
                 numerical_support = local["status"] in {"entailed", "not_applicable"}
                 if numeric["status"] == "entailed" and not numerical_support:
                     # An operand can establish a joint result without stating
                     # it alone. Confirm the proof actually needs this excerpt.
                     rest = [s for s in known_sources if s.source_id.upper() != sid]
-                    remaining = "\n".join(evidence_by_source[s.source_id.upper()] for s in rest)
+                    remaining = "\n".join(numeric_evidence[s.source_id.upper()] for s in rest)
                     numerical_support = _verify_numbers(claim_text, remaining, rest)["status"] != "entailed"
                 if not numerical_support:
                     status = "unsupported"
@@ -258,7 +304,7 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
                         status = "unsupported"
                     elif coverage_by_source[sid] < ENTAILED_TERM_COVERAGE:
                         status = "weak"
-            source_support[sid] = status
+            source_support[sid] = "unsupported" if sid in detached else status
         source_support.update({sid: "unsupported" for sid in unknown_ids})
         claims.append({
             "claim_id": f"C{len(claims) + 1}",
@@ -287,8 +333,9 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
 
 def _is_scalar_lookup(claim: str) -> bool:
     """Only the bare scalar or the exact deterministic lookup wrapper qualifies."""
-    value = claim.removeprefix("The named document reports ").strip(" *\t.")
-    return bool(NUMBER_RE.fullmatch(value))
+    value = claim.removeprefix("The named document reports ").strip().removesuffix(".").strip(" *\t")
+    values = _numeric_values(value)
+    return len(values) == 1 and values[0].raw == value
 
 
 def _summary(claims: list[dict[str, Any]]) -> dict[str, Any]:
@@ -313,6 +360,75 @@ def _summary(claims: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_EVIDENCE_BOUNDARY = re.compile(r"(?<=[.!?;])\s+|\n+|,\s+(?:whereas|while|but)\s+", re.I)
+
+
+def _detached_finding(claim: str, evidence: str) -> bool:
+    """Detect a past-tense finding explicitly assigned to another actor.
+
+    A sentence that just mentions the claimed subject cannot vouch for a
+    different experiment's result. Leave pronouns and short anaphora alone.
+    """
+    verb = re.search(r"\b\w{3,}ed\b", claim, re.I)
+    if not verb or not _EVIDENCE_BOUNDARY.search(evidence):
+        return False
+
+    def subject(prefix):
+        words = re.sub(r"\b\w+ly\b", "", prefix, flags=re.I)
+        return _terms(words) - {"our", "the", "and", "for", "its", "was", "has", "had"}
+
+    actor = subject(claim[:verb.start()])
+    outcome = _terms(claim[verb.end():]) - {"the", "and", "for"}
+    if not actor or not outcome:
+        return False
+    predicate = re.compile(rf"\b{re.escape(verb.group())}\b", re.I)
+    mentioned = different = False
+    for sentence in _EVIDENCE_BOUNDARY.split(evidence):
+        mentioned |= bool(actor & _terms(sentence))
+        match = predicate.search(sentence)
+        if not match or not outcome.intersection(_terms(sentence[match.end():])):
+            continue
+        prefix = sentence[:match.start()].strip()
+        other = subject(prefix)
+        if actor & other or len(other) < 2 or re.match(r"^(?:it|they|this|these|our|we)\b", prefix, re.I):
+            return False
+        different = True
+    return mentioned and different
+
+
+def _subject_evidence(claim: str, evidence: dict[str, str]) -> dict[str, str]:
+    """Require a direct reading to share its subject's sentence or row."""
+    if len(_numeric_values(claim)) != 1 or _is_scalar_lookup(claim):
+        return evidence
+    # An explicit calculation may legitimately need several rows or sources.
+    if re.search(r"\b(?:average|mean|sum|total|difference|differed|gap)\b", claim, re.I):
+        return evidence
+
+    def anchors(text):
+        # A value, its unit and common linking words cannot identify a subject.
+        prose = NUMBER_RE.sub(lambda m: "" if _measurement_unit(m) else (m.group(2) or ""), text)
+        labels = set(re.findall(r"\b[A-Z]{1,2}\b", prose.strip().removeprefix("A ")))
+        return labels | (_terms(prose) - {"the", "was", "are", "has", "had", "and", "for"})
+
+    subjects = anchors(claim)
+    shared = [
+        (sid, sentence, subjects & anchors(sentence))
+        for sid, passage in evidence.items()
+        for sentence in _EVIDENCE_BOUNDARY.split(passage)
+    ]
+    required = {term for _, _, hits in shared for term in hits}
+    # A count noun is part of the asserted subject. Reducing every
+    # "42 <noun>" to a bare scalar must not license a different outcome.
+    measurement = NUMBER_RE.search(claim)
+    if measurement.group(2) and not _measurement_unit(measurement):
+        required |= subjects & _terms(measurement.group(2))
+    selected = {sid: [] for sid in evidence}
+    for sid, sentence, hits in shared:
+        if hits == required:
+            selected[sid].append(sentence)
+    return {sid: "\n".join(sentences) for sid, sentences in selected.items()}
+
+
 def _verify_numbers(claim: str, evidence: str, sources: list[SourceChunk] | None = None) -> dict[str, Any]:
     claim_values = _numeric_values(claim)
     if not claim_values:
@@ -326,11 +442,16 @@ def _verify_numbers(claim: str, evidence: str, sources: list[SourceChunk] | None
     unsupported = False
     unit_mismatch = False
     for claim_value in claim_values:
-        direct = next((value for value in evidence_values if _compatible_units(claim_value.unit, value.unit) and _close(claim_value.value, value.value)), None)
+        direct = next((
+            value for value in evidence_values
+            if _compatible_units(claim_value.unit, value.unit) and _close(claim_value.value, value.value)
+            and (claim_value.uncertainty is None or
+                 (value.uncertainty is not None and _close(claim_value.uncertainty, value.uncertainty)))
+        ), None)
         if direct:
             checks.append({"claim_value": claim_value.raw, "status": "entailed", "method": "direct", "evidence_value": direct.raw})
             continue
-        derived = _derived_value(claim, claim_value, evidence_values)
+        derived = _derived_value(claim, claim_value, evidence_values) if claim_value.uncertainty is None else None
         if derived is not None:
             matches = _close(claim_value.value, derived[0])
             contradicted = contradicted or not matches
@@ -376,6 +497,8 @@ def _verify_structured_numbers(
     structured = [source for source in sources if source.table_id or source.cells or source.table_operation]
     if not structured:
         return None
+    if any(value.uncertainty is not None for value in claim_values):
+        return _structured_failure("unsupported", "A scalar cell cannot establish the stated uncertainty.")
     operations = {source.table_operation for source in structured if source.table_operation}
     if len(operations) != 1:
         return _structured_failure("ambiguous_operation", "Cited table sources do not identify one operation.")
@@ -635,15 +758,30 @@ def _derived_value(claim: str, target: NumericValue, evidence: list[NumericValue
 
 def _numeric_values(text: str) -> list[NumericValue]:
     values: list[NumericValue] = []
+    previous = None
     for match in NUMBER_RE.finditer(text or ""):
-        unit = _normalize_unit(match.group(2) or "")
-        value = float(match.group(1).replace("−", "-").replace(",", ""))
-        values.append(NumericValue(value, unit, match.group(0).strip()))
+        unit = _normalize_unit(_measurement_unit(match))
+        value = float(re.sub(r"[, \t]", "", match.group(1)).replace("−", "-"))
+        raw = match.group(0).strip() if unit else match.group(1)
+        # In "7 ± 1 mV" the unit applies to 7 and 1 is not a second reading.
+        if previous and text[previous.end():match.start()].strip() in {"±", "+/-", "+/"}:
+            central = values.pop()
+            if central.unit and unit and central.unit != unit:
+                unit = f"{central.unit} ± {unit}"
+            raw = text[previous.start():match.start() + len(raw)]
+            values.append(NumericValue(central.value, unit or central.unit, raw, abs(value)))
+        else:
+            values.append(NumericValue(value, unit, raw))
+        previous = match
+        if len(values) > 32:
+            break
     return values[:32]
 
 
 def _normalize_unit(unit: str) -> str:
-    raw = unit.strip().replace("μ", "µ")
+    raw = unit.strip().replace("μ", "µ").replace("⋅", "·").replace("−", "-")
+    raw = re.sub(r"[ \t]*([/·])[ \t]*", r"\1", raw)
+    raw = re.sub(_SUPERSCRIPT, lambda m: "^" + m.group().translate(_POWER_DIGITS), raw)
     # Spellings may be folded. SI symbols and prefixes must retain their
     # exact case, including mV vs MV, µA vs µa, and mHz vs MHz.
     lowered = raw.lower()
@@ -661,6 +799,8 @@ def _compatible_units(left: str, right: str) -> bool:
 
 
 def _close(expected: float, actual: float) -> bool:
+    if not math.isfinite(expected) or not math.isfinite(actual) or expected < 0 < actual or actual < 0 < expected:
+        return False
     if expected.is_integer() and actual.is_integer():
         return expected == actual
     tolerance = max(NUMERIC_ABSOLUTE_TOLERANCE, abs(expected) * NUMERIC_RELATIVE_TOLERANCE)
@@ -690,8 +830,15 @@ def _negation_conflict(claim: str, evidence_by_source: dict[str, str]) -> bool:
 def _claim_statements(answer_text: str) -> list[str]:
     answer_text = strip_hidden_reasoning(answer_text)
     tag = r"\[\[\s*src\s*:\s*[A-Za-z0-9_-]+\s*\]\]"
+    # Resolve emphasis before sentence boundaries, without eating e.g. x**2.
+    # Ordered list ordinals are not measurements. A bare "7. [[src:S1]]" is.
+    answer_text = re.sub(r"(?<!\w)(?:\*\*|__)|(?:\*\*|__)(?!\w)", "", answer_text)
+    answer_text = re.sub(r"(?m)^[ \t]*\d{1,3}[.)][ \t]+(?=[\w*])", "", answer_text)
+    answer_text = re.sub(
+        rf"({tag})[ \t]*(?:,|\band\b)[ \t]*(?={tag})", r"\1", answer_text, flags=re.I,
+    )
     normalized = re.sub(
-        rf"([.!?])\s+((?:{tag}\s*)+)",
+        rf"([.!?])[ \t]*(?:\n[ \t]*)?((?:{tag}[ \t]*)+)",
         lambda match: f"{match.group(1)} {match.group(2).strip()}\n",
         answer_text or "",
         flags=re.IGNORECASE,
