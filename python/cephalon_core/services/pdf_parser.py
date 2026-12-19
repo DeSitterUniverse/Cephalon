@@ -231,11 +231,18 @@ def _extract_embedded_images(
         if text_chars < MAX_DOCUMENT_PAGE_TEXT_CHARS:
             try:
                 raw = page.extract_text() or ""
+                # A malformed font map can return UTF-16 code units, including
+                # half of a mathematical symbol. Recombine valid pairs before
+                # applying offsets. Never invent a reading for an orphan.
+                if re.search(r"[\ud800-\udfff]", raw):
+                    raw = raw.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
                 limit = min(MAX_PAGE_TEXT_CHARS, MAX_DOCUMENT_PAGE_TEXT_CHARS - text_chars)
                 text = " ".join(unicodedata.normalize("NFC", raw).translate(_LIGATURES).split())[:limit]
                 if text and not _damaged(text):
                     page_texts[page_number] = text
                     text_chars += len(text)
+            except UnicodeError:
+                warnings.append(f"Page {page_number}: invalid Unicode in the secondary text layer. Layer omitted.")
             except Exception:
                 pass
         if total_bytes > MAX_TOTAL_IMAGE_BYTES:

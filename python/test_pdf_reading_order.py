@@ -32,6 +32,23 @@ def parse(tmp_path, *pages):
     return pdf_parser.parse_pdf(str(path))
 
 
+def test_invalid_secondary_text_does_not_break_parser_transport(tmp_path, monkeypatch):
+    from cephalon_core.services import documents, parser_worker
+
+    pages = [
+        SimpleNamespace(extract_text=lambda: "Measured \ud835\udc00 at 3 μm.", images=[]),
+        SimpleNamespace(extract_text=lambda: "Malformed \ud835 variable.", images=[]),
+        SimpleNamespace(extract_text=lambda: "Final observation.", images=[]),
+    ]
+    monkeypatch.setattr(pdf_parser, "PdfReader", lambda _: SimpleNamespace(pages=pages))
+    parse(tmp_path, *[[(50, 170, f"Valid native text on page {i}.")] for i in (1, 2, 3)])
+    document = documents._extract_document(str(tmp_path / "sample.pdf"))
+    result = parser_worker.DOCUMENT.validate_json(parser_worker.DOCUMENT.dump_json(document))
+    assert "Valid native text on page 2." in result.text
+    assert result.page_texts == {1: "Measured 𝐀 at 3 μm.", 3: "Final observation."}
+    assert any("Page 2" in warning and "Unicode" in warning for warning in result.warnings)
+
+
 def test_off_center_narrow_gutter_and_spanning_heading(tmp_path):
     # 34 characters in Courier end at x=244, leaving a 12pt gutter.
     parsed = parse(tmp_path, [
