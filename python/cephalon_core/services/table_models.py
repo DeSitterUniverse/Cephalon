@@ -16,7 +16,13 @@ MAX_TABLE_COLUMNS = 256
 MAX_TABLE_CELLS = 2_000_000
 MAX_CELL_CHARACTERS = 32_768
 
-_NUMBER = r"[−+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][−+-]?\d+)?"
+_MAGNITUDE = r"(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][−+-]?\d+)?"
+_NUMBER = rf"[−+-]?{_MAGNITUDE}"
+# A minus can be separated from its operand by PDF kerning. Keep the
+# original lexeme in the citation. An ASCII "- " can be a list marker.
+NEGATIVE_PREFIX = r"(?:−[^\S\r\n]*|(?i:\b(?:minus|negative))[^\S\r\n]+)"
+READING = rf"(?:{NEGATIVE_PREFIX}|(?<![\w.−+-])[+-]?){_MAGNITUDE}"
+READING_PATTERN = re.compile(READING)
 _NUMBER_PATTERN = re.compile(rf"^({_NUMBER})$")
 _PERCENT_PATTERN = re.compile(rf"^({_NUMBER})\s*%$")
 _UNIT_PATTERN = re.compile(rf"^({_NUMBER})\s*([A-Za-zµμ°][A-Za-z0-9µμ°/^·⋅.-]*)$")
@@ -30,6 +36,12 @@ def canonical_unit(symbol: str) -> str:
     return "%" if symbol.casefold() == "percent" else symbol.replace("μ", "µ")
 
 
+def numeric_literal(reading: str) -> str:
+    """Canonicalize a captured numeric token only, never the surrounding prose."""
+    signed = re.sub(rf"^{NEGATIVE_PREFIX}", "-", reading)
+    return re.sub(r"[, \t]", "", signed).replace("−", "-")
+
+
 @lru_cache(maxsize=64)
 def measurement_pattern(unit: str) -> re.Pattern[str]:
     """Capture the central value and retain the whole measurement for citation."""
@@ -38,7 +50,7 @@ def measurement_pattern(unit: str) -> re.Pattern[str]:
         re.escape(symbol).replace("µ", "[µμ]") + _UNIT_END
     )
     uncertainty = rf"(?:\s*(?:±|\+/-)\s*{_NUMBER})?"
-    return re.compile(rf"(?<![\w.−+-])({_NUMBER}){uncertainty}\s*{suffix}")
+    return re.compile(rf"({READING}){uncertainty}[^\S\r\n]*{suffix}")
 
 
 def stable_id(kind: str, *parts: object) -> str:

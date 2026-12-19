@@ -14,7 +14,7 @@ from typing import Any
 from .. import storage
 from ..schemas import SourceChunk
 from . import document_scope
-from .table_models import EXPLICIT_UNIT_REQUEST, canonical_unit, measurement_pattern
+from .table_models import EXPLICIT_UNIT_REQUEST, canonical_unit, measurement_pattern, numeric_literal
 from .table_planning import (
     PlanDecision,
     TableFilter,
@@ -50,7 +50,7 @@ def requested_unit_values(prompt: str, text: str) -> list[str]:
     # PDF text layers often insert spaces around a decimal point (``0. 02``).
     # Removing only digit-adjacent spacing is deterministic and does not join
     # unrelated tokens or alter source storage.
-    scan_text = re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", text)
+    scan_text = re.sub(r"(?<=\d)[^\S\r\n]*\.[^\S\r\n]*(?=\d)", ".", text)
     values = []
     for match in pattern.finditer(scan_text):
         value = " ".join(match.group(0).split())
@@ -1023,7 +1023,7 @@ def _unit_values(cell: dict[str, Any], target: str | None) -> list[tuple[str, st
     values = []
     for match in measurement_pattern(target).finditer(raw):
         try:
-            normalized = _decimal_text(Decimal(match.group(1).replace(",", "").replace("−", "-")))
+            normalized = _decimal_text(Decimal(numeric_literal(match.group(1))))
         except InvalidOperation:
             continue
         values.append((normalized, match.group(0)))

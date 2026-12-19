@@ -20,7 +20,7 @@ from .. import storage
 from ..schemas import SourceChunk
 from .claim_verification import SOURCE_TAG_PATTERN, strip_hidden_reasoning, verify_answer_claims
 from .support import SOURCE_LIKE_PATTERN
-from .table_models import measurement_pattern
+from .table_models import READING_PATTERN, measurement_pattern, numeric_literal
 
 METRICS_VERSION = 2
 
@@ -349,15 +349,12 @@ def _numeric_match(assertion: dict[str, Any], text: str) -> bool:
     expected = float(assertion["expected_value"])
     tolerance = max(0.0, float(assertion.get("tolerance", 0)))
     unit = str(assertion.get("unit") or "").strip()
-    pattern = measurement_pattern(unit) if unit else NUMBER_PATTERN
-    # A PDF can separate a minus from its operand with a thin space. An
-    # ASCII hyphen followed by a space can instead be a Markdown bullet.
-    text = re.sub(r"−[^\S\r\n]*(?=\d|\.\d)", "-", text)
+    pattern = measurement_pattern(unit) if unit else READING_PATTERN
     for match in pattern.finditer(text):
         if match.start() and text[match.start() - 1] in "-+−":
             continue
         value = match.group(1) if unit else match.group()
-        if abs(float(value.replace(",", "")) - expected) <= tolerance:
+        if abs(float(numeric_literal(value)) - expected) <= tolerance:
             return True
     return False
 

@@ -1,7 +1,7 @@
 """Verify cited answer claims textually and numerically.
 
 This deterministic verifier is the non-negotiable output boundary beneath the
-optional Gemma semantic audit. It assigns one of five entailment states:
+optional model audit. It assigns one of five entailment states:
 ``entailed``, ``partially_entailed``, ``unsupported``, ``contradicted``, or
 ``citation_missing``. Existing support-status aliases are emitted alongside the
 new states so stored conversations and older clients remain valid.
@@ -22,6 +22,7 @@ from typing import Any
 
 from ..schemas import SourceChunk
 from .citation_tags import CitationStream, expand_citations
+from .table_models import NEGATIVE_PREFIX, numeric_literal
 
 
 ENTAILMENT_STATES = {
@@ -54,7 +55,7 @@ _UNIT_PRODUCT = (
 NUMBER_RE = re.compile(
     # U+2212 is an explicit mathematical minus even against a variable.
     # Do not start again at the unsigned digits of a signed expression.
-    r"((?:−[ \t]*|(?<![\w.−+-])(?:[+-][ \t]*)?)"
+    rf"((?:{NEGATIVE_PREFIX}|(?<![\w.−+-])(?:[+-][ \t]*)?)"
     r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][−+-]?\d+)?)"
     rf"[ \t]*(%|{_UNIT_PRODUCT})?",
 )
@@ -836,7 +837,7 @@ def _numeric_values(text: str) -> list[NumericValue]:
     previous = None
     for match in NUMBER_RE.finditer(text or ""):
         unit = _normalize_unit(_measurement_unit(match))
-        value = float(re.sub(r"[, \t]", "", match.group(1)).replace("−", "-"))
+        value = float(numeric_literal(match.group(1)))
         raw = match.group(0).strip() if unit else match.group(1)
         # In "7 ± 1 mV" the unit applies to 7 and 1 is not a second reading.
         if previous and text[previous.end():match.start()].strip() in {"±", "+/-", "+/"}:
