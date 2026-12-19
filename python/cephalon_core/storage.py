@@ -659,6 +659,46 @@ def run_migrations(conn: sqlite3.Connection, settings: Settings) -> None:
         execute(conn, "CREATE INDEX IF NOT EXISTS idx_answer_message ON answer_records(message_id)")
         mark_migration(conn, "028_memory_cleanup")
 
+    if not migration_applied(conn, "029_job_checkpoints"):
+        executescript(conn, """
+            CREATE TABLE IF NOT EXISTS job_files (
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                error TEXT,
+                doc_id TEXT,
+                PRIMARY KEY(job_id, position)
+            );
+            CREATE INDEX IF NOT EXISTS idx_jobs_run_status ON jobs(reindex_run_id, status);
+            CREATE INDEX IF NOT EXISTS idx_jobs_queued ON jobs(created_at) WHERE status = 'queued';
+        """)
+        mark_migration(conn, "029_job_checkpoints")
+
+    if not migration_applied(conn, "030_collection_reviews"):
+        executescript(conn, """
+            CREATE TABLE IF NOT EXISTS collection_reviews (
+                id TEXT PRIMARY KEY,
+                question TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS review_documents (
+                review_id TEXT NOT NULL REFERENCES collection_reviews(id) ON DELETE CASCADE,
+                doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                document_version TEXT NOT NULL,
+                row_json TEXT,
+                PRIMARY KEY(review_id, doc_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_review_documents_doc ON review_documents(doc_id);
+            CREATE INDEX IF NOT EXISTS idx_reviews_status ON collection_reviews(status, created_at);
+        """)
+        mark_migration(conn, "030_collection_reviews")
+
     execute(
         conn,
         "INSERT OR IGNORE INTO documents (id, path, display_name, content_hash, chunk_count, status, type) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -850,7 +890,9 @@ def active_embedding_metadata(app_state=None) -> dict[str, int | str]:
     }
 
 
-def create_reindex_run(conn: sqlite3.Connection, mode: str, total_documents: int) -> dict[str, Any]:
+def create_reindex_run(
+    conn: sqlite3.Connection, mode: str, total_documents: int, *, commit: bool = True,
+) -> dict[str, Any]:
     import uuid
 
     now = int(time.time())
@@ -863,6 +905,7 @@ def create_reindex_run(conn: sqlite3.Connection, mode: str, total_documents: int
         VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (run_id, mode, status, total_documents, now, now, now if total_documents == 0 else None),
+        commit=commit,
     )
     return get_reindex_run(conn, run_id) or {}
 
@@ -873,7 +916,7 @@ def get_reindex_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | N
 
 
 def latest_reindex_run(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    row = fetchone(conn, "SELECT * FROM reindex_runs ORDER BY created_at DESC LIMIT 1")
+    row = fetchone(conn, "SELECT * FROM reindex_runs ORDER BY created_at DESC, rowid DESC LIMIT 1")
     return row_to_dict(row)
 
 
@@ -881,8 +924,11 @@ def refresh_reindex_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any]
     run = get_reindex_run(conn, run_id)
     if not run:
         return None
-    rows = fetchall(conn, "SELECT status FROM jobs WHERE reindex_run_id = ?", (run_id,))
-    counts = {status: sum(1 for row in rows if row["status"] == status) for status in ("queued", "running", "succeeded", "failed", "cancelled")}
+    rows = fetchall(
+        conn, "SELECT status, count(*) AS n FROM jobs WHERE reindex_run_id = ? GROUP BY status", (run_id,),
+    )
+    counts = dict.fromkeys(("queued", "running", "succeeded", "failed", "cancelled"), 0)
+    counts.update({row["status"]: row["n"] for row in rows})
     processed = counts["succeeded"] + counts["failed"] + counts["cancelled"]
     total = int(run["total_documents"])
     terminal = processed >= total

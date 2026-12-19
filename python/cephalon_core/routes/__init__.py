@@ -16,11 +16,13 @@ from ..services.claim_verification import strip_hidden_reasoning
 from ..validators import normalize_existing_path
 from .conversations import router as conversations_router
 from .documents import delete_document, get_documents, router as documents_router
+from .jobs import router as jobs_router
 
 
 router = APIRouter()
 router.include_router(documents_router)
 router.include_router(conversations_router)
+router.include_router(jobs_router)
 
 
 @router.post("/query/cancel/{request_id}")
@@ -353,88 +355,6 @@ async def ingest_endpoint(request: Request, req: IngestRequest):
     target_path = normalize_existing_path(req.path)
     job = await state(request).job_manager.enqueue_ingest(target_path, force_text=req.force_text)
     return {"job_id": job["id"], "status": job["status"], "message": "Ingestion queued."}
-
-
-async def _queue_reindex(request: Request, *, stale_only: bool) -> dict:
-    app_state = state(request)
-    if getattr(app_state, "retrieval_error", None):
-        raise HTTPException(status_code=503, detail=app_state.retrieval_error)
-    await asyncio.to_thread(ingestion.refresh_document_staleness, app_state, force_hash=True)
-    clause = "AND stale_embedding = 1" if stale_only else ""
-    rows = storage.fetchall(
-        app_state.sqlite,
-        # A reindex must retain its previous searchable document on failure.
-        # Include earlier interrupted runs with existing chunks, but never use
-        # document status as a job-queue state.
-        f"SELECT id, path, extraction_mode FROM documents WHERE type = 'file' AND (status = 'ready' OR chunk_count > 0) {clause} ORDER BY display_name, path",
-    )
-    run = storage.create_reindex_run(app_state.sqlite, "stale" if stale_only else "full", len(rows))
-    job_ids = []
-    for row in rows:
-        job = await app_state.job_manager.enqueue_ingest(
-            row["path"], kind="reindex", target_doc_id=row["id"], force_text=row["extraction_mode"] == "text", reindex_run_id=run["id"],
-        )
-        job_ids.append(job["id"])
-    app_state.reindex_required = bool(rows)
-    return {"status": run["status"], "run_id": run["id"], "mode": run["mode"], "total": len(rows), "job_ids": job_ids}
-
-
-@router.post("/reindex/full")
-async def reindex_full(request: Request):
-    return await _queue_reindex(request, stale_only=False)
-
-
-@router.post("/reindex/stale")
-async def reindex_stale(request: Request):
-    return await _queue_reindex(request, stale_only=True)
-
-
-@router.get("/reindex/progress")
-def reindex_progress(request: Request):
-    app_state = state(request)
-    stale_count = storage.fetchone(
-        app_state.sqlite, "SELECT COUNT(*) FROM documents WHERE type = 'file' AND stale_embedding = 1",
-    )[0]
-    run = storage.latest_reindex_run(app_state.sqlite)
-    if run is None:
-        return {
-            "status": "idle", "processed": 0, "total": 0, "succeeded": 0, "failed": 0,
-            "cancelled": 0, "stale_document_count": stale_count, "reindex_required": bool(stale_count),
-        }
-    return {
-        "run_id": run["id"],
-        "status": run["status"],
-        "processed": run["processed_documents"],
-        "total": run["total_documents"],
-        "succeeded": run["succeeded_documents"],
-        "failed": run["failed_documents"],
-        "cancelled": run["cancelled_documents"],
-        "stale_document_count": stale_count,
-        "reindex_required": bool(stale_count),
-    }
-
-
-@router.get("/jobs")
-def list_jobs(request: Request):
-    return {"jobs": state(request).job_manager.list_jobs()}
-
-
-@router.post("/jobs/{job_id}/cancel")
-async def cancel_job(request: Request, job_id: str):
-    try:
-        return await state(request).job_manager.cancel_job(job_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Job not found.") from exc
-
-
-@router.post("/jobs/{job_id}/retry")
-async def retry_job(request: Request, job_id: str):
-    try:
-        return await state(request).job_manager.retry_job(job_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Job not found.") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/retrieval/traces")
