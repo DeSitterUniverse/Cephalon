@@ -345,6 +345,11 @@ def test_requested_unit_candidates_preserve_central_values_and_case():
     assert requested_unit_values("What is expressed in M?", "The limit was 0. 02 M.") == ["0.02 M"]
 
 
+@pytest.mark.parametrize("boundary", ["\f", "\v", "\u2028", "\u2029", "\n", "\r\n"])
+def test_section_numbers_do_not_become_the_integral_part_of_a_reading(boundary):
+    assert requested_unit_values("What is expressed in kg?", f"Section 1.{boundary}25 kg") == ["25 kg"]
+
+
 @pytest.mark.parametrize(("wrong", "unit"), [("mV", "MV"), ("MW", "mW"), ("GB", "Gb"), ("m/s", "m"), ("cm2", "cm")])
 def test_plan_execute_and_raw_lookup_require_the_same_complete_unit(wrong, unit):
     raw = f"7 {wrong}"

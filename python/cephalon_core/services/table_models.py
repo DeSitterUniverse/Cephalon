@@ -16,6 +16,12 @@ MAX_TABLE_COLUMNS = 256
 MAX_TABLE_CELLS = 2_000_000
 MAX_CELL_CHARACTERS = 32_768
 
+# Tab and Unicode space separators (Zs). Line, paragraph and page
+# boundaries are never kerning between two parts of a decimal.
+HORIZONTAL_SPACE = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+SPACED_DECIMAL = rf"{HORIZONTAL_SPACE}*\.{HORIZONTAL_SPACE}*"
+
+
 def _magnitude(decimal: str) -> str:
     return rf"(?:\d+(?:,\d{{3}})*(?:{decimal}\d+)?|\.\d+)(?:[eE][−+-]?\d+)?"
 
@@ -54,7 +60,7 @@ def measurement_pattern(unit: str, *, spaced_decimal: bool = False) -> re.Patter
     suffix = r"(?:%|(?i:percent(?:age)?)\b)" if symbol == "%" else (
         re.escape(symbol).replace("µ", "[µμ]") + _UNIT_END
     )
-    magnitude = _magnitude(r"[^\S\r\n]*\.[^\S\r\n]*") if spaced_decimal else _MAGNITUDE
+    magnitude = _magnitude(SPACED_DECIMAL) if spaced_decimal else _MAGNITUDE
     uncertainty = rf"(?:\s*(?:±|\+/-)\s*[−+-]?{magnitude})?"
     return re.compile(rf"({_SIGN}{magnitude}){uncertainty}[^\S\r\n]*{suffix}")
 

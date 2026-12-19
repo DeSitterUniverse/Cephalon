@@ -22,7 +22,7 @@ from typing import Any
 
 from ..schemas import SourceChunk
 from .citation_tags import CitationStream, expand_citations
-from .table_models import NEGATIVE_PREFIX, numeric_literal
+from .table_models import HORIZONTAL_SPACE, NEGATIVE_PREFIX, SPACED_DECIMAL, numeric_literal
 
 
 ENTAILMENT_STATES = {
@@ -52,13 +52,22 @@ _UNIT_PRODUCT = (
     rf"{_UNIT_FACTOR}(?:[ \t]*[/·⋅][ \t]*{_UNIT_FACTOR}"
     rf"|[ \t]+{_UNIT_NAME}{_UNIT_POWER})*"
 )
-NUMBER_RE = re.compile(
+
+
+def _number_pattern(decimal_point: str, spacing: str) -> re.Pattern[str]:
     # U+2212 is an explicit mathematical minus even against a variable.
     # Do not start again at the unsigned digits of a signed expression.
-    rf"((?:{NEGATIVE_PREFIX}|(?<![\w.−+-])(?:[+-][ \t]*)?)"
-    r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][−+-]?\d+)?)"
-    rf"[ \t]*(%|{_UNIT_PRODUCT})?",
-)
+    return re.compile(
+        rf"((?:{NEGATIVE_PREFIX}|(?<![\w.−+-])(?:[+-][ \t]*)?)"
+        rf"(?:(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:{decimal_point}\d+)?|\.\d+)(?:[eE][−+-]?\d+)?)"
+        rf"{spacing}*(%|{_UNIT_PRODUCT})?",
+    )
+
+
+NUMBER_RE = _number_pattern(r"\.", r"[ \t]")
+# PDF extraction can leave horizontal whitespace around the decimal point.
+# Preserve the complete source lexeme for the citation and its audit trail.
+_EVIDENCE_NUMBER_RE = _number_pattern(SPACED_DECIMAL, HORIZONTAL_SPACE)
 NEGATION_RE = re.compile(r"\b(?:no|not(?!\s+only\b)|never|neither|without|failed to|\w+n['’]t)\b", re.I)
 CLAIM_STOPWORDS = {
     "about", "after", "again", "also", "because", "before", "being", "between", "could", "does",
@@ -110,6 +119,16 @@ def _measurement_unit(match: re.Match) -> str:
             or not unit.isascii() or not unit.isalpha() or unit.isupper() or any(c.isupper() for c in unit[1:])):
         return unit
     return ""
+
+
+def _evidence_numbers(text: str):
+    """Accept spaced decimals only for measurements, never two consecutive counts."""
+    for match in _EVIDENCE_NUMBER_RE.finditer(text):
+        if ("." in match[1] and not _measurement_unit(match)
+                and not text.startswith(("±", "+/-"), match.end())):
+            yield from NUMBER_RE.finditer(text, match.start(), match.end())
+        else:
+            yield match
 
 
 @dataclass(frozen=True)
@@ -364,6 +383,23 @@ def _summary(claims: list[dict[str, Any]]) -> dict[str, Any]:
 _EVIDENCE_BOUNDARY = re.compile(r"(?<=[.!?;])\s+|\n+|,\s+(?:whereas|while|but)\s+", re.I)
 
 
+def _evidence_sentences(text: str):
+    """A space after a PDF decimal point must not detach the reading from its subject."""
+    if not re.search(rf"\.{HORIZONTAL_SPACE}+\d", text):
+        yield from _EVIDENCE_BOUNDARY.split(text)
+        return
+    decimals = {
+        match.start(1) + match[1].index(".") + 1
+        for match in _evidence_numbers(text) if "." in match[1]
+    }
+    start = 0
+    for boundary in _EVIDENCE_BOUNDARY.finditer(text):
+        if boundary.start() not in decimals:
+            yield text[start:boundary.start()]
+            start = boundary.end()
+    yield text[start:]
+
+
 def _detached_finding(claim: str, evidence: str) -> bool:
     """Detect a past-tense finding explicitly assigned to another actor.
 
@@ -388,7 +424,7 @@ def _detached_finding(claim: str, evidence: str) -> bool:
         return False
     predicate = re.compile(rf"\b{re.escape(verb.group())}\b", re.I)
     mentioned = different = False
-    for sentence in _EVIDENCE_BOUNDARY.split(evidence):
+    for sentence in _evidence_sentences(evidence):
         mentioned |= bool(actor & _terms(sentence))
         match = predicate.search(sentence)
         if not match or not outcome.intersection(_terms(sentence[match.end():])):
@@ -408,7 +444,7 @@ def _detached_finding(claim: str, evidence: str) -> bool:
 def _subject_rows(passage: str):
     """Keep Markdown header terms with each row without lending it numbers."""
     if "|" not in passage:
-        for sentence in _EVIDENCE_BOUNDARY.split(passage):
+        for sentence in _evidence_sentences(passage):
             yield "", sentence
         return
     lines = passage.splitlines()
@@ -425,7 +461,7 @@ def _subject_rows(passage: str):
                     yield header, lines[index]
                     index += 1
                 continue
-        for sentence in _EVIDENCE_BOUNDARY.split(header):
+        for sentence in _evidence_sentences(header):
             yield "", sentence
 
 
@@ -498,7 +534,7 @@ def _verify_numbers(claim: str, evidence: str, sources: list[SourceChunk] | None
     structured = _verify_structured_numbers(claim, claim_values, sources or [])
     if structured is not None:
         return structured
-    evidence_values = _numeric_values(evidence)
+    evidence_values = _numeric_values(evidence, evidence=True)
     checks: list[dict[str, Any]] = []
     contradicted = False
     unsupported = False
@@ -790,7 +826,7 @@ def _direction_conflict(claim: str, evidence_text: str, claim_values: list[Numer
         change = re.search(r"\bfrom\s+(.+?)\s+to\s+(.+)", sentence, re.I)
         if not change or (subjects and subjects.isdisjoint(_subject_terms(sentence)[0])):
             continue
-        before, after = (_numeric_values(part) for part in change.groups())
+        before, after = (_numeric_values(part, evidence=True) for part in change.groups())
         if not before or not after:
             continue
         left, right = before[-1], after[0]
@@ -832,12 +868,13 @@ def _derived_value(claim: str, target: NumericValue, evidence: list[NumericValue
     return None
 
 
-def _numeric_values(text: str) -> list[NumericValue]:
+def _numeric_values(text: str, *, evidence: bool = False) -> list[NumericValue]:
     values: list[NumericValue] = []
     previous = None
-    for match in NUMBER_RE.finditer(text or ""):
+    matches = _evidence_numbers(text or "") if evidence else NUMBER_RE.finditer(text or "")
+    for match in matches:
         unit = _normalize_unit(_measurement_unit(match))
-        value = float(numeric_literal(match.group(1)))
+        value = float("".join(numeric_literal(match.group(1)).split()))
         raw = match.group(0).strip() if unit else match.group(1)
         # In "7 ± 1 mV" the unit applies to 7 and 1 is not a second reading.
         if previous and text[previous.end():match.start()].strip() in {"±", "+/-", "+/"}:

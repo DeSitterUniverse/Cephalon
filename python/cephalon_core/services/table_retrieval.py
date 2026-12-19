@@ -15,7 +15,7 @@ from typing import Any
 from .. import storage
 from ..schemas import SourceChunk
 from . import document_scope
-from .table_models import EXPLICIT_UNIT_REQUEST, canonical_unit, measurement_pattern, numeric_literal
+from .table_models import EXPLICIT_UNIT_REQUEST, SPACED_DECIMAL, canonical_unit, measurement_pattern, numeric_literal
 from .table_planning import (
     PlanDecision,
     TableFilter,
@@ -50,7 +50,7 @@ def _unit_matches(prompt: str, text: str) -> Iterator[tuple[int, int, str]]:
     pattern = measurement_pattern(unit_match.group(1), spaced_decimal=True)
     seen = set()
     for match in pattern.finditer(text):
-        raw = re.sub(r"(?<=\d)[^\S\r\n]*\.[^\S\r\n]*(?=\d)", ".", match.group())
+        raw = re.sub(rf"(?<=\d){SPACED_DECIMAL}(?=\d)", ".", match.group())
         value = " ".join(raw.split())
         if value not in seen:
             yield match.start(), match.end(), value
