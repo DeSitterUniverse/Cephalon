@@ -118,3 +118,15 @@ benchmark. Private artifacts and logs remain under
 - Stale A2 index: use explicit reindex; do not silently mix summary versions.
 - Gap timeout/error: the trace records the stop reason and the initial evidence
   remains valid.
+## Document parsing and OCR
+
+Cephalon parses PDFs and Office documents in a separate process with a 180-second deadline.
+The input limits are 128 MiB for PDF and Office files, 32 MiB for text, 2,000 PDF pages
+and 256 MiB of expanded Office archive data. The import queue shows file-level errors.
+
+For scanned pages, install Tesseract locally and set `CEPHALON_OCR=1` before launch.
+Put `tesseract` on PATH or set `CEPHALON_TESSERACT_BIN` to its full executable path.
+Reindex stale files after enabling or disabling OCR. Pages with missing or visibly
+corrupted native text are eligible for OCR, up to 64 pages with a 20-second limit per
+page inside the overall deadline. The stored region, page hash and confidence identify
+the recovered text. Check numerical values against the original scan.

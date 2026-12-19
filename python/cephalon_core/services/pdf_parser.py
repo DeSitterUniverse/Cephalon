@@ -3,18 +3,29 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 import hashlib
+import math
 import os
 import re
 import statistics
 from typing import Any
 
 import pdfplumber
+from pydantic import ConfigDict, with_config
 from pypdf import PdfReader
 
+from . import page_ocr, parser_limits
 from .table_models import StructuredTable, build_table
 
 
 PARSER_VERSION = "cephalon-pdf-layout-tables-2026-08"
+MAX_PAGES = 2000
+MAX_PAGE_POINTS = 14_400
+MAX_PAGE_WORDS = 25_000
+MAX_PAGE_TABLES = 100
+MAX_PAGE_IMAGES = 100
+MAX_IMAGE_COUNT = 1024
+MAX_IMAGE_PIXELS = 32_000_000
+MAX_TOTAL_IMAGE_BYTES = 48 * 1024 * 1024
 TABLE_SETTINGS = {
     "vertical_strategy": "lines",
     "horizontal_strategy": "lines",
@@ -44,6 +55,7 @@ class DocumentBlock:
         return self.heading_path[-1] if self.heading_path else None
 
 
+@with_config(ConfigDict(ser_json_bytes="base64", val_json_bytes="base64"))
 @dataclass
 class PdfAsset:
     asset_id: str
@@ -81,19 +93,42 @@ class _Line:
     column: int = 0
 
 
+def parser_version() -> str:
+    return f"{PARSER_VERSION}+{page_ocr.PROFILE}" if page_ocr.enabled() else PARSER_VERSION
+
+
+class _LayoutLimit(ValueError):
+    pass
+
+
 def parse_pdf(path: str) -> ParsedPdf:
+    if os.path.isfile(path):
+        parser_limits.check_source(path)
     warnings: list[str] = []
     blocks: list[DocumentBlock] = []
-    assets_by_page, asset_warnings = _extract_embedded_images(path)
-    warnings.extend(asset_warnings)
+    version = parser_version()
+    ocr_pages = 0
+    text_size = 0
     with pdfplumber.open(path, unicode_norm="NFKC") as pdf:
         page_count = len(pdf.pages)
+        if page_count > MAX_PAGES:
+            raise ValueError(f"PDF exceeds the {MAX_PAGES} page limit.")
+        for page in pdf.pages:
+            if not all(math.isfinite(float(d)) and 0 < float(d) <= MAX_PAGE_POINTS for d in (page.width, page.height)):
+                raise ValueError("PDF page dimensions exceed the supported range.")
+        assets_by_page, asset_warnings = _extract_embedded_images(path)
+        warnings.extend(asset_warnings)
         for page_number, page in enumerate(pdf.pages, start=1):
             try:
                 page_blocks = _parse_page(page, page_number, warnings)
+            except _LayoutLimit:
+                raise
             except Exception as exc:
                 warnings.append(f"Page {page_number}: layout parsing failed ({exc}).")
-                fallback = (page.extract_text(layout=True) or page.extract_text() or "").strip()
+                try:
+                    fallback = (page.extract_text(layout=True) or page.extract_text() or "").strip()
+                except Exception:
+                    fallback = ""
                 page_blocks = [
                     DocumentBlock(
                         text=fallback,
@@ -102,10 +137,32 @@ def parse_pdf(path: str) -> ParsedPdf:
                         provenance={"fallback": True},
                     )
                 ] if fallback else []
-            if not page_blocks:
-                warnings.append(
-                    f"Page {page_number}: no native text was found; OCR is disabled."
-                )
+            native = " ".join(block.text for block in page_blocks).strip()
+            damaged = bool(native and 20 * (native.count("\ufffd") + native.count("(cid:")) > len(native))
+            if not native or damaged:
+                reason = "native text appears damaged" if damaged else "no native text was found"
+                if not page_ocr.enabled():
+                    warnings.append(f"Page {page_number}: {reason}. OCR is disabled.")
+                elif ocr_pages >= page_ocr.MAX_PAGES:
+                    warnings.append(f"Page {page_number}: {reason}. OCR page limit reached.")
+                else:
+                    ocr_pages += 1
+                    try:
+                        recognized = page_ocr.recognize(page, page_number, version)
+                        if recognized:
+                            page_blocks = recognized
+                            low = any(block.provenance["ocr"]["confidence"] < 0.6 for block in recognized)
+                            warnings.append(
+                                f"Page {page_number}: {reason}. Used local OCR."
+                                + (" Verify low-confidence lines against the original." if low else "")
+                            )
+                        else:
+                            warnings.append(f"Page {page_number}: OCR found no readable text.")
+                    except Exception as exc:
+                        warnings.append(f"Page {page_number}: {reason}. OCR unavailable ({exc}).")
+            text_size += sum(len(block.text) for block in page_blocks)
+            if text_size > parser_limits.MAX_TEXT_BYTES:
+                raise ValueError("Extracted PDF text exceeds the import limit.")
             blocks.extend(page_blocks)
             _position_page_assets(assets_by_page.get(page_number, []), page)
             page.close()
@@ -130,6 +187,7 @@ def parse_pdf(path: str) -> ParsedPdf:
         page_count=page_count,
         assets=assets,
         warnings=warnings,
+        parser_version=version,
         tables=[block.structured_table for block in searchable if block.structured_table is not None],
     )
 
@@ -142,22 +200,38 @@ def _extract_embedded_images(path: str) -> tuple[dict[int, list[PdfAsset]], list
     except Exception as exc:
         return assets_by_page, [f"Embedded image extraction failed ({exc})."]
 
+    if len(reader.pages) > MAX_PAGES:
+        raise ValueError(f"PDF exceeds the {MAX_PAGES} page limit.")
+    count = total_bytes = 0
     for page_number, page in enumerate(reader.pages, start=1):
         page_assets: list[PdfAsset] = []
         try:
-            images = list(page.images)
+            images = page.images
+            size = len(images)
         except Exception as exc:
             warnings.append(f"Page {page_number}: embedded image enumeration failed ({exc}).")
             continue
-        for image_index, image in enumerate(images):
+        if size > MAX_PAGE_IMAGES or count + size > MAX_IMAGE_COUNT:
+            warnings.append(f"Page {page_number}: image limit reached. Embedded images omitted.")
+            continue
+        count += size
+        for image_index in range(size):
             try:
+                image = images[image_index]
                 data = bytes(image.data)
+                total_bytes += len(data)
+                if total_bytes > MAX_TOTAL_IMAGE_BYTES:
+                    warnings.append("PDF image size limit reached. Remaining embedded images omitted.")
+                    return assets_by_page, warnings
                 digest = hashlib.sha256(data).hexdigest()
                 extension = os.path.splitext(str(getattr(image, "name", "")))[1].lower()
                 if not re.fullmatch(r"\.[a-z0-9]{1,8}", extension):
                     extension = ".bin"
                 pil_image = getattr(image, "image", None)
                 width, height = getattr(pil_image, "size", (None, None))
+                if width and height and int(width) * int(height) > MAX_IMAGE_PIXELS:
+                    warnings.append(f"Page {page_number}: oversized image omitted.")
+                    continue
                 page_assets.append(PdfAsset(
                     asset_id=f"p{page_number}-img-{digest[:20]}",
                     page_number=page_number,
@@ -180,7 +254,11 @@ def _extract_embedded_images(path: str) -> tuple[dict[int, list[PdfAsset]], list
 
 def _position_page_assets(assets: list[PdfAsset], page) -> None:
     """Attach layout coordinates when pdfplumber and pypdf enumerate the same images."""
-    layout_images = list(getattr(page, "images", []) or [])
+    if not assets:
+        return
+    layout_images = getattr(page, "images", []) or []
+    if len(layout_images) != len(assets):
+        return
     for asset, layout in zip(assets, layout_images):
         try:
             asset.bounding_box = tuple(
@@ -258,6 +336,8 @@ def _parse_page(page, page_number: int, warnings: list[str]) -> list[DocumentBlo
         use_text_flow=False,
         extra_attrs=["fontname", "size"],
     )
+    if len(words) > MAX_PAGE_WORDS:
+        raise _LayoutLimit(f"Page {page_number} exceeds the PDF word limit.")
     words = [
         word
         for word in words
@@ -294,6 +374,8 @@ def _extract_tables(page, page_number: int, warnings: list[str]) -> tuple[list[D
         warnings.append(f"Page {page_number}: table detection failed ({exc}).")
         return blocks, boxes
 
+    if len(tables) > MAX_PAGE_TABLES:
+        raise _LayoutLimit(f"Page {page_number} exceeds the PDF table limit.")
     for table_index, table in enumerate(tables):
         rows = table.extract() or []
         normalized_rows = [

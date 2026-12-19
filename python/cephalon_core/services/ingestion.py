@@ -13,9 +13,10 @@ from . import documents
 from . import document_assets
 from . import index_publication
 from . import observability
+from . import parser_limits
 from .retrieval import ensure_vector_table, get_document_embedding, get_document_embeddings, vector_table_name
 from ..config import embedding_config_hash as current_embedding_config_hash, embedding_vector_space
-from .pdf_parser import DocumentBlock
+from .pdf_parser import DocumentBlock, parser_version as pdf_parser_version
 from . import table_ingestion
 
 PARENT_TARGET_TOKENS = 520
@@ -137,6 +138,7 @@ async def process_single_file(
     publication = None
     asset_transaction = None
     try:
+        parser_limits.check_source(file_path, force_text=force_text)
         indexed_stat = documents.file_metadata(file_path)
         content_hash = await asyncio.to_thread(documents.get_file_hash, file_path)
         existing = documents.find_existing_doc_by_hash(app_state.sqlite, content_hash)
@@ -147,7 +149,9 @@ async def process_single_file(
         )
 
         await _report_progress(progress, "extracting", 10)
-        extracted = await asyncio.to_thread(documents.extract_document, file_path, force_text=force_text)
+        extracted = await asyncio.to_thread(
+            documents.extract_document, file_path, force_text=force_text, cancelled=cancelled,
+        )
         raw_text = extracted.text
         extraction_mode = extracted.extraction_mode
         parser_version = extracted.parser_version
@@ -160,6 +164,8 @@ async def process_single_file(
         chunking_hash = observability.chunking_config_hash(CHUNKING_PROFILE, chunking_config)
         text_hash = observability.text_hash(raw_text)
         if not raw_text.strip():
+            if parse_warnings:
+                raise ValueError(f"No extractable text found. {parse_warnings[0]}")
             raise ValueError("No extractable text found.")
 
         await _report_progress(progress, "chunking", 35)
@@ -567,7 +573,7 @@ def _chunking_config(settings: RagSettings) -> dict[str, int | str]:
 def parser_version_for_path(path: str) -> str:
     extension = os.path.splitext(path)[1].lower()
     if extension == ".pdf":
-        return documents.PDF_PARSER_VERSION
+        return pdf_parser_version()
     if extension in {".csv", ".xlsx"}:
         return documents.TABLE_PARSER_VERSION
     return PARSER_VERSION
@@ -803,6 +809,13 @@ def _child_from_blocks(blocks: list[DocumentBlock], *, text: str | None = None) 
         bounding_box=bounding_box,
         provenance={
             "source_block_indices": [block.block_index for block in blocks],
+            "ocr_regions": [
+                {
+                    **block.provenance["ocr"], "page_number": block.page_number,
+                    "bounding_box": block.bounding_box, "element_id": block.element_id,
+                }
+                for block in blocks if "ocr" in block.provenance
+            ],
             "source_block_types": [block.block_type for block in blocks],
             "element_ids": [
                 block.element_id

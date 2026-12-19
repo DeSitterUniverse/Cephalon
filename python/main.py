@@ -1,3 +1,10 @@
+import sys
+
+if __name__ == "__main__" and sys.argv[1:] == ["--parse-document"]:
+    from cephalon_core.services.parser_worker import main
+
+    raise SystemExit(main())
+
 import uvicorn
 
 from cephalon_core.app_factory import app, create_app, load_architecture_context
