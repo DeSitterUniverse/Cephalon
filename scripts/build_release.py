@@ -22,16 +22,31 @@ def run(*args: str, cwd: Path = REPO_ROOT) -> None:
     subprocess.run(args, cwd=cwd, check=True)
 
 
+def include_setup_tools(package_dir: Path) -> None:
+    """Copy only the installer, worker source and their pinned model configuration."""
+    for item in (
+        "scripts/setup_retrieval_models.py",
+        "scripts/jina_reranker_worker.py",
+        "python/cephalon_core/__init__.py",
+        "python/cephalon_core/config.py",
+        "docs/rag/operations.md",
+        "requirements-setup.txt",
+    ):
+        destination = package_dir / item
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / item, destination)
+
+
 def main() -> None:
     require_python_314()
     os.environ["PYTHONNOUSERSITE"] = "1"
 
-    run(sys.executable, "-m", "pip", "install", "--upgrade", "-r", "requirements.txt")
+    run(sys.executable, "-m", "pip", "install", "--upgrade", "-r", "requirements-dev.txt")
     run(sys.executable, "scripts/preflight_runtime.py")
     run(sys.executable, "-m", "py_compile", "python/main.py", "scripts/smoke_ingest_query.py", "scripts/smoke_query.py")
     run(sys.executable, "-m", "pytest")
     run(sys.executable, "build_backend.py")
-    run("cargo", "build", "--release")
+    run("cargo", "build", "--release", "--locked")
 
     package_dir = REPO_ROOT / "dist" / "cephalon-native"
     if package_dir.exists():
@@ -42,6 +57,8 @@ def main() -> None:
     shutil.copy2(REPO_ROOT / "target" / "release" / executable_name, package_dir / executable_name)
     shutil.copytree(REPO_ROOT / "backend" / "engine", package_dir / "backend" / "engine")
     shutil.copytree(REPO_ROOT / "assets", package_dir / "assets")
+    include_setup_tools(package_dir)
+    run(sys.executable, "scripts/setup_retrieval_models.py", "--help", cwd=package_dir)
     if os.name != "nt":
         # Keep the icon next to the portable desktop entry as well as in the
         # asset directory. The desktop file must not capture the CI checkout

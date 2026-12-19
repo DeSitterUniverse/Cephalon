@@ -15,6 +15,8 @@ RUNTIME_IMPORTS = [
     "pptx",
     "openpyxl",
     "pypdf",
+    "pdfplumber",
+    "pypdfium2",
     "numpy",
 ]
 

@@ -96,7 +96,7 @@ def ensure_retrieval_index(app_state) -> dict[str, Any]:
         lexical_available = False
         lexical_error = str(exc)
 
-    dense_available = table_name in app_state.lance.table_names()
+    dense_available = table_name in app_state.lance.list_tables().tables
     app_state.retrieval_index = {
         "mode": "sqlite_fts5_rrf",
         "dense_available": dense_available,
@@ -109,7 +109,7 @@ def ensure_retrieval_index(app_state) -> dict[str, Any]:
 
 def ensure_vector_table(app_state, rows: list[dict[str, Any]]):
     table_name = vector_table_name(app_state)
-    if table_name in app_state.lance.table_names():
+    if table_name in app_state.lance.list_tables().tables:
         table = app_state.lance.open_table(table_name)
         if not _vector_table_has_current_schema(table):
             raise RuntimeError("Incompatible vector table. Preserve this index and rebuild in a new data directory.")
@@ -636,7 +636,7 @@ async def _search_once(app_state, prompt: str, query_vector: list[float], settin
 
 def _document_vectors(app_state, table_name: str, query_vector: list[float], limit: int, kind: str) -> list[dict]:
     """Refill after stale, deleted, and unpublished rows without a fixed over-fetch cap."""
-    if limit <= 0 or table_name not in app_state.lance.table_names():
+    if limit <= 0 or table_name not in app_state.lance.list_tables().tables:
         return []
     table = app_state.lance.open_table(table_name)
     where = document_scope.vector_filter(kind)
@@ -693,7 +693,7 @@ def _dense_search(app_state, table_name: str, query_vector: list[float], limit: 
 
 
 def _memory_dense_search(app_state, table_name: str, query_vector: list[float], limit: int = 2) -> list[dict]:
-    if table_name not in app_state.lance.table_names():
+    if table_name not in app_state.lance.list_tables().tables:
         return []
     table = app_state.lance.open_table(table_name)
     try:

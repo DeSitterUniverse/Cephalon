@@ -1160,7 +1160,7 @@ def delete_document(app_state, doc_id: str) -> bool:
 
 def delete_document_vectors(app_state, doc_id: str) -> None:
     table_name = vector_table_name(app_state)
-    if table_name in app_state.lance.table_names():
+    if table_name in app_state.lance.list_tables().tables:
         app_state.lance.open_table(table_name).delete(f"doc_id = {quote_lance_string(doc_id)}")
 
 

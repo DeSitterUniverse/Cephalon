@@ -20,6 +20,8 @@ def build():
         "numpy",
         "uvicorn",
         "docx",
+        "pptx",
+        "pypdfium2",
         "openpyxl",
         "pypdf",
         "pdfplumber",
@@ -64,8 +66,8 @@ def build():
     target_dir = REPO_ROOT / "backend"
     destination_dir = target_dir / "engine"
     
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
+    if destination_dir.exists():
+        shutil.rmtree(destination_dir)
         
     shutil.copytree(source_dir, destination_dir)
     

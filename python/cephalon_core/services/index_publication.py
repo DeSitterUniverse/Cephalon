@@ -160,7 +160,7 @@ def _attempt_cleanup(app_state, item) -> bool:
         else:
             raise ValueError("Unknown publication state")
         name = storage.active_vector_table_name(app_state)
-        if name in app_state.lance.table_names():
+        if name in app_state.lance.list_tables().tables:
             app_state.lance.open_table(name).delete(expression)
         if state == "deleted":
             document_assets.delete_document_assets(app_state.settings.data_dir, doc_id)

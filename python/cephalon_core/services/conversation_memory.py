@@ -21,7 +21,7 @@ def _delete_vectors(state, ids: list[str]) -> None:
     from . import retrieval
 
     table_name = retrieval.vector_table_name(state)
-    if table_name in state.lance.table_names():
+    if table_name in state.lance.list_tables().tables:
         state.lance.open_table(table_name).delete(f"id IN ({', '.join(map(_quote, ids))})")
 
 

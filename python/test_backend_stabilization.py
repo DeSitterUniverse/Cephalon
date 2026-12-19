@@ -70,8 +70,8 @@ class FakeLance:
     def __init__(self) -> None:
         self.table = None
 
-    def table_names(self):
-        return [vector_table_name()] if self.table else []
+    def list_tables(self):
+        return SimpleNamespace(tables=[vector_table_name()] if self.table else [])
 
     def open_table(self, _name: str):
         return self.table
