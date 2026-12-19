@@ -713,6 +713,19 @@ def run_migrations(conn: sqlite3.Connection, settings: Settings) -> None:
         add_column_if_missing(conn, "review_documents", "index_generation", "TEXT DEFAULT 'unverified'")
         mark_migration(conn, "032_review_generations")
 
+    if not migration_applied(conn, "033_pdf_page_texts"):
+        # Store the independent text layer once per page. Page offsets belong
+        # to the same generation as the chunks published in this transaction.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pdf_page_texts (
+                doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                page_number INTEGER NOT NULL CHECK (page_number > 0),
+                text TEXT NOT NULL,
+                PRIMARY KEY (doc_id, page_number)
+            ) WITHOUT ROWID
+        """)
+        mark_migration(conn, "033_pdf_page_texts")
+
     execute(
         conn,
         "INSERT OR IGNORE INTO documents (id, path, display_name, content_hash, chunk_count, status, type) VALUES (?, ?, ?, ?, ?, ?, ?)",

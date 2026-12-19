@@ -311,6 +311,7 @@ async def process_single_file(
             parse_warnings=parse_warnings,
             asset_rows=asset_transaction.rows if asset_transaction else [],
             typed_table_rows=typed_table_rows,
+            page_texts=extracted.page_texts,
             before_commit=asset_transaction.promote if asset_transaction else None,
             cancelled=cancelled,
         )
@@ -366,6 +367,7 @@ def _replace_document_rows(
     parse_warnings: list[str],
     asset_rows: list[tuple],
     typed_table_rows: dict[str, list[tuple]],
+    page_texts: dict[int, str] | None = None,
     before_commit: Callable[[], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> None:
@@ -387,6 +389,12 @@ def _replace_document_rows(
                 cursor.execute("DELETE FROM parent_chunks WHERE doc_id = ?", (doc_id,))
                 cursor.execute("DELETE FROM document_assets WHERE doc_id = ?", (doc_id,))
                 cursor.execute("DELETE FROM tables WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM pdf_page_texts WHERE doc_id = ?", (doc_id,))
+            if page_texts:
+                cursor.executemany(
+                    "INSERT INTO pdf_page_texts (doc_id, page_number, text) VALUES (?, ?, ?)",
+                    ((doc_id, number, text) for number, text in page_texts.items()),
+                )
             cursor.executemany(
                 """
                 INSERT INTO parent_chunks (id, doc_id, parent_index, text, summary, token_count, created_at)

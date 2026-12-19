@@ -33,6 +33,7 @@ class ExtractedDocument:
     parser_version: str = "cephalon-basic-2026-05"
     assets: list[PdfAsset] = field(default_factory=list)
     tables: list[StructuredTable] = field(default_factory=list)
+    page_texts: dict[int, str] = field(default_factory=dict)
 
 
 def get_file_hash(path: str) -> str:
@@ -153,6 +154,7 @@ def _extract_document(path: str, force_text: bool = False) -> ExtractedDocument:
             parser_version=parsed.parser_version,
             assets=parsed.assets,
             tables=parsed.tables,
+            page_texts=parsed.page_texts,
         )
 
     if ext == ".csv" and not force_text:

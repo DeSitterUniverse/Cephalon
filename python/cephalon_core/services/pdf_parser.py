@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
 import hashlib
@@ -8,6 +9,7 @@ import os
 import re
 import statistics
 from typing import Any
+import unicodedata
 
 import pdfplumber
 from pydantic import ConfigDict, with_config
@@ -17,7 +19,7 @@ from . import page_ocr, parser_limits
 from .table_models import StructuredTable, build_table
 
 
-PARSER_VERSION = "cephalon-pdf-layout-tables-2026-08"
+PARSER_VERSION = "cephalon-pdf-reading-order-2026-12"
 MAX_PAGES = 2000
 MAX_PAGE_POINTS = 14_400
 MAX_PAGE_WORDS = 25_000
@@ -26,6 +28,9 @@ MAX_PAGE_IMAGES = 100
 MAX_IMAGE_COUNT = 1024
 MAX_IMAGE_PIXELS = 32_000_000
 MAX_TOTAL_IMAGE_BYTES = 48 * 1024 * 1024
+MAX_PAGE_TEXT_CHARS = 64_000
+MAX_DOCUMENT_PAGE_TEXT_CHARS = 4_000_000
+_LIGATURES = str.maketrans({"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "ﬅ": "st", "ﬆ": "st"})
 TABLE_SETTINGS = {
     "vertical_strategy": "lines",
     "horizontal_strategy": "lines",
@@ -79,6 +84,7 @@ class ParsedPdf:
     warnings: list[str] = field(default_factory=list)
     parser_version: str = PARSER_VERSION
     tables: list[StructuredTable] = field(default_factory=list)
+    page_texts: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -106,17 +112,21 @@ def parse_pdf(path: str) -> ParsedPdf:
         parser_limits.check_source(path)
     warnings: list[str] = []
     blocks: list[DocumentBlock] = []
+    page_texts: dict[int, str] = {}
     version = parser_version()
     ocr_pages = 0
     text_size = 0
-    with pdfplumber.open(path, unicode_norm="NFKC") as pdf:
+    # Compatibility folding changes superscripts and subscripts into ordinary
+    # digits. Keep those distinctions in the layout-aware, citable blocks.
+    with pdfplumber.open(path, unicode_norm="NFC") as pdf:
         page_count = len(pdf.pages)
         if page_count > MAX_PAGES:
             raise ValueError(f"PDF exceeds the {MAX_PAGES} page limit.")
         for page in pdf.pages:
             if not all(math.isfinite(float(d)) and 0 < float(d) <= MAX_PAGE_POINTS for d in (page.width, page.height)):
                 raise ValueError("PDF page dimensions exceed the supported range.")
-        assets_by_page, asset_warnings = _extract_embedded_images(path)
+        heights = {i: float(page.height) for i, page in enumerate(pdf.pages, 1)}
+        assets_by_page, asset_warnings = _extract_embedded_images(path, page_texts)
         warnings.extend(asset_warnings)
         for page_number, page in enumerate(pdf.pages, start=1):
             try:
@@ -138,8 +148,13 @@ def parse_pdf(path: str) -> ParsedPdf:
                     )
                 ] if fallback else []
             native = " ".join(block.text for block in page_blocks).strip()
-            damaged = bool(native and 20 * (native.count("\ufffd") + native.count("(cid:")) > len(native))
+            damaged = _damaged(native)
+            if not native and page_number in page_texts:
+                native = page_texts[page_number]
+                page_blocks = [DocumentBlock(native, page_number, provenance={"fallback": "pypdf"})]
+                warnings.append(f"Page {page_number}: recovered native text without layout coordinates.")
             if not native or damaged:
+                page_texts.pop(page_number, None)
                 reason = "native text appears damaged" if damaged else "no native text was found"
                 if not page_ocr.enabled():
                     warnings.append(f"Page {page_number}: {reason}. OCR is disabled.")
@@ -167,7 +182,7 @@ def parse_pdf(path: str) -> ParsedPdf:
             _position_page_assets(assets_by_page.get(page_number, []), page)
             page.close()
 
-    _mark_repeated_marginalia(blocks, page_count)
+    _mark_repeated_marginalia(blocks, heights)
     _assign_heading_paths(blocks)
     searchable = [
         block
@@ -189,10 +204,17 @@ def parse_pdf(path: str) -> ParsedPdf:
         warnings=warnings,
         parser_version=version,
         tables=[block.structured_table for block in searchable if block.structured_table is not None],
+        page_texts=page_texts,
     )
 
 
-def _extract_embedded_images(path: str) -> tuple[dict[int, list[PdfAsset]], list[str]]:
+def _damaged(text: str) -> bool:
+    return 20 * (text.count("\ufffd") + text.count("(cid:") + text.count("\x00")) > len(text)
+
+
+def _extract_embedded_images(
+    path: str, page_texts: dict[int, str],
+) -> tuple[dict[int, list[PdfAsset]], list[str]]:
     assets_by_page: dict[int, list[PdfAsset]] = {}
     warnings: list[str] = []
     try:
@@ -202,8 +224,22 @@ def _extract_embedded_images(path: str) -> tuple[dict[int, list[PdfAsset]], list
 
     if len(reader.pages) > MAX_PAGES:
         raise ValueError(f"PDF exceeds the {MAX_PAGES} page limit.")
-    count = total_bytes = 0
+    count = total_bytes = text_chars = 0
     for page_number, page in enumerate(reader.pages, start=1):
+        # Keep an independent, bounded page reading. A broken text stream
+        # cannot prevent extraction of images or subsequent pages.
+        if text_chars < MAX_DOCUMENT_PAGE_TEXT_CHARS:
+            try:
+                raw = page.extract_text() or ""
+                limit = min(MAX_PAGE_TEXT_CHARS, MAX_DOCUMENT_PAGE_TEXT_CHARS - text_chars)
+                text = " ".join(unicodedata.normalize("NFC", raw).translate(_LIGATURES).split())[:limit]
+                if text and not _damaged(text):
+                    page_texts[page_number] = text
+                    text_chars += len(text)
+            except Exception:
+                pass
+        if total_bytes > MAX_TOTAL_IMAGE_BYTES:
+            continue
         page_assets: list[PdfAsset] = []
         try:
             images = page.images
@@ -222,7 +258,7 @@ def _extract_embedded_images(path: str) -> tuple[dict[int, list[PdfAsset]], list
                 total_bytes += len(data)
                 if total_bytes > MAX_TOTAL_IMAGE_BYTES:
                     warnings.append("PDF image size limit reached. Remaining embedded images omitted.")
-                    return assets_by_page, warnings
+                    break
                 digest = hashlib.sha256(data).hexdigest()
                 extension = os.path.splitext(str(getattr(image, "name", "")))[1].lower()
                 if not re.fullmatch(r"\.[a-z0-9]{1,8}", extension):
@@ -328,6 +364,21 @@ def _image_mime_type(extension: str) -> str:
 
 
 def _parse_page(page, page_number: int, warnings: list[str]) -> list[DocumentBlock]:
+    # Some generators paint a second copy of each glyph for synthetic bold.
+    # Remove only coincident glyphs, keeping repeated words elsewhere intact.
+    if hasattr(page, "filter"):
+        seen = set()
+
+        def keep(obj):
+            if obj["object_type"] != "char":
+                return True
+            key = (obj["text"], round(obj["x0"], 1), round(obj["top"], 1), round(obj["size"], 1))
+            if key in seen:
+                return False
+            seen.add(key)
+            return True
+
+        page = page.filter(keep)
     table_blocks, table_boxes = _extract_tables(page, page_number, warnings)
     words = page.extract_words(
         x_tolerance=2,
@@ -344,25 +395,19 @@ def _parse_page(page, page_number: int, warnings: list[str]) -> list[DocumentBlo
         if str(word.get("text") or "").strip()
         and not any(_inside_bbox(word, bbox) for bbox in table_boxes)
     ]
-    borderless_blocks, borderless_boxes = _extract_borderless_tables(words, page_number)
+    rows = _word_rows(words)
+    borderless_blocks, consumed = _extract_borderless_tables(rows, page_number, len(table_blocks))
     table_blocks.extend(borderless_blocks)
-    table_boxes.extend(borderless_boxes)
-    words = [
-        word
-        for word in words
-        if not any(_inside_bbox(word, bbox) for bbox in borderless_boxes)
-    ]
-    lines = _words_to_lines(words)
+    lines = _words_to_lines(rows, consumed)
     body_size = _body_font_size(lines)
-    ordered_lines = _reading_order(lines, float(page.width))
-    text_blocks = _lines_to_blocks(
+    ordered_lines = _reading_order(lines, table_blocks, float(page.width))
+    return _lines_to_blocks(
         ordered_lines,
         page_number=page_number,
         page_width=float(page.width),
         page_height=float(page.height),
         body_size=body_size,
     )
-    return _reading_order_blocks(text_blocks + table_blocks, float(page.width))
 
 
 def _extract_tables(page, page_number: int, warnings: list[str]) -> tuple[list[DocumentBlock], list[tuple[float, float, float, float]]]:
@@ -432,26 +477,51 @@ def _word_rows(words: list[dict[str, Any]], tolerance: float = 3.0) -> list[list
     rows: list[list[dict[str, Any]]] = []
     for word in sorted(words, key=lambda item: (float(item["top"]), float(item["x0"]))):
         top = float(word["top"])
-        target = next(
-            (
-                row
-                for row in reversed(rows[-4:])
-                if abs(statistics.median(float(item["top"]) for item in row) - top) <= tolerance
-            ),
-            None,
-        )
-        if target is None:
-            target = []
-            rows.append(target)
-        target.append(word)
+        if not rows or top - float(rows[-1][0]["top"]) > tolerance:
+            rows.append([])
+        rows[-1].append(word)
     for row in rows:
         row.sort(key=lambda item: float(item["x0"]))
-    return rows
+    return _attach_scripts(rows)
 
 
-def _split_word_row(row: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+_SUPERSCRIPT = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
+_SUBSCRIPT = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊₋")
+
+
+def _attach_scripts(rows):
+    """Preserve raised exponents and lowered chemical indices on the base line."""
+    placed = [[] for _ in rows]
+    for index, row in enumerate(rows):
+        for word in row:
+            target = index
+            if re.fullmatch(r"[0-9+-]{1,5}", word["text"]):
+                for candidate in (index, index - 1, index + 1):
+                    if not 0 <= candidate < len(rows):
+                        continue
+                    nearby = rows[candidate]
+                    pos = bisect_left(nearby, word["x0"], key=lambda part: part["x0"])
+                    if not pos:
+                        continue
+                    base = nearby[pos - 1]
+                    size = base.get("size") or 0
+                    if not size or not 0 < word.get("size", 0) < size * 0.85:
+                        continue
+                    gap = word["x0"] - base["x1"]
+                    shift = (word["top"] + word["bottom"] - base["top"] - base["bottom"]) / 2
+                    if -1 <= gap <= 1.5 and size * 0.2 < abs(shift) < size * 0.8:
+                        mapping = _SUPERSCRIPT if shift < 0 else _SUBSCRIPT
+                        word = {**word, "text": word["text"].translate(mapping)}
+                        target = candidate
+                        break
+            placed[target].append(word)
+    return [sorted(row, key=lambda word: word["x0"]) for row in placed if row]
+
+
+def _split_word_row(row: list[dict[str, Any]], *, prose: bool = False) -> list[list[dict[str, Any]]]:
     sizes = [float(item.get("size") or 0) for item in row if float(item.get("size") or 0) > 0]
-    gap_threshold = max(24.0, (statistics.median(sizes) if sizes else 10.0) * 2.4)
+    size = statistics.median(sizes) if sizes else 10.0
+    gap_threshold = max(8.0, size) if prose else max(24.0, size * 2.4)
     cells: list[list[dict[str, Any]]] = []
     for word in row:
         if cells and float(word["x0"]) - float(cells[-1][-1]["x1"]) > gap_threshold:
@@ -463,19 +533,16 @@ def _split_word_row(row: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
 
 
 def _extract_borderless_tables(
-    words: list[dict[str, Any]],
+    rows: list[list[dict[str, Any]]],
     page_number: int,
-) -> tuple[list[DocumentBlock], list[tuple[float, float, float, float]]]:
-    candidates: list[tuple[list[list[dict[str, Any]]], float]] = []
-    for row in _word_rows(words):
-        cells = _split_word_row(row)
-        if 2 <= len(cells) <= 12:
-            candidates.append((cells, min(float(word["top"]) for word in row)))
-
+    first_index: int,
+) -> tuple[list[DocumentBlock], set[int]]:
     groups: list[list[list[list[dict[str, Any]]]]] = []
     current: list[list[list[dict[str, Any]]]] = []
     previous_top: float | None = None
-    for cells, top in candidates:
+    for row in rows:
+        cells = _split_word_row(row)
+        top = min(float(word["top"]) for word in row)
         aligned = (
             current
             and len(cells) == len(current[-1])
@@ -489,14 +556,15 @@ def _extract_borderless_tables(
         if current and not aligned:
             groups.append(current)
             current = []
-        current.append(cells)
+        if 2 <= len(cells) <= 12:
+            current.append(cells)
         previous_top = top
     if current:
         groups.append(current)
 
     blocks: list[DocumentBlock] = []
-    boxes: list[tuple[float, float, float, float]] = []
-    for table_index, group in enumerate(groups):
+    consumed: set[int] = set()
+    for group in groups:
         if len(group) < 2:
             continue
         text_rows = [
@@ -504,17 +572,16 @@ def _extract_borderless_tables(
             for row in group
         ]
         cell_lengths = [len(cell) for row in text_rows for cell in row if cell]
-        numeric_data_rows = sum(
-            any(re.search(r"\d", cell) for cell in row)
-            for row in text_rows[1:]
+        # Two aligned prose columns are not a table. Require a consistent
+        # data column rather than an arbitrary digit anywhere in each row.
+        numeric_column = any(
+            all(re.match(r"^[+−(<>=~$-]*\d", cell) and len(cell.split()) <= 3 for cell in column)
+            for column in zip(*text_rows[1:])
         )
         if (
             not cell_lengths
             or statistics.median(cell_lengths) > 32
-            or (
-                statistics.median(cell_lengths) > 20
-                and numeric_data_rows != len(text_rows) - 1
-            )
+            or (not numeric_column and (len(text_rows[0]) == 2 or statistics.median(cell_lengths) > 20))
         ):
             continue
         flat_words = [word for row in group for cell in row for word in cell]
@@ -524,7 +591,10 @@ def _extract_borderless_tables(
             round(max(float(word["x1"]) for word in flat_words), 3),
             round(max(float(word["bottom"]) for word in flat_words), 3),
         )
-        boxes.append(bbox)
+        table_index = first_index + len(blocks)
+        if table_index >= MAX_PAGE_TABLES:
+            raise _LayoutLimit(f"Page {page_number} exceeds the PDF table limit.")
+        consumed.update(map(id, flat_words))
         blocks.append(DocumentBlock(
             text="\n".join(" | ".join(row) for row in text_rows),
             page_number=page_number,
@@ -557,7 +627,7 @@ def _extract_borderless_tables(
                 ],
             ),
         ))
-    return blocks, boxes
+    return blocks, consumed
 
 
 def _line_table_cell_boxes(table, row_count: int, column_count: int):
@@ -575,13 +645,18 @@ def _line_table_cell_boxes(table, row_count: int, column_count: int):
     return result + [[None] * column_count for _ in range(max(0, row_count - len(result)))]
 
 
-def _words_to_lines(words: list[dict[str, Any]], tolerance: float = 3.0) -> list[_Line]:
-    rows = _word_rows(words, tolerance)
-
+def _words_to_lines(rows, consumed: set[int]) -> list[_Line]:
     lines: list[_Line] = []
     for row in rows:
-        for segment in _split_word_row(row):
-            text = _join_words([str(item["text"]) for item in segment])
+        for segment in _split_word_row([word for word in row if id(word) not in consumed], prose=True):
+            parts = []
+            for i, word in enumerate(segment):
+                # extract_words splits at font changes even within one word.
+                if i and abs(word["x0"] - segment[i-1]["x1"]) < 0.6:
+                    parts[-1] += word["text"]
+                else:
+                    parts.append(word["text"])
+            text = _join_words(parts)
             if not text:
                 continue
             sizes = [float(item.get("size") or 0) for item in segment if float(item.get("size") or 0) > 0]
@@ -614,43 +689,75 @@ def _body_font_size(lines: list[_Line]) -> float:
     return Counter(sizes).most_common(1)[0][0] if sizes else 10.0
 
 
-def _reading_order(lines: list[_Line], page_width: float) -> list[_Line]:
-    if not lines:
-        return []
-    midpoint = page_width / 2
-    spanning = lambda line: line.x0 < midpoint * 0.55 and line.x1 > midpoint * 1.45
-    ordered: list[_Line] = []
-    segment: list[_Line] = []
-    for line in sorted(lines, key=lambda item: (item.top, item.x0)):
-        if spanning(line):
-            ordered.extend(_order_column_segment(segment, midpoint))
-            segment = []
-            line.column = 0
-            ordered.append(line)
-        else:
-            segment.append(line)
-    ordered.extend(_order_column_segment(segment, midpoint))
+def _column_cuts(lines: list[_Line], width: float) -> list[float]:
+    """Find repeated, vertically overlapping line starts across a clear gutter."""
+    starts = Counter(
+        round(line.x0 / 4) * 4 for line in lines
+        if width * 0.2 <= line.x0 <= width * 0.8 and len(line.text) >= 4
+    )
+    cuts = []
+    # Bound work even when a diagram contains thousands of short labels.
+    for start, count in starts.most_common(16):
+        if count < 2 or any(abs(start - cut) < width * 0.18 for cut in cuts):
+            continue
+        cut = start - 5
+        right = [line for line in lines if abs(line.x0 - start) <= 3 and len(line.text) >= 4]
+        top = min(line.top for line in right)
+        bottom = max(line.bottom for line in right)
+        left = [
+            line for line in lines if line.x1 <= cut and line.bottom > top and line.top < bottom
+            and len(line.text) >= 4 and line.x0 < cut - width * 0.12
+        ]
+        if len(left) < 2:
+            continue
+        # A paragraph indent or a centred formula is not a new column.
+        crossing = sum(
+            line.x0 < cut < line.x1 and top <= line.top < bottom for line in lines
+        )
+        if crossing < min(len(left), len(right)):
+            cuts.append(cut)
+    return sorted(cuts)
+
+
+def _reading_order(
+    lines: list[_Line], tables: list[DocumentBlock], page_width: float,
+) -> list[_Line | DocumentBlock]:
+    """Order prose and tables together, restarting columns at spanning material."""
+    cuts = _column_cuts(lines, page_width)
+
+    def box(item):
+        if isinstance(item, _Line):
+            return item.x0, item.top, item.x1, item.bottom
+        return item.bounding_box
+
+    ordered = []
+    columns = [[] for _ in range(len(cuts) + 1)]
+
+    def flush():
+        for column in columns:
+            ordered.extend(column)
+            column.clear()
+
+    lowest = 0.0
+    for item in sorted([*lines, *tables], key=lambda value: (box(value)[1], box(value)[0])):
+        left, top, right, bottom = box(item)
+        if top - lowest > 48:
+            flush()
+        lowest = max(lowest, bottom)
+        if any(left < cut < right for cut in cuts):
+            flush()
+            ordered.append(item)
+            continue
+        index = sum(left >= cut for cut in cuts)
+        if isinstance(item, _Line) and cuts:
+            item.column = index + 1
+        columns[index].append(item)
+    flush()
     return ordered
 
 
-def _order_column_segment(lines: list[_Line], midpoint: float) -> list[_Line]:
-    left = [line for line in lines if line.x0 < midpoint]
-    right = [line for line in lines if line.x0 >= midpoint]
-    if len(left) >= 2 and len(right) >= 2:
-        for line in left:
-            line.column = 1
-        for line in right:
-            line.column = 2
-        return sorted(left, key=lambda item: (item.top, item.x0)) + sorted(
-            right, key=lambda item: (item.top, item.x0)
-        )
-    for line in lines:
-        line.column = 0
-    return sorted(lines, key=lambda item: (item.top, item.x0))
-
-
 def _lines_to_blocks(
-    lines: list[_Line],
+    lines: list[_Line | DocumentBlock],
     *,
     page_number: int,
     page_width: float,
@@ -691,6 +798,11 @@ def _lines_to_blocks(
 
     previous: _Line | None = None
     for line in lines:
+        if isinstance(line, DocumentBlock):
+            flush()
+            blocks.append(line)
+            previous = None
+            continue
         block_type = _line_type(
             line,
             page_number=page_number,
@@ -699,12 +811,17 @@ def _lines_to_blocks(
             body_size=body_size,
         )
         gap = line.top - previous.bottom if previous is not None else 0
+        continuation = previous and (
+            line.text[:1].islower() or not previous.text.endswith((".", "!", "?", ":"))
+        )
+        spacing = max(7.0, body_size * (1.35 if continuation else 0.9))
         incompatible = (
             current
             and (
                 block_type != current_type
                 or line.column != current[-1].column
-                or gap > max(7.0, body_size * 0.9)
+                or gap > spacing
+                or (gap >= 0 and not continuation and line.x0 > current[-1].x0 + body_size)
                 or block_type in {"title", "heading", "list_item", "caption", "footnote"}
             )
         )
@@ -748,7 +865,7 @@ def _heading_level(line: _Line, body_size: float) -> int | None:
     if len(clean) > 180 or clean.endswith((".", ";", ",")):
         return None
     numbered = re.match(r"^(\d+(?:\.\d+){0,3})\s+\S", clean)
-    if numbered:
+    if numbered and (line.bold or line.font_size > body_size or clean[numbered.end() - 1].isupper()):
         return min(4, numbered.group(1).count(".") + 1)
     ratio = line.font_size / body_size if body_size and line.font_size else 1.0
     heading_shape = (
@@ -766,100 +883,55 @@ def _heading_level(line: _Line, body_size: float) -> int | None:
 
 
 def _join_lines(lines: list[str]) -> str:
+    """Undo discretionary wraps without turning subtraction into concatenation."""
     text = ""
     for line in lines:
         clean = line.strip()
         if not clean:
             continue
-        if text.endswith("-") and clean[:1].islower():
+        if text.endswith("\u00ad"):
             text = text[:-1] + clean
-        else:
-            text = f"{text} {clean}".strip()
-    return text
-
-
-def _reading_order_blocks(blocks: list[DocumentBlock], page_width: float) -> list[DocumentBlock]:
-    midpoint = page_width / 2
-    ordered: list[DocumentBlock] = []
-    segment: list[DocumentBlock] = []
-
-    def flush_segment() -> None:
-        nonlocal segment
-        left = [
-            block
-            for block in segment
-            if not block.bounding_box or block.bounding_box[0] < midpoint
-        ]
-        right = [
-            block
-            for block in segment
-            if block.bounding_box and block.bounding_box[0] >= midpoint
-        ]
-        key = lambda block: (
-            block.bounding_box[1] if block.bounding_box else 0,
-            block.bounding_box[0] if block.bounding_box else 0,
-        )
-        if left and right:
-            ordered.extend(sorted(left, key=key))
-            ordered.extend(sorted(right, key=key))
-        else:
-            ordered.extend(sorted(segment, key=key))
-        segment = []
-
-    for block in sorted(
-        blocks,
-        key=lambda item: (
-            item.bounding_box[1] if item.bounding_box else 0,
-            item.bounding_box[0] if item.bounding_box else 0,
-        ),
-    ):
-        spans_columns = (
-            block.block_type == "table"
-            or (
-                block.bounding_box is not None
-                and block.bounding_box[0] < midpoint * 0.55
-                and block.bounding_box[2] > midpoint * 1.45
+            continue
+        if text.endswith("-") and clean[0].isalpha():
+            stem = text.split()[-1][:-1]
+            # Preserve visible compounds, symbols, acronyms and numeric ranges.
+            compound = (
+                not stem.isalpha() or len(stem) < 2 or stem.isupper() or clean[0].isupper()
+                or stem.casefold() in {"well", "self", "non", "cross", "real", "multi", "high", "low", "long", "short"}
+                or re.match(r"^(?:based|specific|level|order|term|scale|dimensional|wise)\b", clean)
             )
-        )
-        if spans_columns:
-            flush_segment()
-            ordered.append(block)
-        else:
-            segment.append(block)
-    flush_segment()
-    return ordered
+            if stem:
+                text = (text if compound else text[:-1]) + clean
+                continue
+        text = f"{text} {clean}".strip()
+    return text.replace("\u00ad", "")
 
 
-def _mark_repeated_marginalia(blocks: list[DocumentBlock], page_count: int) -> None:
-    if page_count < 2:
+def _mark_repeated_marginalia(blocks: list[DocumentBlock], heights: dict[int, float]) -> None:
+    if len(heights) < 2:
         return
-    candidates: dict[str, list[DocumentBlock]] = {}
-    page_bottoms: dict[int, float] = {}
+    candidates: dict[tuple[str, str], list[DocumentBlock]] = {}
     for block in blocks:
-        if block.bounding_box:
-            page_bottoms[block.page_number] = max(
-                page_bottoms.get(block.page_number, 0.0),
-                block.bounding_box[3],
-            )
-    for block in blocks:
-        if not block.bounding_box or len(block.text) > 180:
+        if (not block.bounding_box or len(block.text) > 180 or block.block_type in {"table", "caption"}
+                or block.provenance.get("line_count", 1) > 2):
             continue
-        estimated_height = max(page_bottoms.get(block.page_number, 0.0), block.bounding_box[3], 1.0)
-        top_ratio = block.bounding_box[1] / estimated_height
-        bottom_ratio = block.bounding_box[3] / estimated_height
-        if top_ratio <= 0.12 or bottom_ratio >= 0.9:
-            key = re.sub(r"\d+", "#", re.sub(r"\s+", " ", block.text.lower())).strip()
-            if key:
-                candidates.setdefault(key, []).append(block)
-    threshold = max(2, (page_count + 1) // 2)
-    for repeated in candidates.values():
-        if len({block.page_number for block in repeated}) < threshold:
+        height = heights[block.page_number]
+        if block.bounding_box[3] <= height * 0.1:
+            side = "header"
+        elif block.bounding_box[1] >= height * 0.9:
+            side = "footer"
+        else:
             continue
-        for block in repeated:
-            if block.bounding_box and block.bounding_box[1] <= page_bottoms.get(block.page_number, 1.0) * 0.12:
-                block.block_type = "header"
-            else:
-                block.block_type = "footer"
+        # Normalize a running page number, never every value in body text.
+        key = re.sub(r"\s+", " ", block.text.casefold()).strip()
+        key = re.sub(r"^\d+\b|\b\d+(?:\s*(?:of|/)\s*\d+)?$", "#", key)
+        if key:
+            candidates.setdefault((side, key), []).append(block)
+    threshold = max(2, (len(heights) + 1) // 2)
+    for (side, _), repeated in candidates.items():
+        if len({block.page_number for block in repeated}) >= threshold:
+            for block in repeated:
+                block.block_type = side
 
 
 def _assign_heading_paths(blocks: list[DocumentBlock]) -> None:

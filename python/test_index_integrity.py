@@ -60,6 +60,30 @@ def retrieve(library, prompt, **options):
     return asyncio.run(retrieval.retrieve_context(library, prompt, QUERY, RagSettings(**options)))
 
 
+def test_pdf_page_text_survives_parser_isolation_and_tracks_the_active_index(library, tmp_path):
+    fixture = Path(__file__).resolve().parents[1] / "test-fixtures" / "pdfs" / "rich-layout.pdf"
+    path = tmp_path / "paper.pdf"
+    path.write_bytes(fixture.read_bytes())
+    result = asyncio.run(ingestion.process_single_file(library, str(path), RagSettings()))
+    assert result["status"] == "ready", result
+    doc_id = result["doc_id"]
+
+    def page_texts():
+        return dict(library.sqlite.execute(
+            "SELECT page_number, text FROM pdf_page_texts WHERE doc_id = ?", (doc_id,),
+        ))
+
+    pages = page_texts()
+    assert sorted(pages) == [1, 2]
+    assert "left column" in pages[1] and "right column" in pages[1]
+    assert all("\n" not in text for text in pages.values())
+    path.write_bytes(b"invalid pdf")
+    failed = asyncio.run(ingestion.process_single_file(library, str(path), RagSettings(), existing_doc_id=doc_id))
+    assert failed["status"] == "failed" and page_texts() == pages
+    assert ingestion.delete_document(library, doc_id)
+    assert not page_texts()
+
+
 def test_comparison_recovers_missing_named_study_before_reranking_within_scope(library, tmp_path, monkeypatch):
     text = "We introduce a novel sensor and demonstrate improved results in the experiment using multiple control groups and calibrated instruments."
     north = index(library, tmp_path / "North Sensor Study.md", text + " Accuracy was 95%.")
