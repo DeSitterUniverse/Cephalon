@@ -13,6 +13,7 @@ from .routes import router
 from .services.jobs import JobManager
 from .services import embedding_runtime, index_publication, ingestion, reranker_runtime, retrieval
 from .services.memory_jobs import MemoryJobManager
+from .services.collection_review import ReviewManager
 
 
 def load_architecture_context() -> str:
@@ -64,9 +65,12 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         await app.state.job_manager.start()
         app.state.memory_jobs = MemoryJobManager(app.state)
         await app.state.memory_jobs.start()
+        app.state.review_manager = ReviewManager(app.state)
+        await app.state.review_manager.start()
         try:
             yield
         finally:
+            await app.state.review_manager.stop()
             await app.state.memory_jobs.stop()
             await app.state.job_manager.stop()
             reranker_runtime.stop(app.state)

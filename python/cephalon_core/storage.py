@@ -699,6 +699,13 @@ def run_migrations(conn: sqlite3.Connection, settings: Settings) -> None:
         """)
         mark_migration(conn, "030_collection_reviews")
 
+    if not migration_applied(conn, "031_pending_reviews"):
+        execute(conn, """
+            CREATE INDEX IF NOT EXISTS idx_review_pending ON review_documents(review_id, position)
+            WHERE row_json IS NULL
+        """)
+        mark_migration(conn, "031_pending_reviews")
+
     execute(
         conn,
         "INSERT OR IGNORE INTO documents (id, path, display_name, content_hash, chunk_count, status, type) VALUES (?, ?, ?, ?, ?, ?, ?)",

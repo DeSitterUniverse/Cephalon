@@ -15,6 +15,7 @@ from ..services import document_scope, embedding_runtime, evaluation, generation
 from ..services.claim_verification import strip_hidden_reasoning
 from ..validators import normalize_existing_path
 from .conversations import router as conversations_router
+from .reviews import router as reviews_router
 from .documents import delete_document, get_documents, router as documents_router
 from .jobs import router as jobs_router
 
@@ -22,6 +23,7 @@ from .jobs import router as jobs_router
 router = APIRouter()
 router.include_router(documents_router)
 router.include_router(conversations_router)
+router.include_router(reviews_router)
 router.include_router(jobs_router)
 
 
