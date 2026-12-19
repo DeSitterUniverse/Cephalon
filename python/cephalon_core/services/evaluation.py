@@ -197,7 +197,7 @@ def _cell_keys(source: dict[str, Any]) -> set[tuple[str, str, str, str]]:
     }
 
 
-def _matches_target(source: dict[str, Any], target: dict[str, Any]) -> bool:
+def _matches_identity(source: dict[str, Any], target: dict[str, Any]) -> bool:
     for key in ("doc_id", "table_id"):
         if target.get(key) is not None and source.get(key) != target[key]:
             return False
@@ -208,6 +208,12 @@ def _matches_target(source: dict[str, Any], target: dict[str, Any]) -> bool:
     ):
         return False
     if target.get("cell_refs") and not _cell_keys(target).intersection(_cell_keys(source)):
+        return False
+    return True
+
+
+def _matches_target(source: dict[str, Any], target: dict[str, Any]) -> bool:
+    if not _matches_identity(source, target):
         return False
     text = _source_text(source)
     spans = (source.get("provenance") or {}).get("evidence_spans") or []
@@ -225,6 +231,104 @@ def _matches_target(source: dict[str, Any], target: dict[str, Any]) -> bool:
             text[span.get("evidence_start", 0):span.get("evidence_end")] for span in matches
         )
     return all(str(term).casefold() in text.casefold() for term in target.get("text_contains") or [])
+
+
+_LIGATURES = str.maketrans({"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "ﬅ": "st", "ﬆ": "st"})
+_DISCRETIONARY_HYPHEN = re.compile(r"(?<=[^\W\d_])\u00ad\s*(?=[^\W\d_])")
+_NEGATION = re.compile(r"(?:\b(?:not|no|never|without)|n['’]t)$", re.IGNORECASE)
+
+
+def _layout_text(text: str) -> str:
+    """Normalize only presentation. NFKC and case folding can change SI units and exponents."""
+    text = _DISCRETIONARY_HYPHEN.sub("", text.translate(_LIGATURES))
+    return " ".join(text.split())
+
+
+def _contains_literal(text: str, term: str) -> bool:
+    if not term:
+        return False
+    starts_number = re.match(r"[+−\-]?(?:\d|\.\d)", term)
+    has_number = any(ch.isdigit() for ch in term)
+    # Bound the outside edges as well as preserving the exact interior.
+    # A substring of "−7 ms", "1.7 m", or "7 m/s" is not a literal "7 m".
+    for match in re.finditer(re.escape(term), text):
+        start, end = match.span()
+        before = text[max(0, start - 16):start]
+        after = text[end:end + 4]
+        if (term[0].isalnum() or starts_number) and re.search(r"[\w\-−]$", before):
+            continue
+        if term[-1].isalnum() and re.match(r"[\w⁻⁺]", after):
+            continue
+        if _NEGATION.search(before.rstrip()):
+            continue
+        if starts_number and re.search(r"(?:[+−±\-] ?|\d,|\.)$", before):
+            continue
+        if term[-1].isdigit() and re.match(r"[.,]\d", after):
+            continue
+        if has_number and re.match(r" ?[/^·⋅⁻⁺]", after):
+            continue
+        return True
+    return False
+
+
+def _matches_literal(source: dict[str, Any], target: dict[str, Any]) -> bool:
+    """Find all requested terms together in one cited, correctly located span."""
+    if not target.get("text_contains"):
+        return _matches_target(source, target)
+    if not _matches_identity(source, target):
+        return False
+    terms = [_layout_text(str(term)) for term in target["text_contains"]]
+    text = _source_text(source)
+    spans = (source.get("provenance") or {}).get("evidence_spans") or []
+    for span in spans or [source]:
+        if any(target.get(key) is not None and span.get(key) != target[key] for key in ("chunk_id", "page_number")):
+            continue
+        if spans:
+            if span.get("resolution") not in (None, "exact", "typed"):
+                continue
+            if span.get("doc_id") is not None and span["doc_id"] != source.get("doc_id"):
+                continue
+            if _version(span) and _version(span) != _version(source):
+                continue
+            start, end = span.get("evidence_start"), span.get("evidence_end")
+            if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
+                continue
+            # Slice before normalization so a ligature expansion never shifts a location.
+            excerpt = text[start:end]
+        else:
+            excerpt = text
+        normalized = _layout_text(excerpt)
+        if all(_contains_literal(normalized, term) for term in terms):
+            return True
+    return False
+
+
+def _literal_diagnostics(cited, targets, tag_count) -> dict[str, float]:
+    """Parallel diagnostic on cases with text labels. Never used for the v2 pass.
+
+    Precision and recall retain v2 denominators, including non-text targets
+    in mixed cases. Recovery counts only text targets that failed v2 and
+    now align, divided by all labelled text targets. There is no partial
+    credit for matching a subset of a single target's terms.
+    """
+    text_count = sum(bool(t.get("text_contains")) for t in targets)
+    if not text_count:
+        return {}
+    aligned_sources = set()
+    aligned_targets = recovered = 0
+    for target in targets:
+        matched = {idx for idx, source in enumerate(cited) if _matches_literal(source, target)}
+        if not matched:
+            continue
+        aligned_sources.update(matched)
+        aligned_targets += 1
+        if target.get("text_contains") and not any(_matches_target(s, target) for s in cited):
+            recovered += 1
+    return {
+        "citation_literal_precision": _ratio(len(aligned_sources), tag_count),
+        "citation_literal_recall": _ratio(aligned_targets, len(targets)),
+        "citation_layout_recovery": _ratio(recovered, text_count),
+    }
 
 
 def _source_text(source: dict[str, Any]) -> str:
@@ -246,7 +350,12 @@ def _numeric_match(assertion: dict[str, Any], text: str) -> bool:
     tolerance = max(0.0, float(assertion.get("tolerance", 0)))
     unit = str(assertion.get("unit") or "").strip()
     pattern = measurement_pattern(unit) if unit else NUMBER_PATTERN
-    for match in pattern.finditer(text.replace("−", "-")):
+    # A PDF can separate a minus from its operand with a thin space. An
+    # ASCII hyphen followed by a space can instead be a Markdown bullet.
+    text = re.sub(r"−[^\S\r\n]*(?=\d|\.\d)", "-", text)
+    for match in pattern.finditer(text):
+        if match.start() and text[match.start() - 1] in "-+−":
+            continue
         value = match.group(1) if unit else match.group()
         if abs(float(value.replace(",", "")) - expected) <= tolerance:
             return True
@@ -331,6 +440,7 @@ def answer_metrics(
         metrics["citation_evidence_recall"] = _ratio(
             sum(any(_matches_target(s, t) for s in cited) for t in targets), len(targets),
         )
+        metrics.update(_literal_diagnostics(cited, targets, tag_count))
 
     # Correct source identity is necessary but does not prove that the claim
     # is supported. A wrong number in a compound claim vetoes the joint pass.

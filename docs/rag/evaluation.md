@@ -25,6 +25,16 @@ It does not contribute to the v2 aggregate.
   `cell_citation_scorable = 0` and excludes the case from cell and joint
   averages. Missing identity in the answer earns no credit. Verification-only
   cells never count as cited result cells.
+- For text labels, `citation_literal_recall` and `citation_literal_precision`
+  require the terms together in a single cited span. They allow whitespace
+  differences, typographic ligatures and discretionary soft hyphens inside
+  words. They retain case, signs, units, document identity and location.
+  `citation_layout_recovery` counts text targets missed by the original
+  check and found by this diagnostic, divided by all text targets. These
+  three values never contribute to `end_to_end_pass`. The original evidence
+  checks still use case-insensitive substring matching. Numeric assertions
+  now reject the unsigned suffix of a negative value, including a Unicode
+  minus separated from its number by horizontal whitespace.
 - `citation_support_precision` counts cited IDs whose excerpts support all
   their attached claims. An irrelevant second citation cannot inherit support
   from a correct first one. Unused or malformed tags count against precision.

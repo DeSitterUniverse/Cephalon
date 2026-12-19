@@ -19,6 +19,7 @@ RETRIEVAL = {
 ANSWER = {
     "accepted_answer_match", "requirement_coverage", "numeric_accuracy", "citation_id_validity",
     "citation_source_recall", "citation_chunk_recall", "citation_evidence_precision", "citation_evidence_recall",
+    "citation_literal_precision", "citation_literal_recall", "citation_layout_recovery",
     "invalid_citation_rate", "cell_citation_precision", "cell_citation_recall", "cell_citation_scorable",
     "claim_support_precision", "citation_support_precision", "claim_audit_complete", "citation_completeness",
     "scorable", "end_to_end_pass",

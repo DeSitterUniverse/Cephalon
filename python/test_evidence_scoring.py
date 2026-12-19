@@ -95,6 +95,16 @@ def test_claim_and_joint_evidence_require_actual_attached_support():
     assert uncited["citation_source_recall"] == uncited["citation_completeness"] == uncited["end_to_end_pass"] == 0
 
 
+@pytest.mark.parametrize("text", ["p-7", "p−7", "− 7", "− 7 kg", "−\u20097 kg"])
+def test_unsigned_suffix_of_signed_number_cannot_earn_positive_credit(text):
+    assertion = {"expected_value": 7, "unit": "kg" if text.endswith("kg") else None}
+    item = {"numeric_assertions": [assertion]}
+    assert evaluation.answer_metrics(item=item, answer=text, sources=[])["numeric_accuracy"] == 0
+    if text.startswith("−"):
+        assertion["expected_value"] = -7
+        assert evaluation.answer_metrics(item=item, answer=text, sources=[])["numeric_accuracy"] == 1
+
+
 def test_numeric_assertions_bind_units_and_ignore_citation_tokens():
     item = {"numeric_assertions": [{"expected_value": 12, "unit": "kg"}]}
     scores = evaluation.answer_metrics(item=item, answer="12 ms and 27 kg [[src:12]]", sources=[])
