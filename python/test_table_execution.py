@@ -44,7 +44,7 @@ def table_state(
     settings = Settings()
     storage.run_migrations(conn, settings)
     conn.execute(
-        "INSERT INTO documents (id, path, display_name, content_hash, status, type) VALUES (?, ?, ?, 'hash', 'ready', 'file')",
+        "INSERT INTO documents (id, path, display_name, content_hash, status, type, chunk_count) VALUES (?, ?, ?, 'hash', 'ready', 'file', 1)",
         (doc_id, name, name),
     )
     rows = rows or [
@@ -58,7 +58,7 @@ def table_state(
     _insert_rows(conn, persisted)
     if second_document:
         conn.execute(
-            "INSERT INTO documents (id, path, display_name, content_hash, status, type) VALUES ('doc-2', 'other.csv', 'other.csv', 'hash2', 'ready', 'file')"
+            "INSERT INTO documents (id, path, display_name, content_hash, status, type, chunk_count) VALUES ('doc-2', 'other.csv', 'other.csv', 'hash2', 'ready', 'file', 1)"
         )
         other = persistence_rows("doc-2", [build_table(rows, source_type="csv", table_index=0)])
         _insert_rows(conn, other)

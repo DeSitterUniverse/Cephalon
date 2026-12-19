@@ -2320,10 +2320,21 @@ def test_memory_request_mode_reserves_or_isolates_conversation_memory():
 
 def test_dense_search_excludes_core_memory_rows():
     state = build_memory_state()
+    doc_id = "11111111-1111-4111-8111-111111111111"
+    storage.execute(
+        state.sqlite,
+        "INSERT INTO documents (id, path, content_hash, status, type, chunk_count) VALUES (?, 'doc.md', 'hash', 'ready', 'file', 1)",
+        (doc_id,),
+    )
+    storage.execute(
+        state.sqlite,
+        "INSERT INTO chunks (id, doc_id, chunk_index, text) VALUES ('doc_1_0', ?, 0, 'Document chunk')",
+        (doc_id,),
+    )
     state.lance.table = FakeTable()
     state.lance.table.rows = [
         {"id": "mem_1", "doc_id": "core_memory", "text": "Repeated user prompt", "_distance": 0.0},
-        {"id": "doc_1_0", "doc_id": "11111111-1111-4111-8111-111111111111", "text": "Document chunk", "_distance": 0.5},
+        {"id": "doc_1_0", "doc_id": doc_id, "text": "Document chunk", "_distance": 0.5},
     ]
 
     results = retrieval._dense_search(state, vector_table_name(state), [0.0], 1)

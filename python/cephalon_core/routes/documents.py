@@ -112,11 +112,6 @@ async def reindex_document(request: Request, doc_id: str):
     )
     if not row:
         raise HTTPException(status_code=404, detail="Document not found.")
-    storage.execute(
-        request.app.state.sqlite,
-        "UPDATE documents SET status = 'queued', last_error = NULL WHERE id = ?",
-        (doc_id,),
-    )
     job = await request.app.state.job_manager.enqueue_ingest(
         row["path"],
         kind="reindex",

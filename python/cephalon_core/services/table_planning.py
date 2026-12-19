@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from .. import storage
+from . import document_scope
 
 
 ALLOWED_OPERATIONS = {
@@ -150,14 +151,16 @@ def plan_table_query(conn, prompt: str) -> PlanDecision:
         return PlanDecision("fallback", reason="not_a_table_question")
     operation = _operation_for_prompt(prompt)
     targets = QUOTED_TARGET.findall(prompt)
+    current, params = document_scope.current_filter()
     documents = storage.fetchall(
         conn,
-        """
+        f"""
         SELECT DISTINCT documents.id, documents.display_name, documents.path
         FROM documents JOIN tables ON tables.doc_id = documents.id
-        WHERE documents.type = 'file'
+        WHERE {current}
         ORDER BY documents.id
         """,
+        params,
     )
     if not documents:
         return PlanDecision("fallback", reason="no_typed_tables")
@@ -251,14 +254,16 @@ def resolve_named_document(conn, prompt: str):
     targets = QUOTED_TARGET.findall(prompt)
     if not targets:
         return None
+    current, params = document_scope.current_filter()
     documents = storage.fetchall(
         conn,
-        """
-        SELECT id, display_name, path
+        f"""
+        SELECT id, display_name, path, content_hash
         FROM documents
-        WHERE type = 'file'
+        WHERE {current}
         ORDER BY id
         """,
+        params,
     )
     return _resolve_document(documents, targets[-1])
 

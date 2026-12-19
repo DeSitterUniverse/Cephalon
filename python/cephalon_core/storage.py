@@ -631,6 +631,16 @@ def run_migrations(conn: sqlite3.Connection, settings: Settings) -> None:
         execute(conn, "DELETE FROM conversation_memory WHERE COALESCE(embedding_config_hash, '') != ?", (embedding_config_hash(),))
         mark_migration(conn, "025_embeddinggemma2_q8_vector_space")
 
+    if not migration_applied(conn, "026_document_observations"):
+        for column, definition in (
+            ("indexed_mtime_ns", "INTEGER"),
+            ("observed_size_bytes", "INTEGER"),
+            ("observed_mtime_ns", "INTEGER"),
+            ("observed_content_hash", "TEXT"),
+        ):
+            add_column_if_missing(conn, "documents", column, definition)
+        mark_migration(conn, "026_document_observations")
+
     execute(
         conn,
         "INSERT OR IGNORE INTO documents (id, path, display_name, content_hash, chunk_count, status, type) VALUES (?, ?, ?, ?, ?, ?, ?)",

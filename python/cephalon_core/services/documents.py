@@ -44,8 +44,9 @@ def get_file_hash(path: str) -> str:
 
 
 def file_metadata(path: str) -> tuple[int, int]:
+    """Byte count and nanosecond timestamp used as the file change detector."""
     stat = os.stat(path)
-    return stat.st_size, int(stat.st_mtime)
+    return stat.st_size, stat.st_mtime_ns
 
 
 def find_existing_doc_by_hash(sqlite_conn, content_hash: str):
@@ -320,16 +321,22 @@ def collect_obsidian_files(vault_path: str) -> list[str]:
     return sorted(files)
 
 
-def register_ingesting_document(sqlite_conn, path: str, content_hash: str, extraction_mode: str = "native", doc_id: str | None = None, embedding_metadata: dict | None = None) -> str:
+def register_ingesting_document(
+    sqlite_conn, path: str, content_hash: str, extraction_mode: str = "native",
+    doc_id: str | None = None, embedding_metadata: dict | None = None, *,
+    indexed_stat: tuple[int, int] | None = None, commit: bool = True,
+) -> str:
     doc_id = doc_id or str(uuid.uuid4())
     embedding_metadata = embedding_metadata or storage.active_embedding_metadata()
-    size_bytes, modified_at = file_metadata(path)
+    size_bytes, mtime_ns = indexed_stat or file_metadata(path)
     storage.execute(
         sqlite_conn,
         """
         INSERT INTO documents
-            (id, path, display_name, content_hash, ingested_at, chunk_count, status, type, size_bytes, modified_at, last_indexed_at, extraction_mode, embedding_model_id, embedding_dim, stale_embedding)
-        VALUES (?, ?, COALESCE((SELECT display_name FROM documents WHERE id = ?), ?), ?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, ?, 0)
+            (id, path, display_name, content_hash, ingested_at, chunk_count, status, type, size_bytes, modified_at,
+             last_indexed_at, extraction_mode, embedding_model_id, embedding_dim, stale_embedding,
+             indexed_mtime_ns, observed_size_bytes, observed_mtime_ns, observed_content_hash)
+        VALUES (?, ?, COALESCE((SELECT display_name FROM documents WHERE id = ?), ?), ?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             path = excluded.path,
             content_hash = excluded.content_hash,
@@ -338,6 +345,10 @@ def register_ingesting_document(sqlite_conn, path: str, content_hash: str, extra
             status = excluded.status,
             size_bytes = excluded.size_bytes,
             modified_at = excluded.modified_at,
+            indexed_mtime_ns = excluded.indexed_mtime_ns,
+            observed_size_bytes = excluded.observed_size_bytes,
+            observed_mtime_ns = excluded.observed_mtime_ns,
+            observed_content_hash = excluded.observed_content_hash,
             last_indexed_at = excluded.last_indexed_at,
             extraction_mode = excluded.extraction_mode,
             embedding_model_id = excluded.embedding_model_id,
@@ -356,21 +367,27 @@ def register_ingesting_document(sqlite_conn, path: str, content_hash: str, extra
             0,
             "ingesting",
             size_bytes,
-            modified_at,
+            mtime_ns // 1_000_000_000,
             int(time.time()),
             extraction_mode,
             embedding_metadata["embedding_model_id"],
             embedding_metadata["embedding_dim"],
+            mtime_ns,
+            size_bytes,
+            mtime_ns,
+            content_hash,
         ),
+        commit=commit,
     )
     return doc_id
 
 
-def mark_document_ready(sqlite_conn, doc_id: str, chunk_count: int) -> None:
+def mark_document_ready(sqlite_conn, doc_id: str, chunk_count: int, *, commit: bool = True) -> None:
     storage.execute(
         sqlite_conn,
         "UPDATE documents SET status = 'ready', chunk_count = ?, stale_embedding = 0, stale_reasons = NULL, last_error = NULL, last_indexed_at = ? WHERE id = ?",
         (chunk_count, int(time.time()), doc_id),
+        commit=commit,
     )
 
 

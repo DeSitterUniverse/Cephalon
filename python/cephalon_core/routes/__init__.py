@@ -10,7 +10,7 @@ from fastapi.responses import StreamingResponse
 
 from .. import storage
 from ..schemas import EvalRunRequest, IngestRequest, LlamaServerSettings, LoadModelRequest, QueryRequest, RagSettings
-from ..services import embedding_runtime, evaluation, generation, ingestion, metrics, models, observability, reranker_runtime, retrieval, retrieval_control, support
+from ..services import document_scope, embedding_runtime, evaluation, generation, ingestion, metrics, models, observability, reranker_runtime, retrieval, retrieval_control, support
 from ..services.claim_verification import strip_hidden_reasoning
 from ..validators import normalize_existing_path
 from .conversations import router as conversations_router
@@ -34,13 +34,8 @@ def state(request: Request):
     return request.app.state
 
 
-def _retrieval_index_unavailable(app_state) -> bool:
-    if not getattr(app_state, "reindex_required", False):
-        return False
-    return storage.fetchone(
-        app_state.sqlite,
-        "SELECT 1 FROM documents WHERE type = 'file' AND status = 'ready' AND stale_embedding = 0 AND chunk_count > 0 LIMIT 1",
-    ) is None
+def _retrieval_index_unavailable(app_state, document_ids=None) -> bool:
+    return not document_scope.has_current_documents(app_state.sqlite, document_ids)
 
 
 def _ensure_query_model_loaded(app_state, requested_model: str) -> None:
@@ -363,7 +358,7 @@ async def _queue_reindex(request: Request, *, stale_only: bool) -> dict:
     app_state = state(request)
     if getattr(app_state, "retrieval_error", None):
         raise HTTPException(status_code=503, detail=app_state.retrieval_error)
-    ingestion.refresh_document_staleness(app_state)
+    await asyncio.to_thread(ingestion.refresh_document_staleness, app_state, force_hash=True)
     clause = "AND stale_embedding = 1" if stale_only else ""
     rows = storage.fetchall(
         app_state.sqlite,
@@ -396,11 +391,15 @@ async def reindex_stale(request: Request):
 @router.get("/reindex/progress")
 def reindex_progress(request: Request):
     app_state = state(request)
-    stale = ingestion.refresh_document_staleness(app_state)
+    stale_count = storage.fetchone(
+        app_state.sqlite, "SELECT COUNT(*) FROM documents WHERE type = 'file' AND stale_embedding = 1",
+    )[0]
     run = storage.latest_reindex_run(app_state.sqlite)
-    app_state.reindex_required = bool(stale["stale_document_count"])
     if run is None:
-        return {"status": "idle", "processed": 0, "total": 0, "succeeded": 0, "failed": 0, "cancelled": 0, "stale_document_count": stale["stale_document_count"], "reindex_required": app_state.reindex_required}
+        return {
+            "status": "idle", "processed": 0, "total": 0, "succeeded": 0, "failed": 0,
+            "cancelled": 0, "stale_document_count": stale_count, "reindex_required": bool(stale_count),
+        }
     return {
         "run_id": run["id"],
         "status": run["status"],
@@ -409,8 +408,8 @@ def reindex_progress(request: Request):
         "succeeded": run["succeeded_documents"],
         "failed": run["failed_documents"],
         "cancelled": run["cancelled_documents"],
-        "stale_document_count": stale["stale_document_count"],
-        "reindex_required": app_state.reindex_required,
+        "stale_document_count": stale_count,
+        "reindex_required": bool(stale_count),
     }
 
 
@@ -491,6 +490,8 @@ async def create_eval_run(request: Request, body: EvalRunRequest):
             )
         vector = await retrieval.get_query_embedding(app_state, item.question)
         _context, sources, _meta = await retrieval.retrieve_context(app_state, item.question, vector, settings)
+        if not document_scope.sources_current(app_state.sqlite, sources):
+            raise HTTPException(status_code=409, detail="The library changed during evaluation. Retry the run.")
         # Preserve source identifiers and provenance so answer/citation metrics
         # use the same evidence contract as the chat UI.
         retrieved_by_id[item.id] = [source.model_dump() for source in sources]
@@ -569,11 +570,13 @@ async def chat_and_remember(request: Request, req: QueryRequest):
         evidence_required=base_rag_settings.evidence_required,
     )
     rag_settings = _settings_for_retrieval_scope(base_rag_settings, retrieval_route["resolved"])
+    if req.document_ids is not None:
+        rag_settings = rag_settings.model_copy(update={"conversation_memory": False})
     if retrieval_route["retrieve"] and getattr(app_state, "retrieval_error", None):
         raise HTTPException(status_code=503, detail=app_state.retrieval_error)
-    if retrieval_route["retrieve"] and _retrieval_index_unavailable(app_state):
+    if retrieval_route["retrieve"] and _retrieval_index_unavailable(app_state, req.document_ids):
         raise HTTPException(status_code=409, detail="The embedding index has no current documents. Reindex documents before querying retrieval.")
-    _ensure_query_model_loaded(app_state, req.model)
+    await asyncio.to_thread(_ensure_query_model_loaded, app_state, req.model)
     cancellation = generation.CompletionCancellation()
     if not hasattr(app_state, "active_queries"):
         app_state.active_queries = {}
@@ -591,13 +594,16 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             if retrieval_route["retrieve"]:
                 yield _sse("phase", {"phase": "retrieving"})
                 query_vector = await retrieval.get_query_embedding(app_state, req.prompt)
-                context, sources, query_meta = await retrieval_control.retrieve_with_gap_control(
-                    app_state,
-                    req.prompt,
-                    query_vector,
-                    rag_settings,
-                    enable_gap_round=req.response_effort == "thorough" and rag_settings.gap_retrieval,
-                )
+                with document_scope.selected_documents(req.document_ids):
+                    context, sources, query_meta = await retrieval_control.retrieve_with_gap_control(
+                        app_state,
+                        req.prompt,
+                        query_vector,
+                        rag_settings,
+                        enable_gap_round=req.response_effort == "thorough" and rag_settings.gap_retrieval,
+                    )
+                    if not document_scope.sources_current(app_state.sqlite, sources):
+                        raise RuntimeError("The selected documents changed during retrieval. Retry the question.")
                 query_meta["retrieval_route"] = retrieval_route
                 if cancellation.is_cancelled():
                     return
@@ -639,11 +645,12 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                     app_state,
                     req.prompt,
                     context,
-                    req.history,
+                    req.history if req.document_ids is None else [],
                     rag_settings,
                     query_meta,
                     response_effort=req.response_effort,
                     cancellation=cancellation,
+                    sources=sources,
                 )
                 async for event_type, value in _cancel_on_disconnect(request, generation_events, cancellation):
                     if event_type == "phase":

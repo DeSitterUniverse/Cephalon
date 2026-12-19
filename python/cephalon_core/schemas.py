@@ -110,6 +110,7 @@ class IngestRequest(BaseModel):
 
 class QueryRequest(BaseModel):
     prompt: str
+    document_ids: list[str] | None = Field(default=None, max_length=2000)
     request_id: str | None = None
     model: str = ""
     conversation_id: str | None = None
@@ -311,7 +312,7 @@ class EvalRunRequest(BaseModel):
 
     evals: list[EvalItem]
     pipeline: str = "hybrid_rerank"
-    top_k: int = 10
+    top_k: int = Field(default=10, ge=1, le=100)
     answers: dict[str, str] = Field(default_factory=dict)
     sources: dict[str, list[dict[str, Any]]] = Field(
         default_factory=dict,

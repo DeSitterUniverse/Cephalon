@@ -13,6 +13,7 @@ from typing import Any
 
 from .. import storage
 from ..schemas import SourceChunk
+from . import document_scope
 from .table_planning import (
     PlanDecision,
     TableFilter,
@@ -150,6 +151,7 @@ def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], di
             rank=rank,
             source_id=f"S{rank}",
             doc_id=document["id"],
+            document_version=document["content_hash"],
             doc_name=document["display_name"] or str(document["path"]).rsplit("\\", 1)[-1],
             chunk_id=row["id"],
             parent_id=row["parent_id"],
@@ -214,16 +216,17 @@ def execute_exact_year_route(
     if not intents:
         return [], [], _exact_year_trace("skipped", "not_a_supported_scientific_record", started, bounds, years=years)
 
+    current, params = document_scope.current_filter()
     tables = storage.fetchall(
         app_state.sqlite,
-        """
-        SELECT tables.*, documents.id AS doc_id, documents.display_name, documents.path
+        f"""
+        SELECT tables.*, documents.display_name, documents.path, documents.content_hash
         FROM tables JOIN documents ON documents.id = tables.doc_id
-        WHERE documents.status = 'ready' AND tables.source_type = 'csv'
+        WHERE {current} AND tables.source_type = 'csv'
         ORDER BY documents.path, tables.table_index, tables.id
         LIMIT ?
         """,
-        (bounds["max_tables"] + 1,),
+        (*params, bounds["max_tables"] + 1),
     )
     if len(tables) > bounds["max_tables"]:
         return [], [], _exact_year_trace("fallback", "table_limit", started, bounds, years=years)
@@ -499,6 +502,7 @@ def _exact_year_source(conn, table, columns, result, years: list[int], intent: s
         rank=rank,
         source_id=f"S{rank}",
         doc_id=table["doc_id"],
+        document_version=table["content_hash"],
         doc_name=table["display_name"] or str(table["path"]).rsplit("\\", 1)[-1],
         chunk_id=f"exact-year-{digest}",
         source_kind="cell",
@@ -620,6 +624,8 @@ def execute_table_route(app_state, prompt: str) -> tuple[list[str], list[SourceC
         return [], [], _route_trace("fallback", "no_results", started, decision=decision)
 
     sources = _sources_for_execution(app_state.sqlite, execution, decision.plan)
+    if not sources:
+        return [], [], _route_trace("fallback", "table_changed", started, decision=decision)
     contexts = [
         f"[Source: {source.source_id} | {source.doc_name} | Structured table evidence]\n{source.evidence_text}"
         for source in sources
@@ -672,6 +678,7 @@ def execute_plan(conn, plan: TablePlan) -> TableExecution:
         "route": "typed_table",
         "validated_plan": plan.trace_payload(),
         "selected_table_ids": list(plan.table_ids),
+        "document_versions": {table_id: table["content_hash"] for table_id, table in tables.items()},
         "selected_columns": sorted({
             item for item in (*plan.select_columns, plan.value_column, plan.group_column) if item is not None
         }),
@@ -692,13 +699,14 @@ def execute_plan(conn, plan: TablePlan) -> TableExecution:
 
 def _load_tables(conn, table_ids: tuple[str, ...], deadline: float) -> dict[str, dict[str, Any]]:
     placeholders = ",".join("?" for _ in table_ids)
+    current, params = document_scope.current_filter()
     rows = conn.execute(
         f"""
-        SELECT tables.*, documents.display_name, documents.path
+        SELECT tables.*, documents.display_name, documents.path, documents.content_hash
         FROM tables JOIN documents ON documents.id = tables.doc_id
-        WHERE tables.id IN ({placeholders}) ORDER BY tables.id
+        WHERE tables.id IN ({placeholders}) AND {current} ORDER BY tables.id
         """,
-        table_ids,
+        (*table_ids, *params),
     ).fetchall()
     result = {}
     for row in rows:
@@ -1058,13 +1066,18 @@ def _sources_for_execution(conn, execution: TableExecution, plan: TablePlan) -> 
         rows = grouped.get(table_id)
         if not rows:
             continue
-        table = conn.execute(
-            """
-            SELECT tables.*, documents.display_name, documents.path
-            FROM tables JOIN documents ON documents.id = tables.doc_id WHERE tables.id = ?
+        current, params = document_scope.current_filter()
+        table = storage.fetchone(
+            conn,
+            f"""
+            SELECT tables.*, documents.display_name, documents.path, documents.content_hash
+            FROM tables JOIN documents ON documents.id = tables.doc_id
+            WHERE tables.id = ? AND {current}
             """,
-            (table_id,),
-        ).fetchone()
+            (table_id, *params),
+        )
+        if table is None or execution.trace["document_versions"][table_id] != table["content_hash"]:
+            return []
         refs = sorted({ref for row in rows for ref in row.get("cell_refs", [])})
         verification_refs = sorted({
             ref for row in rows for ref in row.get("verification_cell_refs", [])
@@ -1092,6 +1105,7 @@ def _sources_for_execution(conn, execution: TableExecution, plan: TablePlan) -> 
             rank=rank,
             source_id=f"S{rank}",
             doc_id=table["doc_id"],
+            document_version=table["content_hash"],
             doc_name=table["display_name"] or str(table["path"]).rsplit("\\", 1)[-1],
             chunk_id=f"table-result-{digest}",
             source_kind="cell" if refs else "table",

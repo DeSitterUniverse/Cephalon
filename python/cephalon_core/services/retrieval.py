@@ -14,7 +14,7 @@ import numpy as np
 from .. import storage
 from ..config import EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID, EMBEDDING_MODEL_REVISION, RERANKER_LLAMA_CPP_REVISION, RERANKER_MODEL_ID, RERANKER_PRECISION, RERANKER_REVISION, RERANKER_SCORE_TYPE, RERANKER_WORKER_SHA256, embedding_config_hash
 from ..schemas import RagSettings, SourceChunk
-from . import metrics
+from . import document_scope, metrics
 from . import observability
 from . import embedding_runtime, reranker_runtime
 from .context_assembly import assemble_hierarchical_context
@@ -421,15 +421,17 @@ def hydrate_sources(app_state, results: list[dict], subquery_id: str | None = No
     if not results:
         return []
     doc_ids = list({res["doc_id"] for res in results if res["doc_id"] != "core_memory"})
-    path_map = {}
-    document_path_map: dict[str, str] = {}
-    if doc_ids:
-        placeholders = ",".join("?" * len(doc_ids))
-        rows = storage.fetchall(app_state.sqlite, f"SELECT id, path, display_name FROM documents WHERE id IN ({placeholders})", tuple(doc_ids))
-        path_map = {row["id"]: row["display_name"] or os.path.basename(row["path"]) for row in rows}
-        document_path_map = {row["id"]: str(row["path"] or "") for row in rows}
+    current = document_scope.current_documents(app_state.sqlite, doc_ids)
+    results = [
+        res for res in results
+        if (res["doc_id"] == CORE_MEMORY_DOC_ID and not document_scope.is_restricted())
+        or (res["doc_id"] in current and (
+            "document_version" not in res or res["document_version"] == current[res["doc_id"]]["content_hash"]
+        ))
+    ]
+    doc_ids = list(current)
     chunk_ids = [res["id"] for res in results if res.get("doc_id") != "core_memory"]
-    provenance_map: dict[str, dict[str, Any]] = {}
+    provenance_map: dict[tuple[str, str], dict[str, Any]] = {}
     asset_map: dict[tuple[str, str], dict[str, Any]] = {}
     if doc_ids:
         placeholders = ",".join("?" * len(doc_ids))
@@ -460,7 +462,7 @@ def hydrate_sources(app_state, results: list[dict], subquery_id: str | None = No
         rows = storage.fetchall(
             app_state.sqlite,
             f"""
-            SELECT id, block_type, section_heading, heading_path, page_number,
+            SELECT id, doc_id, block_type, section_heading, heading_path, page_number,
                    page_end, block_index, bounding_box, provenance_json
             FROM chunks
             WHERE id IN ({placeholders})
@@ -471,7 +473,7 @@ def hydrate_sources(app_state, results: list[dict], subquery_id: str | None = No
             heading_path = _json_metadata(row["heading_path"], [])
             bounding_box = _json_metadata(row["bounding_box"], None)
             provenance = _json_metadata(row["provenance_json"], {})
-            provenance_map[row["id"]] = {
+            provenance_map[(row["doc_id"], row["id"])] = {
                 "block_type": row["block_type"],
                 "section_heading": row["section_heading"],
                 "heading_path": heading_path if isinstance(heading_path, list) else [],
@@ -484,19 +486,23 @@ def hydrate_sources(app_state, results: list[dict], subquery_id: str | None = No
             }
 
     sources: list[SourceChunk] = []
-    for rank, res in enumerate(results, start=start_rank):
+    for res in results:
         doc_id = res["doc_id"]
-        doc_name = "Core Memory" if doc_id == "core_memory" else path_map.get(doc_id, "Unknown")
+        document = current.get(doc_id)
+        doc_name = (document["display_name"] or os.path.basename(document["path"])) if document else "Core Memory"
         text = res["text"].strip()
+        rank = start_rank + len(sources)
         source_id = f"S{rank}"
-        provenance = provenance_map.get(res["id"], {})
+        provenance = provenance_map.get((doc_id, res["id"]), {})
+        if document and not provenance:
+            continue
         source_provenance = provenance.get("provenance", {})
-        if isinstance(source_provenance, dict) and document_path_map.get(doc_id):
+        if isinstance(source_provenance, dict) and document and document["path"]:
             provenance = {
                 **provenance,
                 "provenance": {
                     **source_provenance,
-                    "document_path": document_path_map[doc_id],
+                    "document_path": document["path"],
                 },
             }
         source_asset_ids = provenance.get("provenance", {}).get("asset_ids", [])
@@ -509,6 +515,7 @@ def hydrate_sources(app_state, results: list[dict], subquery_id: str | None = No
             rank=rank,
             source_id=source_id,
             doc_id=doc_id,
+            document_version=document["content_hash"] if document else None,
             doc_name=doc_name,
             chunk_id=res["id"],
             parent_id=res.get("parent_id"),
@@ -653,22 +660,47 @@ async def _search_once(app_state, prompt: str, query_vector: list[float], settin
     return fused, "+".join(modes) if modes else "empty", trace
 
 
-def _summary_dense_search(app_state, table_name: str, query_vector: list[float], limit: int) -> list[dict]:
-    if table_name not in app_state.lance.table_names():
+def _document_vectors(app_state, table_name: str, query_vector: list[float], limit: int, kind: str) -> list[dict]:
+    """Refill after stale, deleted, and unpublished rows without a fixed over-fetch cap."""
+    if limit <= 0 or table_name not in app_state.lance.table_names():
         return []
     table = app_state.lance.open_table(table_name)
-    try:
+    where = document_scope.vector_filter(kind)
+    results = []
+    seen = set()
+    offset = 0
+    page_size = max(32, limit)
+    while len(results) < limit:
         query = table.search(query_vector, vector_column_name="vector")
-    except TypeError:
-        query = table.search(query_vector)
-    rows = query.limit(max(limit * 4, limit + 20)).to_list()
-    summaries = [
-        dict(row) for row in rows
-        if row.get("doc_id") != CORE_MEMORY_DOC_ID and row.get("source_kind") == "summary" and row.get("parent_id")
-    ]
-    for rank, row in enumerate(summaries[:limit], start=1):
+        if hasattr(query, "where"):
+            query = query.where(where, prefilter=True)
+        if hasattr(query, "offset"):
+            page = query.offset(offset).limit(page_size).to_list()
+        else:
+            page = query.limit(offset + page_size).to_list()[offset:]
+        rows = [
+            row for row in page
+            if row.get("source_kind", "child") == kind and row.get("doc_id") != CORE_MEMORY_DOC_ID
+        ]
+        for item in document_scope.current_vectors(app_state.sqlite, rows, kind):
+            if item["id"] in seen or (kind == "summary" and not item["parent_id"]):
+                continue
+            results.append(item)
+            seen.add(item["id"])
+            if len(results) == limit:
+                break
+        if len(page) < page_size:
+            break
+        offset += len(page)
+        page_size = min(page_size * 2, 512)
+    return results
+
+
+def _summary_dense_search(app_state, table_name: str, query_vector: list[float], limit: int) -> list[dict]:
+    summaries = _document_vectors(app_state, table_name, query_vector, limit, "summary")
+    for rank, row in enumerate(summaries, start=1):
         row["summary_rank"] = rank
-    return summaries[:limit]
+    return summaries
 
 
 def _apply_summary_parent_boost(results: list[dict], summary_parent_rank: dict[str, int]) -> None:
@@ -679,30 +711,10 @@ def _apply_summary_parent_boost(results: list[dict], summary_parent_rank: dict[s
 
 
 def _dense_search(app_state, table_name: str, query_vector: list[float], limit: int) -> list[dict]:
-    if table_name not in app_state.lance.table_names():
-        return []
-    table = app_state.lance.open_table(table_name)
-    search_limit = max(limit + 50, limit * 5)
-    try:
-        query = table.search(query_vector, vector_column_name="vector")
-    except TypeError:
-        query = table.search(query_vector)
-    try:
-        rows = query.where(f"doc_id != '{CORE_MEMORY_DOC_ID}'").limit(search_limit).to_list()
-    except Exception:
-        rows = query.limit(search_limit).to_list()
-    rows = [
-        row for row in rows
-        if row.get("doc_id") != CORE_MEMORY_DOC_ID and row.get("source_kind", "child") != "summary"
-    ][:limit]
-    results = []
-    for rank, row in enumerate(rows, start=1):
-        item = dict(row)
-        item.setdefault("parent_id", row.get("parent_id") if hasattr(row, "get") else None)
-        item.setdefault("source_kind", row.get("source_kind") if hasattr(row, "get") else "child")
+    results = _document_vectors(app_state, table_name, query_vector, limit, "child")
+    for rank, item in enumerate(results, start=1):
         item["dense_rank"] = rank
         item["vector_score"] = _distance_to_score(item.get("_distance"))
-        results.append(item)
     return results
 
 
@@ -732,12 +744,14 @@ def _memory_dense_search(app_state, table_name: str, query_vector: list[float], 
 
 def _lexical_search(app_state, prompt: str, limit: int) -> list[dict]:
     storage.ensure_chunks_fts(app_state.sqlite)
+    current, params = document_scope.current_filter()
     rows = storage.fetchall(
         app_state.sqlite,
-        """
+        f"""
         SELECT
             chunks.id,
             chunks.doc_id,
+            documents.content_hash AS document_version,
             chunks.chunk_index,
             chunks.text,
             chunks.parent_id,
@@ -748,11 +762,11 @@ def _lexical_search(app_state, prompt: str, limit: int) -> list[dict]:
         FROM chunks_fts
         JOIN chunks ON chunks.id = chunks_fts.chunk_id
         JOIN documents ON documents.id = chunks.doc_id
-        WHERE chunks_fts MATCH ? AND documents.stale_embedding = 0
+        WHERE chunks_fts MATCH ? AND {current}
         ORDER BY bm25_score
         LIMIT ?
         """,
-        (_fts_query(prompt), limit),
+        (_fts_query(prompt), *params, limit),
     )
     results = []
     for rank, row in enumerate(rows, start=1):
@@ -1091,6 +1105,18 @@ def confidence_from_sources(sources: list[SourceChunk], settings: RagSettings | 
 
 
 async def retrieve_context(app_state, prompt: str, query_vector: list[float], settings: RagSettings) -> tuple[str, list[SourceChunk], dict[str, Any]]:
+    """Retry one overlapping publication, then fail closed instead of mixing versions."""
+    try:
+        return await _retrieve_current_context(app_state, prompt, query_vector, settings)
+    except _IndexChanged:
+        return await _retrieve_current_context(app_state, prompt, query_vector, settings)
+
+
+class _IndexChanged(RuntimeError):
+    pass
+
+
+async def _retrieve_current_context(app_state, prompt: str, query_vector: list[float], settings: RagSettings) -> tuple[str, list[SourceChunk], dict[str, Any]]:
     started = time.perf_counter()
     query_id = str(uuid.uuid4())
     context_chunks: list[str] = []
@@ -1113,6 +1139,7 @@ async def retrieve_context(app_state, prompt: str, query_vector: list[float], se
         "timestamp": int(time.time()),
         "retrieval_mode": "",
         "subqueries": [],
+        "summary_candidates": [],
         "vector_candidates": [],
         "memory_candidates": [],
         "bm25_candidates": [],
@@ -1169,7 +1196,8 @@ async def retrieve_context(app_state, prompt: str, query_vector: list[float], se
         # Respect the user's per-query memory setting.  Otherwise unrelated
         # remembered conversations can consume a context slot for a document
         # question even when the caller explicitly turned memory off.
-        memory_results = _memory_dense_search(app_state, table_name, query_vector) if settings.conversation_memory else []
+        use_memory = settings.conversation_memory and not document_scope.is_restricted()
+        memory_results = _memory_dense_search(app_state, table_name, query_vector) if use_memory else []
         if memory_results:
             _merge_candidates(merged_candidates, memory_results, "memory")
             trace["memory_candidates"] = [_trace_candidate(row, rank) for rank, row in enumerate(memory_results, start=1)]
@@ -1186,10 +1214,11 @@ async def retrieve_context(app_state, prompt: str, query_vector: list[float], se
                     results, mode, stage_trace = search_output
                 search_modes.append(mode)
                 _merge_candidates(merged_candidates, results, subquery["id"])
+                trace["summary_candidates"].extend(stage_trace.get("summary_candidates", []))
                 trace["vector_candidates"].extend(stage_trace.get("vector_candidates", []))
                 trace["bm25_candidates"].extend(stage_trace.get("bm25_candidates", []))
                 trace["fused_candidates"].extend(stage_trace.get("fused_candidates", []))
-                for key in ("vector_ms", "bm25_ms", "fusion_ms"):
+                for key in ("summary_ms", "vector_ms", "bm25_ms", "fusion_ms"):
                     trace["latency"][key] = round(trace["latency"].get(key, 0) + stage_trace.get("latency", {}).get(key, 0), 2)
 
         candidates = sorted(merged_candidates.values(), key=lambda row: float(row.get("score", 0)), reverse=True)
@@ -1294,6 +1323,12 @@ async def retrieve_context(app_state, prompt: str, query_vector: list[float], se
             if row["id"] not in selected_ids
         ][: max(settings.top_k, 10)])
         context_started = time.perf_counter()
+        # The library may have changed while waiting on the GPU. Discard
+        # this pass before loading any new text at a reused chunk ordinal.
+        versions = [(row["doc_id"], row["document_version"]) for row in reranked if "document_version" in row]
+        current = document_scope.current_documents(app_state.sqlite, (doc_id for doc_id, _ in versions))
+        if any(doc_id not in current or current[doc_id]["content_hash"] != version for doc_id, version in versions):
+            raise _IndexChanged("The library changed while reranking. Retry the query.")
         assemblies = assemble_hierarchical_context(
             app_state.sqlite,
             reranked,
@@ -1307,6 +1342,10 @@ async def retrieve_context(app_state, prompt: str, query_vector: list[float], se
         for assembly in assemblies:
             res = assembly.result
             source = source_by_chunk.get(res["id"])
+            if source is None:
+                if "document_version" in res:
+                    raise _IndexChanged("A selected passage is no longer indexed. Retry the query.")
+                continue
             if res["doc_id"] == CORE_MEMORY_DOC_ID:
                 context_chunks.append(format_source_context(source.source_id or "S1", "Past conversation", res["id"], res["text"]))
                 if source:
@@ -1451,6 +1490,8 @@ async def retrieve_context(app_state, prompt: str, query_vector: list[float], se
     else:
         compression_stats = {"input_sentences": 0, "kept_sentences": 0, "context_relevance": 0.0}
 
+    if not document_scope.sources_current(app_state.sqlite, all_sources):
+        raise _IndexChanged("The library changed while assembling evidence. Retry the query.")
     ledger = (
         build_evidence_ledger(query_id, prompt, subqueries, all_sources)
         if settings.evidence_ledger
@@ -1506,6 +1547,7 @@ def _trace_candidate(row: dict[str, Any], rank: int) -> dict[str, Any]:
         "rank": rank,
         "chunk_id": _trace_value(row.get("id") or row.get("chunk_id")),
         "doc_id": _trace_value(row.get("doc_id")),
+        "document_version": _trace_value(row.get("document_version")),
         "document_name": _trace_value(row.get("document_name")),
         "document_path": _trace_value(row.get("document_path")),
         "parent_id": _trace_value(row.get("parent_id")),
@@ -1542,15 +1584,18 @@ def _structured_numeric_analysis_for_query(app_state, prompt: str) -> tuple[list
     if not any(term in lowered for term in ("heaviest", "highest", "max", "maximum", "most", "largest")):
         return [], []
 
+    current, params = document_scope.current_filter()
     rows = storage.fetchall(
         app_state.sqlite,
-        """
-        SELECT documents.id AS doc_id, documents.path, documents.display_name, chunks.id AS chunk_id, chunks.text
+        f"""
+        SELECT documents.id AS doc_id, documents.content_hash AS document_version,
+               documents.path, documents.display_name, chunks.id AS chunk_id, chunks.text
         FROM documents
         JOIN chunks ON chunks.doc_id = documents.id
-        WHERE documents.type = 'file'
+        WHERE {current}
         ORDER BY documents.ingested_at DESC, chunks.chunk_index
         """,
+        params,
     )
     best: dict[str, Any] | None = None
     metric = _numeric_record_metric(lowered)
@@ -1569,6 +1614,7 @@ def _structured_numeric_analysis_for_query(app_state, prompt: str) -> tuple[list
                     "value": value,
                     "metric": metric,
                     "doc_id": row["doc_id"],
+                    "document_version": row["document_version"],
                     "doc_name": row["display_name"] or os.path.basename(row["path"]),
                     "chunk_id": row["chunk_id"],
                 }
@@ -1585,6 +1631,7 @@ def _structured_numeric_analysis_for_query(app_state, prompt: str) -> tuple[list
         rank=1,
         source_id="S1",
         doc_id=best["doc_id"],
+        document_version=best["document_version"],
         doc_name=best["doc_name"],
         chunk_id=best["chunk_id"],
         score=1.0,

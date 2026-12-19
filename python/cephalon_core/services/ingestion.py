@@ -135,6 +135,7 @@ async def process_single_file(
     persistence_started = False
     asset_transaction = None
     try:
+        indexed_stat = documents.file_metadata(file_path)
         content_hash = await asyncio.to_thread(documents.get_file_hash, file_path)
         existing = documents.find_existing_doc_by_hash(app_state.sqlite, content_hash)
         if existing and existing_doc_id != existing["id"]:
@@ -283,7 +284,8 @@ async def process_single_file(
 
         persistence_started = True
         try:
-            documents.register_ingesting_document(app_state.sqlite, file_path, content_hash, extraction_mode, doc_id, metadata)
+            if documents.file_metadata(file_path) != indexed_stat:
+                raise ValueError("File changed while indexing. Retry after saving the file.")
             _replace_document_rows(
                 app_state.sqlite,
                 doc_id,
@@ -291,6 +293,11 @@ async def process_single_file(
                 summary_rows,
                 chunk_rows,
                 fts_rows,
+                path=file_path,
+                indexed_stat=indexed_stat,
+                content_hash=content_hash,
+                extraction_mode=extraction_mode,
+                metadata=metadata,
                 text_hash=text_hash,
                 chunking_hash=chunking_hash,
                 embedding_config_hash=current_embedding_config_hash(),
@@ -309,7 +316,6 @@ async def process_single_file(
                 await asyncio.to_thread(delete_document_vectors, app_state, doc_id)
             raise
 
-        documents.mark_document_ready(app_state.sqlite, doc_id, child_count)
         if asset_transaction is not None:
             asset_transaction.finalize()
         await _report_progress(progress, "complete", 100)
@@ -349,6 +355,11 @@ def _replace_document_rows(
     chunk_rows: list[tuple],
     fts_rows: list[tuple],
     *,
+    path: str,
+    indexed_stat: tuple[int, int],
+    content_hash: str,
+    extraction_mode: str,
+    metadata: dict,
     text_hash: str,
     chunking_hash: str,
     embedding_config_hash: str,
@@ -362,6 +373,12 @@ def _replace_document_rows(
         cursor = sqlite_conn.cursor()
         try:
             cursor.execute("BEGIN")
+            # Publish the indexed fingerprint and data in one transaction.
+            # A failed replacement must leave the previous version intact.
+            documents.register_ingesting_document(
+                sqlite_conn, path, content_hash, extraction_mode, doc_id, metadata,
+                indexed_stat=indexed_stat, commit=False,
+            )
             cursor.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
             cursor.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
             cursor.execute("DELETE FROM summary_nodes WHERE doc_id = ?", (doc_id,))
@@ -466,6 +483,7 @@ def _replace_document_rows(
                     doc_id,
                 ),
             )
+            documents.mark_document_ready(sqlite_conn, doc_id, len(chunk_rows), commit=False)
             if before_commit is not None:
                 before_commit()
             sqlite_conn.commit()
@@ -589,8 +607,14 @@ def parser_version_for_path(path: str) -> str:
     return PARSER_VERSION
 
 
-def refresh_document_staleness(app_state, rag_settings: RagSettings | None = None) -> dict:
-    """Refresh persisted stale-index flags without reparsing or re-embedding files."""
+def refresh_document_staleness(
+    app_state, rag_settings: RagSettings | None = None, *, force_hash: bool = False,
+) -> dict:
+    """Observe each source without replacing its indexed fingerprint.
+
+    Reuse only the hash computed for the latest observation. A file may have
+    changed since indexing even when its metadata matches the previous scan.
+    """
     rag_settings = rag_settings or storage.get_rag_settings(app_state.sqlite)
     embedding_metadata_known = (
         hasattr(app_state, "embedding_model_id")
@@ -605,35 +629,33 @@ def refresh_document_staleness(app_state, rag_settings: RagSettings | None = Non
     )
     stale_count = 0
     reasons_by_document: dict[str, list[str]] = {}
+    changes = []
 
     for row in rows:
         stored = storage.row_to_dict(row) or {}
         path = str(stored.get("path") or "")
         reasons: list[str] = []
-        current_size = stored.get("size_bytes")
-        current_modified = stored.get("modified_at")
-
-        if not os.path.isfile(path):
+        observed_size = observed_mtime = observed_hash = None
+        try:
+            signature = documents.file_metadata(path)
+            previous = (stored.get("observed_size_bytes"), stored.get("observed_mtime_ns"))
+            if not force_hash and signature == previous and stored.get("observed_content_hash"):
+                observed_hash = stored["observed_content_hash"]
+            else:
+                observed_hash = documents.get_file_hash(path)
+                if documents.file_metadata(path) != signature:
+                    reasons.append("file_changing")
+                    observed_hash = None
+            observed_size, observed_mtime = signature
+        except FileNotFoundError:
             reasons.append("file_missing")
-            current_content_hash = stored.get("content_hash")
-        else:
-            try:
-                current_size, current_modified = documents.file_metadata(path)
-                metadata_changed = (
-                    current_size != stored.get("size_bytes")
-                    or current_modified != stored.get("modified_at")
-                )
-                current_content_hash = (
-                    documents.get_file_hash(path)
-                    if metadata_changed
-                    else stored.get("content_hash")
-                )
-            except OSError:
-                current_content_hash = stored.get("content_hash")
-                reasons.append("file_unreadable")
+            observed_hash = None
+        except OSError:
+            reasons.append("file_unreadable")
+            observed_hash = None
 
         current = {
-            "content_hash": current_content_hash,
+            "content_hash": observed_hash or stored.get("content_hash"),
             "chunking_config_hash": chunking_hash,
             "parser_version": parser_version_for_path(path),
             "embedding_model_id": (
@@ -653,21 +675,35 @@ def refresh_document_staleness(app_state, rag_settings: RagSettings | None = Non
         if is_stale:
             stale_count += 1
             reasons_by_document[row["id"]] = reasons
-        storage.execute(
-            app_state.sqlite,
-            """
-            UPDATE documents
-            SET stale_embedding = ?, stale_reasons = ?, size_bytes = ?, modified_at = ?
-            WHERE id = ?
-            """,
-            (
-                int(is_stale),
-                json.dumps(reasons, separators=(",", ":")) if reasons else None,
-                current_size,
-                current_modified,
-                row["id"],
-            ),
+        observed = (
+            int(is_stale), json.dumps(reasons, separators=(",", ":")) if reasons else None,
+            observed_size, observed_mtime, observed_hash,
         )
+        if observed != (
+            stored["stale_embedding"], stored["stale_reasons"], stored["observed_size_bytes"],
+            stored["observed_mtime_ns"], stored["observed_content_hash"],
+        ):
+            changes.append((
+                *observed, row["id"], stored["content_hash"], stored["indexed_mtime_ns"],
+                stored["embedding_config_hash"], stored["chunking_config_hash"],
+                stored["observed_mtime_ns"], stored["observed_content_hash"],
+            ))
+
+    # File I/O happens outside the lock. A concurrent publication or newer
+    # observation must not be overwritten by this scan's earlier snapshot.
+    if changes:
+        with storage.SQLITE_LOCK, app_state.sqlite:
+            app_state.sqlite.executemany(
+                """
+                UPDATE documents
+                SET stale_embedding = ?, stale_reasons = ?, observed_size_bytes = ?,
+                    observed_mtime_ns = ?, observed_content_hash = ?
+                WHERE id = ? AND status = 'ready' AND content_hash IS ? AND indexed_mtime_ns IS ?
+                    AND embedding_config_hash IS ? AND chunking_config_hash IS ?
+                    AND observed_mtime_ns IS ? AND observed_content_hash IS ?
+                """,
+                changes,
+            )
 
     return {
         "checked_document_count": len(rows),
