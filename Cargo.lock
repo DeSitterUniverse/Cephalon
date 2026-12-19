@@ -1017,6 +1017,7 @@ name = "cephalon"
 version = "3.0.0"
 dependencies = [
  "async-channel",
+ "getrandom 0.4.4",
  "gpui-kit",
  "image",
  "libc",

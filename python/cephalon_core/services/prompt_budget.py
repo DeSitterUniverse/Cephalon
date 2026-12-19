@@ -7,7 +7,9 @@ import json
 import threading
 import time
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from .inference_http import urlopen
 
 from ..schemas import Message
 from . import chat_privacy, models

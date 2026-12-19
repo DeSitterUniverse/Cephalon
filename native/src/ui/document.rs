@@ -17,13 +17,32 @@ impl NativeApp {
         };
         let mut tags = div().flex().flex_wrap().gap_1();
         for tag in &document.tags {
+            let target = tag.clone();
             let tag_value = tag.clone();
             tags = tags.child(
-                Button::new(format!("tag-{}", tag))
-                    .label(format!("{} ×", tag))
-                    .secondary()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.remove_tag(tag_value.clone(), cx)),
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        Button::new(format!("tag-{tag}"))
+                            .label(format!("#{tag}"))
+                            .compact()
+                            .secondary()
+                            .tooltip("Search this collection")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.set_scope(Scope::Collection(target.clone()), cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("remove-tag-{tag}"))
+                            .icon(gpui_kit::assets::IconName::X)
+                            .ghost()
+                            .compact()
+                            .tooltip(format!("Remove #{tag}"))
+                            .accessibility_label(format!("Remove #{tag}"))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.remove_tag(tag_value.clone(), cx)
+                            })),
                     ),
             );
         }
@@ -33,6 +52,21 @@ impl NativeApp {
         }
         let document_id = document.id.clone();
         let document_path = document.path.clone();
+        let scope_id = document.id.clone();
+        let selected = self.research.selected.contains(&scope_id);
+        let compare_id = scope_id.clone();
+        let compare = self.research.selected.len() == 1 && !selected;
+        let duplicates = self
+            .data
+            .documents
+            .iter()
+            .filter(|d| {
+                d.id != document.id
+                    && d.content_hash.is_some()
+                    && d.content_hash == document.content_hash
+            })
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>();
         div()
             .flex()
             .flex_col()
@@ -44,6 +78,21 @@ impl NativeApp {
                     .text_color(text())
                     .child(document.name.clone()),
             )
+            .child(div().flex().flex_wrap().gap_1()
+                .child(Button::new("scope-document").primary().label(if selected {"Remove from selection"} else {"Select for questions"})
+                    .disabled(!selected && !document.current())
+                    .on_click(cx.listener(move|app,_,_,cx|{app.research.toggle(scope_id.clone());cx.notify();})))
+                .when(compare && document.current(),|row|row.child(Button::new("compare-document").secondary().label("Compare with selection")
+                    .on_click(cx.listener(move|app,_,window,cx|{
+                        app.research.toggle(compare_id.clone());
+                        if app.input_text(InputTarget::Composer,cx).trim().is_empty() {
+                            app.set_input_text(InputTarget::Composer,"Compare the two selected documents. Cite both sources and identify any gaps or disagreements.",cx);
+                        }
+                        app.inputs.composer.read(cx).focus_handle(cx).focus(window,cx);
+                        cx.notify();
+                    })))))
+            .when(!duplicates.is_empty(),|panel|panel.child(div().text_color(yellow()).child(format!("Identical contents · {}",duplicates.join(", ")))))
+            .when_some(document.content_hash.clone(),|panel,hash|panel.child(detail_line("Revision",&clamp_text(&hash,14),muted())))
             .child(detail_line(
                 "Status",
                 &document.status,
@@ -96,9 +145,10 @@ impl NativeApp {
             .child(if document.stale_embedding {
                 div()
                     .text_color(yellow())
-                    .child("Embedding is stale; reindex this document.")
-            } else {
+                    .child("The index is outdated. Reindex to include this document.")
+            } else if document.current() {
                 div().text_color(green()).child("Index is current.")
+            } else {div().text_color(yellow()).child("Not available for retrieval yet.")
             })
             .child(if let Some(error) = document.last_error.clone() {
                 div().p_2().bg(panel_3()).text_color(red()).child(error)
@@ -147,7 +197,7 @@ impl NativeApp {
             .child(
                 div()
                     .flex()
-                    .gap_1()
+                    .gap_1().flex_wrap()
                     .child(
                         Button::new("open-document")
                             .label("Open")

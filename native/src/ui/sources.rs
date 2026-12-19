@@ -1,186 +1,470 @@
-//! Native GPUI view rendering for this part of the workbench.
-
+//! Citations resolve inside a single answer, including after history pagination.
+//! A source excerpt is the saved evidence, never a replacement from today's index.
 use super::*;
 
+#[derive(Default)]
+pub(super) struct Evidence {
+    answer_id: Option<String>,
+    index: usize,
+    diagnostics: bool,
+    origin: Option<gpui_kit::ListOffset>,
+}
+
+impl SourceChunk {
+    pub(super) fn label(&self) -> String {
+        self.source_id
+            .clone()
+            .unwrap_or_else(|| format!("S{}", self.rank))
+    }
+
+    pub(super) fn quote(&self) -> &str {
+        self.evidence_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.snippet)
+    }
+
+    pub(super) fn location(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(page) = self.page_number {
+            parts.push(match self.page_end.filter(|&end| end != page) {
+                Some(end) => format!("pp. {page}–{end}"),
+                None => format!("p. {page}"),
+            });
+        }
+        if !self.heading_path.is_empty() {
+            parts.push(self.heading_path.join(" › "));
+        } else if let Some(heading) = &self.section_heading {
+            parts.push(heading.clone());
+        }
+        if let Some(sheet) = &self.sheet_name {
+            parts.push(sheet.clone());
+        }
+        if let Some(title) = &self.table_title {
+            parts.push(title.clone());
+        }
+        if !self.cell_refs.is_empty() {
+            parts.push(self.cell_refs.join(", "));
+        }
+        parts.join(" · ")
+    }
+
+    fn version_state(&self, current: Option<&Document>) -> &'static str {
+        if current.is_none() || self.version_status.as_deref() == Some("unavailable") {
+            return "unavailable";
+        }
+        if self.version_status.as_deref() == Some("changed")
+            || current.is_some_and(|doc| doc.stale_embedding)
+            || self
+                .document_version
+                .as_ref()
+                .zip(current.and_then(|doc| doc.content_hash.as_ref()))
+                .is_some_and(|(saved, current)| saved != current)
+        {
+            return "changed";
+        }
+        if self.document_version.is_none() {
+            return "unknown";
+        }
+        if self.version_status.as_deref() == Some("current")
+            || current.is_some_and(|doc| doc.content_hash.is_some())
+        {
+            return "current";
+        }
+        "unknown"
+    }
+}
+
+fn citation_index(sources: &[SourceChunk], marker: &str) -> Option<usize> {
+    let marker = marker.strip_prefix("src:").unwrap_or(marker);
+    sources
+        .iter()
+        .position(|s| s.source_id.as_deref() == Some(marker))
+        .or_else(|| sources.iter().position(|s| s.chunk_id == marker))
+        .or_else(|| {
+            sources
+                .iter()
+                .position(|s| s.source_id.is_none() && format!("S{}", s.rank) == marker)
+        })
+}
+
+fn cell_description(cell: &Value) -> String {
+    let reference = value_string(cell, &["cell_ref"]).unwrap_or_else(|| "Cell".into());
+    let mut parts = vec![reference];
+    if let Some(header) = value_string(cell, &["header", "header_ref"]) {
+        parts.push(header);
+    }
+    let raw = value_string(cell, &["raw_value", "value"]).unwrap_or_else(|| "Empty".into());
+    parts.push(raw.clone());
+    if let Some(normalized) = value_string(cell, &["normalized_value"]).filter(|s| *s != raw) {
+        parts.push(format!("Normalized {normalized}"));
+    }
+    if let Some(unit) = value_string(cell, &["unit"]) {
+        parts.push(format!("Unit {unit}"));
+    }
+    if let Some(kind) = value_string(cell, &["value_type"]) {
+        parts.push(humanize_key(&kind));
+    }
+    parts.join(" · ")
+}
+
 impl NativeApp {
-    pub(super) fn render_sources(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let sources = self.selected_answer().map(|answer| &answer.sources);
-        if sources.is_none_or(|sources| sources.is_empty()) {
+    pub(super) fn open_source_citation(
+        &mut self,
+        citation: String,
+        answer_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = find_selected_answer(&self.messages, answer_id.as_deref());
+        let Some(index) = answer.and_then(|answer| citation_index(&answer.sources, &citation))
+        else {
+            self.notify(
+                format!("Citation {citation} is missing from this answer."),
+                yellow(),
+                cx,
+            );
+            return;
+        };
+        self.show_evidence(answer_id, index, cx);
+    }
+
+    pub(super) fn show_evidence(
+        &mut self,
+        answer_id: Option<String>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.evidence = Evidence {
+            origin: Some(self.chat_scroll.logical_scroll_top()),
+            answer_id: answer_id.clone(),
+            index,
+            diagnostics: false,
+        };
+        self.selected_answer_id = answer_id;
+        self.choose_panel(Panel::Sources, cx);
+    }
+
+    pub(super) fn cycle_evidence(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(answer) = self.selected_answer().filter(|a| !a.sources.is_empty()) {
+            let count = answer.sources.len();
+            let index = if self.evidence.answer_id == answer.id {
+                self.evidence.index
+            } else {
+                0
+            };
+            self.evidence.answer_id = answer.id.clone();
+            self.evidence.index = (index as isize + delta).rem_euclid(count as isize) as usize;
+            self.evidence.diagnostics = false;
+            self.details_scroll
+                .set_offset(gpui_kit::point(px(0.), px(0.)));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn return_to_answer(&mut self, cx: &mut Context<Self>) {
+        self.right_open = false;
+        if let Some(offset) = self.evidence.origin.take() {
+            self.chat_scroll.pause_following_tail();
+            self.chat_scroll.scroll_to(offset);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_sources(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let Some(answer) = self.selected_answer().filter(|a| !a.sources.is_empty()) else {
             return div()
                 .p_3()
                 .text_color(muted())
-                .child("Sources will appear here after an answer uses the library.");
-        }
-        let mut list = div().flex().flex_col().gap_2();
-        for (index, source) in sources.into_iter().flatten().enumerate() {
-            let doc_id = source.doc_id.clone();
-            let key = source_key(source);
-            let expanded = self.expanded_sources.contains(&key);
-            let toggle_key = key.clone();
-            let mut card = div()
-                .id(SharedString::from(format!("source-{index}")))
-                .p_2()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .bg(panel_2())
-                .border_1()
-                .border_color(line())
-                .rounded_sm()
-                .child(div().text_color(orange_light()).child(format!(
-                    "{} · {}",
-                    source.source_id.as_deref().unwrap_or("source"),
-                    source.doc_name
-                )))
-                .child(div().text_size(px(11.)).text_color(muted()).child(format!(
-                    "rank {} · score {:.3} · chunk {}",
-                    source.rank,
-                    source.final_score.unwrap_or(source.score),
-                    source.chunk_id
-                )))
+                .child("Select a citation in an answer to inspect its evidence.");
+        };
+        let count = answer.sources.len();
+        let current = if self.evidence.answer_id == answer.id {
+            self.evidence.index.min(count - 1)
+        } else {
+            0
+        };
+        let source = &answer.sources[current];
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Button::new("previous-source")
+                            .icon(gpui_kit::assets::IconName::ChevronLeft)
+                            .accessibility_label("Previous source")
+                            .tooltip("Previous source · Alt + Left")
+                            .secondary()
+                            .compact()
+                            .disabled(count == 1)
+                            .on_click(cx.listener(|app, _, _, cx| app.cycle_evidence(-1, cx))),
+                    )
+                    .child(format!("{} of {count}", current + 1))
+                    .child(
+                        Button::new("next-source")
+                            .icon(gpui_kit::assets::IconName::ChevronRight)
+                            .accessibility_label("Next source")
+                            .tooltip("Next source · Alt + Right")
+                            .secondary()
+                            .compact()
+                            .disabled(count == 1)
+                            .on_click(cx.listener(|app, _, _, cx| app.cycle_evidence(1, cx))),
+                    ),
+            )
+            .child(self.evidence_card(source, "citation", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("back-to-answer")
+                            .label("Back to answer")
+                            .secondary()
+                            .compact()
+                            .on_click(cx.listener(|app, _, _, cx| app.return_to_answer(cx))),
+                    )
+                    .child(
+                        Button::new("source-diagnostics")
+                            .label("Retrieval details")
+                            .ghost()
+                            .compact()
+                            .aria_expanded(self.evidence.diagnostics)
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.evidence.diagnostics = !app.evidence.diagnostics;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if self.evidence.diagnostics {
+            list = list
                 .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(text())
-                        .child(clamp_text(&source.snippet, 280)),
-                );
-            if let Some(page) = source.page_number {
-                card = card.child(div().text_size(px(11.)).text_color(faint()).child(format!(
-                            "page {}{}",
-                            page,
-                            source
-                                .page_end
-                                .map(|end| format!("–{end}"))
-                                .unwrap_or_default()
-                        )));
-            }
-            if expanded {
-                if let Some(section) = &source.section_heading {
-                    card = card.child(detail_line("Section", section, muted()));
-                }
-                if !source.heading_path.is_empty() {
-                    let heading_path = source.heading_path.join(" › ");
-                    card = card.child(detail_line("Heading path", &heading_path, muted()));
-                }
-                if let Some(kind) = source
-                    .source_kind
-                    .as_deref()
-                    .or(source.block_type.as_deref())
-                {
-                    card = card.child(detail_line("Type", kind, muted()));
-                }
-                card = card.child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_1()
-                        .child(score_badge("dense", source.vector_score))
+                        .child(score_badge("Dense", source.vector_score))
                         .child(score_badge("BM25", source.lexical_score))
-                        .child(score_badge("fusion", source.fusion_score))
-                        .child(score_badge("rerank", source.rerank_score))
-                        .child(score_badge("final", source.final_score)),
-                );
-                if let Some(evidence) = &source.evidence_text {
-                    card = card.child(disclosure_text("Evidence sent to model", evidence));
-                }
-                if let Some(raw_chunk) = &source.raw_chunk {
-                    card = card.child(disclosure_text("Retrieved raw chunk", raw_chunk));
-                }
-                if !source.context_assembly.is_null() {
-                    card = card.child(disclosure_value(
-                        "Context assembly",
-                        &source.context_assembly,
-                    ));
-                }
-                if !source.context_selection.is_null() {
-                    card = card.child(disclosure_value(
-                        "Context selection",
-                        &source.context_selection,
-                    ));
-                }
-                if !source.provenance.is_null() {
-                    card = card.child(disclosure_value("Provenance", &source.provenance));
-                }
-                if source.retrieval_round > 0 || source.triggering_gap.is_some() {
-                    let round = format!(
-                        "{}{}",
-                        source.retrieval_round,
-                        source
-                            .triggering_gap
-                            .as_deref()
-                            .map(|gap| format!(" · gap {gap}"))
-                            .unwrap_or_default()
-                    );
-                    card = card.child(detail_line("Retrieval round", &round, muted()));
-                }
-                if source.listwise_rank.is_some() || source.reranker_raw_score.is_some() {
-                    let reranker = format!(
-                        "rank {} · raw {}",
-                        source
-                            .listwise_rank
-                            .map(|rank| rank.to_string())
-                            .unwrap_or_else(|| "–".into()),
-                        source
-                            .reranker_raw_score
-                            .map(|score| format!("{score:.4}"))
-                            .unwrap_or_else(|| "–".into())
-                    );
-                    card = card.child(detail_line("Jina reranker", &reranker, muted()));
-                }
-                if !source.table_result.is_empty() || !source.cells.is_empty() {
-                    let table = json!({
-                        "table_id": source.table_id,
-                        "table_title": source.table_title,
-                        "sheet_name": source.sheet_name,
-                        "cell_refs": source.cell_refs,
-                        "header_refs": source.header_refs,
-                        "table_result": source.table_result,
-                        "cells": source.cells,
-                    });
-                    card = card.child(disclosure_value("Table / exact cell evidence", &table));
-                }
-                if !source.assets.is_empty() {
-                    card = card.child(disclosure_value(
-                        "Extracted assets",
-                        &Value::Array(source.assets.clone()),
-                    ));
-                }
-            }
+                        .child(score_badge("Fusion", source.fusion_score))
+                        .child(score_badge("Rerank", source.rerank_score))
+                        .child(score_badge("Final", source.final_score)),
+                )
+                .child(disclosure_value("Retrieval record", &json!(source)));
+        }
+        for (index, other) in answer
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != current)
+        {
+            let step = index as isize - current as isize;
             list = list.child(
-                card.child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(
-                            Button::new(format!("source-details-{index}"))
-                                .label(if expanded {
-                                    "Hide provenance"
-                                } else {
-                                    "Show provenance"
-                                })
-                                .with_variant(if expanded {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Secondary
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.expanded_sources.remove(&toggle_key) {
-                                        this.expanded_sources.insert(toggle_key.clone());
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new(format!("open-source-document-{index}"))
-                                .label("Open document")
-                                .secondary()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_document_by_id(doc_id.clone(), cx)
-                                })),
-                        ),
-                ),
+                Button::new(format!("source-{index}"))
+                    .secondary()
+                    .label(format!(
+                        "{} · {}",
+                        other.label(),
+                        clamp_text(&other.doc_name, 25)
+                    ))
+                    .tooltip(other.location())
+                    .on_click(cx.listener(move |app, _, _, cx| app.cycle_evidence(step, cx))),
             );
         }
-        div().flex().flex_col().gap_2().flex_1().child(list)
+        list
+    }
+
+    pub(super) fn evidence_card(
+        &self,
+        source: &SourceChunk,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let document = self.data.documents.iter().find(|d| d.id == source.doc_id);
+        let version = source.version_state(document);
+        let location = source.location();
+        let text_to_copy = source.quote().to_owned();
+        let id = source.doc_id.clone();
+        let mut card =
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .rounded_lg()
+                .bg(panel_2())
+                .p_3()
+                .child(
+                    div()
+                        .text_color(orange_light())
+                        .text_size(px(15.))
+                        .child(format!("{} · {}", source.label(), source.doc_name)),
+                )
+                .when(!location.is_empty(), |card| {
+                    card.child(div().text_color(muted()).text_size(px(12.)).child(location))
+                })
+                .when_some(source.document_version.clone(), |card, revision| {
+                    card.child(
+                        div()
+                            .text_color(muted())
+                            .text_size(px(12.))
+                            .child(format!("Revision {}", clamp_text(&revision, 12))),
+                    )
+                })
+                .when(version != "current", |card| {
+                    card.child(div().text_color(yellow()).text_size(px(12.)).child(match version {
+                "unavailable"=>"Original unavailable. Showing the saved excerpt.",
+                "changed"=>"The document has changed. This excerpt belongs to an earlier version.",
+                _=>"Version not verified.",
+            }))
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{key}-excerpt")))
+                        .bg(panel_3())
+                        .border_l_2()
+                        .border_color(orange())
+                        .p_3()
+                        .text_size(px(14.))
+                        .text_color(text())
+                        .whitespace_normal()
+                        .child(text_to_copy.clone()),
+                );
+        if let Some(bounds) = source
+            .bounding_box
+            .as_ref()
+            .or(source.table_bounding_box.as_ref())
+            .filter(|bounds| bounds.len() == 4)
+        {
+            card = card.child(div().text_size(px(12.)).text_color(muted()).child(format!(
+                "Page region · ({:.1}, {:.1}) to ({:.1}, {:.1})",
+                bounds[0], bounds[1], bounds[2], bounds[3]
+            )));
+        }
+        for cell in &source.cells {
+            let referenced = cell["cell_ref"]
+                .as_str()
+                .is_some_and(|id| source.verification_cell_refs.iter().any(|r| r == id));
+            card = card.child(
+                div()
+                    .p_2()
+                    .bg(panel_3())
+                    .border_l_2()
+                    .border_color(if referenced { orange() } else { line() })
+                    .text_size(px(13.))
+                    .child(cell_description(cell)),
+            );
+        }
+        if let Some(operation) = &source.table_operation {
+            card = card.child(detail_line("Calculation", &humanize_key(operation), text()));
+        }
+        for result in &source.table_result {
+            let fields = result
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, value)| {
+                    if value.is_null() || value.is_object() || value.is_array() {
+                        return None;
+                    }
+                    Some(format!(
+                        "{} {}",
+                        humanize_key(name),
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string())
+                    ))
+                })
+                .collect::<Vec<_>>();
+            if !fields.is_empty() {
+                card = card.child(div().text_color(text()).child(fields.join(" · ")));
+            }
+        }
+        if let Some(warnings) = source.provenance["parse_warnings"].as_array() {
+            for warning in warnings.iter().filter_map(Value::as_str) {
+                card = card.child(div().text_color(yellow()).child(warning.to_owned()));
+            }
+        }
+        card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .child(
+                    Button::new(format!("{key}-copy"))
+                        .label("Copy quote")
+                        .compact()
+                        .secondary()
+                        .disabled(text_to_copy.is_empty())
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                text_to_copy.clone(),
+                            ));
+                            app.notify("Quote copied.", green(), cx);
+                        })),
+                )
+                .child(
+                    Button::new(format!("{key}-open"))
+                        .label(if version == "changed" {
+                            "Open current file"
+                        } else {
+                            "Open original"
+                        })
+                        .compact()
+                        .ghost()
+                        .disabled(version == "unavailable")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.open_document_by_id(id.clone(), cx)
+                        })),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_source_id_has_priority_over_rank_and_other_answers() {
+        let first = SourceChunk {
+            source_id: Some("S3".into()),
+            rank: 1,
+            ..Default::default()
+        };
+        let second = SourceChunk {
+            source_id: Some("S1".into()),
+            rank: 2,
+            ..Default::default()
+        };
+        assert_eq!(citation_index(&[first.clone(), second], "src:S1"), Some(1));
+        assert_eq!(citation_index(&[first], "S1"), None);
+    }
+
+    #[test]
+    fn evidence_uses_the_saved_quote_and_flags_changed_or_missing_documents() {
+        let source = SourceChunk {
+            snippet: "short".into(),
+            evidence_text: Some("full text".into()),
+            document_version: Some("old".into()),
+            version_status: Some("current".into()),
+            ..Default::default()
+        };
+        let current = Document {
+            content_hash: Some("now".into()),
+            ..Default::default()
+        };
+        assert_eq!(source.quote(), "full text");
+        assert_eq!(source.version_state(Some(&current)), "changed");
+        assert_eq!(source.version_state(None), "unavailable");
+        let description = cell_description(
+            &json!({"cell_ref":"B6","raw_value":"24.00","normalized_value":"24","unit":"kg","header":"Mass"}),
+        );
+        for part in ["B6", "24.00", "24", "kg", "Mass"] {
+            assert!(description.contains(part));
+        }
     }
 }

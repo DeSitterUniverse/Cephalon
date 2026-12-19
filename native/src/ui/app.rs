@@ -10,6 +10,10 @@ impl NativeApp {
     ) -> gpui_kit::Div {
         let content = match self.panel {
             Panel::History => self.render_history(cx),
+            Panel::Imports => self.render_imports(cx),
+            Panel::Search => self.render_search(cx),
+            Panel::Export => self.render_export_panel(cx),
+            Panel::Reviews => self.render_reviews(cx),
             Panel::Document => self.render_document(cx),
             Panel::Sources => self.render_sources(cx),
             Panel::Settings => self.render_settings(cx),
@@ -20,6 +24,7 @@ impl NativeApp {
         };
         div()
             .w(px(width))
+            .flex_none()
             .h_full()
             .p_3()
             .flex()
@@ -41,8 +46,11 @@ impl NativeApp {
                     )
                     .child(
                         Button::new("close-details")
-                            .label("×")
-                            .secondary()
+                            .icon(gpui_kit::assets::IconName::X)
+                            .accessibility_label("Close inspector")
+                            .tooltip("Close · Esc")
+                            .compact()
+                            .ghost()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.right_open = false;
                                 cx.notify();
@@ -52,6 +60,7 @@ impl NativeApp {
             .child(
                 div()
                     .id("right-panel-scroll")
+                    .track_scroll(&self.details_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -131,69 +140,93 @@ impl NativeApp {
     ) -> gpui_kit::Div {
         let viewport_width = window.viewport_size().width;
         let mode = layout_mode(viewport_width);
+        if self.layout != mode && mode != LayoutMode::Wide && self.right_open {
+            self.left_open = false;
+        }
         self.layout = mode;
         let compact = compact_navigation(viewport_width);
-        let show_library_docked = self.left_open && mode == LayoutMode::Wide;
-        let show_right_panel_docked = self.right_open && mode != LayoutMode::Narrow;
-        let show_library_drawer = self.left_open
-            && mode != LayoutMode::Wide
-            && (mode == LayoutMode::Medium || self.panel == Panel::History || !self.right_open);
-        let show_right_panel_drawer = self.right_open
-            && mode == LayoutMode::Narrow
-            && (self.panel != Panel::History || !self.left_open);
-        let library_width = if compact { 260. } else { 300. };
-        let right_width = if viewport_width < px(1750.) {
-            330.
+        let narrow = mode == LayoutMode::Narrow;
+        let library_width = if compact { 276. } else { 298. };
+        let right_width = if viewport_width < px(1200.) {
+            342.
+        } else if viewport_width < px(1640.) {
+            372.
         } else {
-            390.
+            420.
         };
+        let mut body = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(self.render_nav(compact, cx));
+        if self.left_open && mode == LayoutMode::Wide {
+            body = body.child(self.render_library(library_width, cx));
+        }
+        body = body.child(self.render_chat(cx));
+        if self.right_open && !narrow {
+            body = body.child(self.render_right_panel(right_width, cx));
+        }
+        if self.left_open && mode != LayoutMode::Wide {
+            body = body.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(if compact { 54. } else { 68. }))
+                    .h_full()
+                    .shadow_lg()
+                    .occlude()
+                    .child(self.render_library(library_width, cx)),
+            );
+        } else if self.right_open && narrow {
+            body = body.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .h_full()
+                    .shadow_lg()
+                    .occlude()
+                    .child(self.render_right_panel(right_width, cx)),
+            );
+        }
+        let connected = self.model_status == ModelStatus::Connected;
         let model_name = self
             .data
             .models
             .active_model
-            .clone()
-            .or_else(|| {
-                self.data
-                    .server
-                    .as_ref()
-                    .map(|server| server.model_name.clone())
-            })
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "No model connected".into());
-        let model_color = self.model_status.color();
-        let mut body = div().relative().flex().flex_1().min_h_0().min_w_0();
-        if show_library_docked {
-            body = body.child(self.render_library(library_width, cx));
-        }
-        body = body
-            .child(self.render_nav(compact, cx))
-            .child(self.render_chat(cx));
-        if show_right_panel_docked {
-            body = body.child(self.render_right_panel(right_width, cx));
-        }
-        if show_library_drawer || show_right_panel_drawer {
-            let mut drawers = div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .justify_between();
-            if show_library_drawer {
-                drawers = drawers.child(self.render_library(library_width, cx));
-            }
-            if show_right_panel_drawer {
-                drawers = drawers.child(self.render_right_panel(right_width, cx));
-            }
-            body = body.child(drawers);
-        }
+            .as_deref()
+            .or_else(|| self.data.server.as_ref().map(|s| s.model_name.as_str()))
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Chat model");
+        let remote = self
+            .data
+            .server
+            .as_ref()
+            .and_then(|server| settings::remote_host(&server.server_url).ok().flatten());
+        let connection = if let Some(host) = remote.as_ref() {
+            format!("Remote · {host}")
+        } else {
+            format!("{model_name} · {}", self.model_status.label())
+        };
+        let library_label = if self.left_open {
+            "Hide library"
+        } else {
+            "Show library"
+        };
+        let details_label = if self.right_open {
+            "Hide inspector"
+        } else {
+            "Show inspector"
+        };
         let topbar = div()
-            .h(px(58.))
             .w_full()
-            .px_4()
+            .h(px(56.))
+            .flex_none()
+            .px_3()
             .flex()
             .items_center()
-            .justify_between()
             .gap_2()
             .bg(panel_2())
             .border_b_1()
@@ -202,87 +235,103 @@ impl NativeApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .text_color(orange_light())
-                            .child("CEPHALON"),
-                    )
-                    .child(
-                        Button::new("new-chat")
-                            .label("+ New chat")
-                            .secondary()
-                            .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx))),
-                    ),
+                    .gap_2()
+                    .pr_2()
+                    .text_size(px(18.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(orange_light())
+                    .child(gpui_kit::assets::IconName::Layers)
+                    .child("Cephalon"),
+            )
+            .child(
+                Button::new("toggle-library")
+                    .icon(gpui_kit::assets::IconName::PanelLeft)
+                    .aria_expanded(self.left_open)
+                    .accessibility_label(library_label)
+                    .tooltip(format!("{library_label} · Ctrl + K"))
+                    .ghost()
+                    .when(!compact, |button| button.label("Library"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.left_open = !this.left_open;
+                        if this.left_open && this.layout != LayoutMode::Wide {
+                            this.right_open = false;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("new-chat")
+                    .icon(gpui_kit::assets::IconName::Plus)
+                    .label("New chat")
+                    .tooltip("New chat · Ctrl + N")
+                    .secondary()
+                    .on_click(cx.listener(|app, _, _, cx| app.new_conversation(cx))),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
+                    .justify_end()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .max_w(px(if compact { 180. } else { 300. }))
-                            .overflow_hidden()
-                            .truncate()
-                            .text_color(model_color)
-                            .child(model_name),
-                    )
-                    .child(
-                        Button::new("connect-model")
-                            .label("Connect")
-                            .with_variant(if self.data.models.active_model.is_some() {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.connect_model(cx))),
-                    )
-                    .child(if compact {
-                        div()
-                    } else {
-                        div()
-                            .text_size(px(11.))
-                            .text_color(self.event_status.color())
-                            .child(format!("● {}", self.model_status.label()))
+                    .when(!compact, |status| {
+                        status.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(self.event_status.color())
+                                .child(match self.event_status {
+                                    EventStatus::Connected => "Live",
+                                    EventStatus::Reconnecting => "Reconnecting",
+                                    EventStatus::Offline => "Disconnected",
+                                    EventStatus::Connecting => "Connecting",
+                                }),
+                        )
                     })
                     .child(
-                        Button::new("toggle-library")
-                            .label(if self.left_open {
-                                "Hide library"
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(if remote.is_some() {
+                                yellow()
                             } else {
-                                "Show library"
+                                self.model_status.color()
                             })
-                            .secondary()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if layout_mode(window.viewport_size().width) != LayoutMode::Wide {
-                                    this.right_open = false;
-                                }
-                                this.left_open = !this.left_open;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-details")
-                            .label(if self.right_open {
-                                "Hide details"
-                            } else {
-                                "Show details"
-                            })
-                            .secondary()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if layout_mode(window.viewport_size().width) == LayoutMode::Narrow {
-                                    this.left_open = false;
-                                }
-                                this.right_open = !this.right_open;
-                                cx.notify();
-                            })),
+                            .child(connection),
                     ),
+            )
+            .child(
+                Button::new("connect-model")
+                    .label(if connected { "Model" } else { "Connect" })
+                    .secondary()
+                    .tooltip(if connected {
+                        "Review chat endpoint"
+                    } else {
+                        "Connect to the saved chat endpoint"
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if connected {
+                            app.choose_panel(Panel::Settings, cx)
+                        } else {
+                            app.connect_model(cx)
+                        }
+                    })),
+            )
+            .child(
+                Button::new("toggle-details")
+                    .icon(gpui_kit::assets::IconName::PanelRight)
+                    .aria_expanded(self.right_open)
+                    .tooltip(details_label)
+                    .accessibility_label(details_label)
+                    .ghost()
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.right_open = !app.right_open;
+                        if app.right_open && app.layout != LayoutMode::Wide {
+                            app.left_open = false;
+                        }
+                        cx.notify();
+                    })),
             );
         div()
             .size_full()
@@ -290,6 +339,7 @@ impl NativeApp {
             .flex_col()
             .bg(bg())
             .text_color(text())
+            .text_size(px(self.reading_size))
             .child(topbar)
             .child(body)
     }

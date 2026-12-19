@@ -12,6 +12,8 @@ def main():
     with httpx.stream(
         "POST",
         f"{BASE_URL}/query",
+        headers={"Authorization": "Bearer " + os.environ["CEPHALON_API_TOKEN"]},
+        trust_env=False,
         json={"prompt": "Tell me about the 4-7-8 method.", "history": [], "model": MODEL},
         timeout=180,
     ) as response:

@@ -315,6 +315,10 @@ def get_llama_server_settings(request: Request):
 @router.put("/models/server")
 async def put_llama_server_settings(request: Request, server_settings: LlamaServerSettings):
     app_state = state(request)
+    if not server_settings.local and not server_settings.allow_remote:
+        raise HTTPException(status_code=422, detail="Approve sending prompts and documents to this remote server first.")
+    if app_state.active_queries:
+        raise HTTPException(status_code=409, detail="Finish or stop the current answer before changing servers.")
     saved = storage.save_llama_server_settings(app_state.sqlite, server_settings)
     app_state.llama_server_settings = saved
     app_state.active_model_name = None
@@ -546,14 +550,17 @@ async def chat_and_remember(request: Request, req: QueryRequest):
         raise HTTPException(status_code=503, detail=app_state.retrieval_error)
     if retrieval_route["retrieve"] and _retrieval_index_unavailable(app_state, req.document_ids):
         raise HTTPException(status_code=409, detail="The embedding index has no current documents. Reindex documents before querying retrieval.")
+    destination = getattr(app_state, "llama_server_settings", None)
     await asyncio.to_thread(_ensure_query_model_loaded, app_state, req.model)
+    if destination is not getattr(app_state, "llama_server_settings", None):
+        raise HTTPException(status_code=409, detail="Chat server changed. Connect and retry.")
     cancellation = generation.CompletionCancellation()
     if not hasattr(app_state, "active_queries"):
         app_state.active_queries = {}
-    if req.request_id:
-        if req.request_id in app_state.active_queries:
-            raise HTTPException(status_code=409, detail="Query request ID is already active.")
-        app_state.active_queries[req.request_id] = cancellation
+    request_id = req.request_id or str(uuid.uuid4())
+    if request_id in app_state.active_queries:
+        raise HTTPException(status_code=409, detail="Query request ID is already active.")
+    app_state.active_queries[request_id] = cancellation
 
     async def response_stream():
         answer_parts: list[str] = []
@@ -625,7 +632,9 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                     cancellation=cancellation,
                     sources=sources,
                 )
-                async for event_type, value in _cancel_on_disconnect(request, generation_events, cancellation):
+                async for event_type, value in _cancel_on_disconnect(
+                    request, generation_events, cancellation, private=req.private,
+                ):
                     if event_type == "phase":
                         yield _sse("phase", {"phase": value})
                     else:
@@ -729,8 +738,8 @@ async def chat_and_remember(request: Request, req: QueryRequest):
         except Exception as exc:
             yield _sse("error", {"message": str(exc)})
         finally:
-            if req.request_id and app_state.active_queries.get(req.request_id) is cancellation:
-                del app_state.active_queries[req.request_id]
+            if app_state.active_queries.get(request_id) is cancellation:
+                del app_state.active_queries[request_id]
 
     return StreamingResponse(response_stream(), media_type="text/event-stream")
 
@@ -750,6 +759,8 @@ async def _cancel_on_disconnect(
     request: Request,
     events: Iterator[tuple[str, str]],
     cancellation: generation.CompletionCancellation | None = None,
+    *,
+    private: bool = False,
 ):
     pending: asyncio.Task | None = None
     completed = False
@@ -759,7 +770,8 @@ async def _cancel_on_disconnect(
                 return
             if cancellation is not None and cancellation.is_cancelled():
                 return
-            pending = asyncio.create_task(asyncio.to_thread(_next_event, events))
+            with chat_privacy.retention(private):
+                pending = asyncio.create_task(asyncio.to_thread(_next_event, events))
             while True:
                 done, _ = await asyncio.wait({pending}, timeout=0.1)
                 if done:

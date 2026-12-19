@@ -128,6 +128,7 @@ class LoadModelRequest(BaseModel):
 
 class LlamaServerSettings(BaseModel):
     server_url: str = "http://127.0.0.1:8080"
+    allow_remote: bool = False
     model_name: str = "External llama.cpp server"
     context_tokens: int | None = None
 
@@ -136,9 +137,25 @@ class LlamaServerSettings(BaseModel):
     def validate_server_url(cls, value: str) -> str:
         clean = value.strip().rstrip("/")
         parsed = urlparse(clean)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError("server_url must be a complete http:// or https:// URL, including its port.")
+        if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+            raise ValueError("Server URLs cannot include credentials, a query or fragment.")
+        if any(char.isspace() or char == "\\" for char in clean) or parsed.port == 0:
+            raise ValueError("Invalid server URL.")
         return clean
+
+    @property
+    def local(self) -> bool:
+        from ipaddress import ip_address
+
+        host = urlparse(self.server_url).hostname
+        if host == "localhost":
+            return True
+        try:
+            return ip_address(host).is_loopback
+        except ValueError:
+            return False
 
     @field_validator("model_name")
     @classmethod

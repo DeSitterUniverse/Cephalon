@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[allow(dead_code)]
@@ -127,12 +127,31 @@ impl Drop for BackendService {
     }
 }
 
-fn backend_addr() -> SocketAddr {
-    let host = env::var("CEPHALON_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    let port = env::var("CEPHALON_PORT").unwrap_or_else(|_| "8765".to_string());
-    format!("{host}:{port}")
-        .parse()
-        .expect("CEPHALON_HOST and CEPHALON_PORT must form a valid socket address")
+pub(crate) fn session_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        if let Ok(explicit) = env::var("CEPHALON_API_TOKEN") {
+            if explicit.len() >= 32 && explicit.bytes().all(|b| b.is_ascii_graphic()) {
+                return explicit;
+            }
+        }
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random).expect("system random source unavailable");
+        random.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+pub(crate) fn backend_addr() -> SocketAddr {
+    let host = env::var("CEPHALON_HOST")
+        .ok()
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .filter(std::net::IpAddr::is_loopback)
+        .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+    let port = env::var("CEPHALON_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8765);
+    SocketAddr::new(host, port)
 }
 
 fn backend_is_listening() -> bool {
@@ -212,14 +231,9 @@ fn apply_backend_env(
     let model_dir = default_model_dir(&data_dir);
     command.env("CEPHALON_DATA_DIR", data_dir);
     command.env("CEPHALON_MODEL_DIR", model_dir);
-    command.env(
-        "CEPHALON_HOST",
-        env::var("CEPHALON_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
-    );
-    command.env(
-        "CEPHALON_PORT",
-        env::var("CEPHALON_PORT").unwrap_or_else(|_| "8765".to_string()),
-    );
+    command.env("CEPHALON_API_TOKEN", session_token());
+    command.env("CEPHALON_HOST", backend_addr().ip().to_string());
+    command.env("CEPHALON_PORT", backend_addr().port().to_string());
     command.env("PYTHONNOUSERSITE", "1");
 
     if let Some(internal) = sidecar_internal {
@@ -302,7 +316,19 @@ fn resolve_python_command() -> Option<PythonCommand> {
 
 fn spawn_dev_backend() -> Option<Child> {
     let repo_root = dev_repo_root();
-    let python = resolve_python_command()?;
+    let local = repo_root.join(if cfg!(windows) {
+        ".venv/Scripts/python.exe"
+    } else {
+        ".venv/bin/python"
+    });
+    let python = if local.is_file() {
+        PythonCommand {
+            program: local,
+            prefix_args: vec![],
+        }
+    } else {
+        resolve_python_command()?
+    };
     let script = repo_root.join("python").join("main.py");
     if !script.exists() {
         eprintln!(

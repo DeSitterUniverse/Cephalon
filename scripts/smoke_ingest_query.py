@@ -40,7 +40,9 @@ def wait_for_job(client: httpx.Client, job_id: str, timeout_s: int = 120) -> dic
 
 def main():
     fixture_docs, temp_docs = build_fixture_docs()
-    with httpx.Client(timeout=30) as client:
+    with httpx.Client(timeout=30, trust_env=False, headers={
+        "Authorization": "Bearer " + os.environ["CEPHALON_API_TOKEN"],
+    }) as client:
         print(f"Ingesting {fixture_docs}...")
         ingest = client.post(f"{BASE_URL}/ingest", json={"path": fixture_docs})
         ingest.raise_for_status()

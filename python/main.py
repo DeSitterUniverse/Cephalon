@@ -40,4 +40,9 @@ def _init_db(conn):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
+    from ipaddress import ip_address
+
+    host = "127.0.0.1" if settings.host == "localhost" else settings.host
+    if not ip_address(host).is_loopback:
+        raise SystemExit("Cephalon serves its local API only on loopback.")
+    uvicorn.run(app, host=host, port=settings.port, log_level="info", access_log=False, proxy_headers=False)

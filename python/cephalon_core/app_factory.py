@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import storage
 from .config import Settings, settings
 from .events import EventBus
+from .local_api import LocalAuthorization, validated_token
 from .runtime import ModelRuntime
 from .routes import router
 from .services.jobs import JobManager
@@ -29,7 +30,7 @@ def load_architecture_context() -> str:
         return f"[Error loading internal architecture specs: {e}]"
 
 
-def create_app(app_settings: Settings | None = None) -> FastAPI:
+def create_app(app_settings: Settings | None = None, *, api_token: str | None = None) -> FastAPI:
     active_settings = app_settings or settings
 
     @asynccontextmanager
@@ -84,8 +85,12 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
+    # Explicit settings support trusted in-process evaluation without a socket.
+    # All production entry points use a session token even when none was supplied.
+    if api_token is not None or app_settings is None:
+        app.add_middleware(LocalAuthorization, token=validated_token(api_token))
     app.include_router(router)
     return app
 
 
-app = create_app()
+app = create_app(api_token=os.environ.pop("CEPHALON_API_TOKEN", None))

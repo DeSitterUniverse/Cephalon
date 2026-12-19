@@ -78,7 +78,7 @@ pub(crate) fn code_block(id: &str, value: &str, language: &str) -> gpui_kit::Div
 
 impl NativeApp {
     fn render_answer_content(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         cx: &mut Context<Self>,
@@ -88,7 +88,7 @@ impl NativeApp {
         } else {
             message.content.as_str()
         };
-        let nodes = parse_markdown(answer);
+        let nodes = message.markdown.get_or_init(|| parse_markdown(answer));
         let mut content = div()
             .flex()
             .flex_col()
@@ -112,7 +112,7 @@ impl NativeApp {
     }
 
     fn render_markdown_blocks(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         nodes: &[MarkdownNode],
@@ -139,7 +139,7 @@ impl NativeApp {
     }
 
     fn render_markdown_block(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         node: &MarkdownNode,
@@ -270,7 +270,7 @@ impl NativeApp {
     }
 
     fn render_list(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         children: &[MarkdownNode],
@@ -341,7 +341,7 @@ impl NativeApp {
     }
 
     fn render_table(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         children: &[MarkdownNode],
@@ -395,7 +395,7 @@ impl NativeApp {
 
     #[allow(clippy::too_many_arguments)] // All arguments are local rendering context; bundling them obscures the row.
     fn render_table_row(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         children: &[MarkdownNode],
@@ -454,7 +454,7 @@ impl NativeApp {
     }
 
     fn render_inline_nodes(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         nodes: &[MarkdownNode],
@@ -465,7 +465,7 @@ impl NativeApp {
     }
 
     fn render_inline_group(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         nodes: &[MarkdownNode],
@@ -476,7 +476,7 @@ impl NativeApp {
     }
 
     fn render_inline_nodes_impl(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         nodes: &[MarkdownNode],
@@ -521,7 +521,7 @@ impl NativeApp {
     }
 
     fn render_inline_node(
-        &mut self,
+        &self,
         message_index: usize,
         message: &ChatMessage,
         node: &MarkdownNode,
@@ -670,7 +670,7 @@ impl NativeApp {
     }
 
     fn render_inline_fragment(
-        &mut self,
+        &self,
         _message_index: usize,
         message: &ChatMessage,
         fragment: InlineFragment,
@@ -685,21 +685,14 @@ impl NativeApp {
                 .child(value)
                 .into_any_element(),
             InlineFragment::Citation(marker) => {
-                let answer_id = (!message.streaming).then(|| message.id.clone()).flatten();
+                let answer_id = message.id.clone();
                 let citation = marker.clone();
-                div()
-                    .id(SharedString::from(id.to_string()))
-                    .flex_none()
-                    .px_1()
-                    .py(px(1.))
-                    .bg(panel_3())
-                    .border_1()
-                    .border_color(orange())
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_size(px(10.))
-                    .text_color(orange_light())
-                    .child(format!("[{marker}]"))
+                Button::new(id.to_owned())
+                    .compact()
+                    .secondary()
+                    .label(format!("[{marker}]"))
+                    .accessibility_label(format!("Read cited source {marker}"))
+                    .tooltip("Inspect saved evidence")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_source_citation(citation.clone(), answer_id.clone(), cx)
                     }))
@@ -708,46 +701,150 @@ impl NativeApp {
         }
     }
 
-    fn open_source_citation(
-        &mut self,
-        citation: String,
-        answer_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let marker = citation.strip_prefix("src:").unwrap_or(&citation);
-        let answer = match answer_id.as_deref() {
-            Some(id) => self
-                .messages
-                .iter()
-                .find(|message| message.id.as_deref() == Some(id)),
-            None => self
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "assistant"),
+    fn message_row(&self, index: usize, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let Some(message) = self.messages.get(index) else {
+            return div();
         };
-        if let Some(source) = answer
-            .into_iter()
-            .flat_map(|answer| &answer.sources)
-            .find(|source| {
-                source.source_id.as_deref() == Some(marker)
-                    || source.chunk_id == marker
-                    || format!("S{}", source.rank) == marker
-            })
-        {
-            self.expanded_sources.insert(super::source_key(source));
-            self.selected_answer_id = answer_id;
-            self.choose_panel(Panel::Sources, cx);
+        let blocker = self.send_blocker();
+        let user = message.role == "user";
+        let message_key = message
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("draft-{index}"));
+        let content = if message.content.is_empty() && message.streaming {
+            "…".to_string()
         } else {
-            self.notify(
-                format!("Citation {marker} is not present in this answer's sources."),
-                yellow(),
-                cx,
+            message.content.clone()
+        };
+        let mut card = div()
+            .id(SharedString::from(format!("message-{message_key}")))
+            .text_size(px(self.reading_size))
+            .line_height(px(self.reading_size * 1.5))
+            .w_full()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(if message.error { red() } else { line() })
+            .bg(if user { panel_3() } else { panel_2() })
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(if user { orange_light() } else { muted() })
+                    .child(if user { "YOU" } else { "CEPHALON" }),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .text_color(if message.error { red() } else { text() })
+                    .child(if user {
+                        div().child(content)
+                    } else {
+                        self.render_answer_content(index, message, cx)
+                    }),
+            );
+        if message.reranker_degraded {
+            card =
+                card.child(div().mt_2().text_size(px(12.)).text_color(yellow()).child(
+                    "Reranking was unavailable. This answer used keyword and vector search.",
+                ));
+        }
+        if message.streaming {
+            card = card.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(yellow())
+                    .child(self.response_phase.clone()),
             );
         }
+        if let Some(error_detail) = &message.error_detail {
+            card = card.child(
+                div()
+                    .mt_2()
+                    .text_size(px(11.))
+                    .text_color(red())
+                    .child(format!("Error: {error_detail}")),
+            );
+        }
+        if !message.sources.is_empty() {
+            let answer_id = message.id.clone();
+            card = card.child(
+                Button::new(format!("message-sources-{index}"))
+                    .label(format!("{} sources", message.sources.len()))
+                    .secondary()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_evidence(answer_id.clone(), 0, cx);
+                    })),
+            );
+        }
+        if message.support.is_some() {
+            let answer_id = message.id.clone();
+            card = card.child(
+                Button::new(format!("message-support-{index}"))
+                    .label("Answer support")
+                    .secondary()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_answer_id = answer_id.clone();
+                        this.choose_panel(Panel::Support, cx);
+                    })),
+            );
+        }
+        if !user && !message.streaming {
+            let copy_text = message.content.clone();
+            let regenerate_id = message.id.clone();
+            let export_id = message.id.clone();
+            card = card.child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .mt_2()
+                    .child(
+                        Button::new(format!("message-copy-{index}"))
+                            .label("Copy answer")
+                            .secondary()
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    visible_answer(&copy_text),
+                                ));
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("output-{index}"))
+                            .label(if self.research.private {
+                                "Export"
+                            } else {
+                                "Feedback and export"
+                            })
+                            .ghost()
+                            .compact()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.preview_answer(export_id.clone(), cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("message-regenerate-{index}"))
+                            .label("Regenerate in new chat")
+                            .tooltip("Fork this conversation at the original question")
+                            .secondary()
+                            .disabled(
+                                self.research.private
+                                    || self.is_typing
+                                    || blocker.is_some()
+                                    || regenerate_id.is_none(),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(id) = &regenerate_id {
+                                    this.regenerate_message(id, cx)
+                                }
+                            })),
+                    ),
+            );
+        }
+
+        div().px_4().pb_3().w_full().child(card)
     }
 
-    pub(super) fn render_chat(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
+    pub(super) fn render_chat(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let title = self
             .data
             .conversations
@@ -757,130 +854,63 @@ impl NativeApp {
             })
             .map(|conversation| conversation.title.clone())
             .unwrap_or_else(|| "New conversation".into());
-        let mut messages = div().flex().flex_col().gap_3().p_5();
+        let title = if self.research.private {
+            "Private chat · history and traces off".to_owned()
+        } else {
+            title
+        };
         let blocker = self.send_blocker();
-        if self.messages.is_empty() {
-            messages = messages.child(self.render_welcome(cx));
+        let count = self.messages.len();
+        let previous = self.chat_scroll.item_count();
+        if count != previous {
+            self.chat_scroll.splice(
+                previous.min(count)..previous,
+                count.saturating_sub(previous),
+            );
+            if previous == 0 {
+                self.chat_scroll.set_follow_mode(gpui_kit::FollowMode::Tail);
+            }
         }
-        for index in 0..self.messages.len() {
-            let message = self.messages[index].clone();
-            let user = message.role == "user";
-            let message_key = message
-                .id
-                .clone()
-                .unwrap_or_else(|| format!("draft-{index}"));
-            let content = if message.content.is_empty() && message.streaming {
-                "…".to_string()
-            } else {
-                message.content.clone()
-            };
-            let mut card = div()
-                .id(SharedString::from(format!("message-{message_key}")))
-                .w_full()
-                .p_3()
-                .rounded_sm()
-                .border_1()
-                .border_color(if message.error { red() } else { line() })
-                .bg(if user { panel_3() } else { panel_2() })
+        if self.is_typing && count > 0 {
+            self.chat_scroll.remeasure_items(count - 1..count);
+        }
+        let view = cx.entity();
+        let messages = if count == 0 {
+            div()
+                .id("chat-message-scroll")
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
                 .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(if user { orange_light() } else { muted() })
-                        .child(if user { "YOU" } else { "CEPHALON" }),
-                )
-                .child(
-                    div()
-                        .mt_2()
-                        .text_color(if message.error { red() } else { text() })
-                        .child(if user {
-                            div().child(content)
-                        } else {
-                            self.render_answer_content(index, &message, cx)
-                        }),
-                );
-            if message.reranker_degraded {
-                card = card.child(div().mt_2().text_size(px(12.)).text_color(yellow()).child(
-                    "Reranking was unavailable. This answer used keyword and vector search.",
-                ));
-            }
-            if message.streaming {
-                card = card.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(yellow())
-                        .child(self.response_phase.clone()),
-                );
-            }
-            if let Some(error_detail) = &message.error_detail {
-                card = card.child(
-                    div()
-                        .mt_2()
-                        .text_size(px(11.))
-                        .text_color(red())
-                        .child(format!("Error: {error_detail}")),
-                );
-            }
-            if !message.sources.is_empty() {
-                let answer_id = (!message.streaming).then(|| message.id.clone()).flatten();
-                card = card.child(
-                    Button::new(format!("message-sources-{index}"))
-                        .label(format!("{} sources", message.sources.len()))
-                        .secondary()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_answer_id = answer_id.clone();
-                            this.choose_panel(Panel::Sources, cx);
-                        })),
-                );
-            }
-            if message.support.is_some() {
-                let answer_id = (!message.streaming).then(|| message.id.clone()).flatten();
-                card = card.child(
-                    Button::new(format!("message-support-{index}"))
-                        .label("Answer support")
-                        .secondary()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_answer_id = answer_id.clone();
-                            this.choose_panel(Panel::Support, cx);
-                        })),
-                );
-            }
-            if !user && !message.streaming {
-                let copy_text = message.content.clone();
-                let regenerate_id = message.id.clone();
-                card = card.child(
                     div()
                         .flex()
-                        .gap_1()
-                        .child(
-                            Button::new(format!("message-copy-{index}"))
-                                .label("Copy answer")
-                                .secondary()
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                        visible_answer(&copy_text),
-                                    ));
-                                })),
-                        )
-                        .child(
-                            Button::new(format!("message-regenerate-{index}"))
-                                .label("Regenerate")
-                                .secondary()
-                                .disabled(
-                                    self.is_typing || blocker.is_some() || regenerate_id.is_none(),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(id) = &regenerate_id {
-                                        this.regenerate_message(id, cx)
-                                    }
-                                })),
-                        ),
-                );
-            }
-            messages = messages.child(card);
-        }
+                        .justify_center()
+                        .py_5()
+                        .child(self.render_welcome(cx)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("chat-message-scroll")
+                .flex()
+                .min_h_0()
+                .flex_1()
+                .pt_3()
+                .child(
+                    gpui_kit::list(self.chat_scroll.clone(), move |index, _, cx| {
+                        view.update(cx, |app, cx| app.message_row(index, cx).into_any_element())
+                    })
+                    .size_full(),
+                )
+                .into_any_element()
+        };
         let composer = div().id("composer").w_full().child(
             Textarea::new(&self.inputs.composer)
-                .h(px(116.))
+                .h(px(if self.layout == super::LayoutMode::Narrow {
+                    70.
+                } else {
+                    94.
+                }))
                 .aria_label("Message"),
         );
         div()
@@ -918,7 +948,7 @@ impl NativeApp {
                             .child(if self.is_typing {
                                 self.response_phase.clone()
                             } else {
-                                if self.retrieval_scope == "off" {
+                                if self.research.scope == super::Scope::Chat {
                                     "Chat only".into()
                                 } else {
                                     self.data.capabilities().retrieval_label().into()
@@ -926,16 +956,7 @@ impl NativeApp {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .id("chat-message-scroll")
-                    .flex_1()
-                    .h(px(0.))
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.chat_scroll)
-                    .child(messages),
-            )
+            .child(messages)
             .child(
                 div()
                     .p_4()
@@ -968,6 +989,7 @@ impl NativeApp {
                                 })),
                         )
                     })
+                    .child(self.render_scope(cx))
                     .child(composer)
                     .child(
                         div()
@@ -975,18 +997,9 @@ impl NativeApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("retrieval-scope")
-                                    .label(format!("Scope: {}", self.retrieval_scope))
-                                    .secondary()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.cycle_retrieval_scope(cx)
-                                        }),
-                                    ),
-                            )
-                            .child(
                                 Button::new("response-effort")
-                                    .label(format!("Effort: {}", self.response_effort))
+                                    .label(super::humanize_key(&self.response_effort))
+                                    .tooltip("Change answer effort")
                                     .secondary()
                                     .on_click(
                                         cx.listener(|this, _, _, cx| {
@@ -995,6 +1008,12 @@ impl NativeApp {
                                     ),
                             )
                             .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(muted())
+                                    .child("Ctrl + Enter"),
+                            )
                             .child(if self.is_typing {
                                 Button::new("stop-query")
                                     .label("Stop")

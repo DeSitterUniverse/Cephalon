@@ -139,13 +139,21 @@ impl NativeApp {
         if self.model_status != ModelStatus::Connected || self.data.models.active_model.is_none() {
             return Some("Connect a chat model to send a question.");
         }
-        if self.retrieval_scope == "off" {
+        if self.data.server.as_ref().is_some_and(|s| {
+            !s.allow_remote && matches!(settings::remote_host(&s.server_url), Ok(Some(_)))
+        }) {
+            return Some("Review the remote server in Settings before sending questions.");
+        }
+        if self.research.scope == Scope::Chat {
             return self
                 .data
                 .settings
                 .as_ref()
                 .is_some_and(|s| s.evidence_required)
                 .then_some("Choose a document scope when evidence is required.");
+        }
+        if let Err(reason) = self.research.document_ids(&self.data.documents) {
+            return Some(reason);
         }
         let retrieval = self.data.capabilities();
         (!retrieval.ready()).then_some(retrieval.retrieval_label())
@@ -159,6 +167,14 @@ impl NativeApp {
                 "Your library and saved chats are available. Check the embedder in Settings to start asking questions about documents.",
                 Button::new("first-use-setup").label("Review setup")
                     .on_click(cx.listener(|this, _, _, cx| this.choose_panel(Panel::Settings, cx))),
+            )
+        } else if self.imports.active_count() > 0 && capabilities.current == 0 {
+            (
+                "Indexing your documents",
+                "Check each file’s progress, cancel an import or retry failed files.",
+                Button::new("first-use-queue")
+                    .label("View imports")
+                    .on_click(cx.listener(|app, _, _, cx| app.choose_panel(Panel::Imports, cx))),
             )
         } else if capabilities.current == 0 && capabilities.stale > 0 {
             (

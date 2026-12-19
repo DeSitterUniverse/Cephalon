@@ -53,18 +53,24 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn configured() -> Self {
-        let base_url = std::env::var("CEPHALON_API_URL").unwrap_or_else(|_| {
-            let host = std::env::var("CEPHALON_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-            let port = std::env::var("CEPHALON_PORT").unwrap_or_else(|_| "8765".into());
-            format!("http://{host}:{port}")
-        });
-        Self::new(base_url)
+        Self::new(format!("http://{}", crate::backend::backend_addr()))
     }
 
     pub fn new(base_url: impl Into<String>) -> Self {
+        let mut authorization = reqwest::header::HeaderValue::from_str(&format!(
+            "Bearer {}",
+            crate::backend::session_token()
+        ))
+        .expect("validated loopback credential");
+        authorization.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, authorization);
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .default_headers(headers)
                 .connect_timeout(Duration::from_millis(800))
                 // Local retrieval and CPU reranking can take longer than a
                 // normal request, while the backend's model call is bounded
@@ -230,10 +236,6 @@ impl ApiClient {
         let response: ConversationsResponse =
             self.request_json(Method::GET, "/conversations", None)?;
         Ok(response.conversations)
-    }
-
-    pub fn create_conversation(&self) -> Result<Conversation, ApiError> {
-        self.request_json(Method::POST, "/conversations", None)
     }
 
     pub fn conversation(&self, id: &str) -> Result<Conversation, ApiError> {
@@ -605,8 +607,14 @@ impl EventStreamEvent {
     }
 }
 
+pub(crate) mod reviews;
+pub(crate) mod workbench;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryRequest {
+    pub private: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_ids: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regenerate_message_id: Option<String>,
     pub prompt: String,
@@ -614,6 +622,7 @@ pub struct QueryRequest {
     pub model: String,
     pub history: Vec<Message>,
     pub settings: Option<RagSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     pub retrieval_scope: String,
     pub response_effort: String,
@@ -627,6 +636,8 @@ pub struct Message {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Document {
+    #[serde(default)]
+    pub content_hash: Option<String>,
     pub id: String,
     pub name: String,
     pub status: String,
@@ -666,6 +677,10 @@ pub struct Document {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceChunk {
+    #[serde(default)]
+    pub document_version: Option<String>,
+    #[serde(default)]
+    pub version_status: Option<String>,
     #[serde(default)]
     pub rank: i64,
     #[serde(default)]
@@ -868,6 +883,8 @@ pub struct ModelsResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlamaServerSettings {
     #[serde(default)]
+    pub allow_remote: bool,
+    #[serde(default)]
     pub server_url: String,
     #[serde(default)]
     pub model_name: String,
@@ -887,6 +904,9 @@ pub struct LoadModelResponse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RagSettings {
+    // Preserve backend options this UI doesn't expose across a settings save.
+    #[serde(flatten)]
+    pub additional: serde_json::Map<String, Value>,
     #[serde(default)]
     pub top_k: i64,
     #[serde(default)]

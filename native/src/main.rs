@@ -26,12 +26,19 @@ fn main() {
                 quit_backend.shutdown();
                 async {}
             });
-            let bounds = Bounds::centered(None, size(px(1660.), px(1060.)), cx);
+            let display = cx.primary_display();
+            let available = display
+                .as_ref()
+                .map(|d| d.bounds().size)
+                .unwrap_or(size(px(1440.), px(900.)));
+            let width = (available.width * 0.94).clamp(px(760.), px(1660.));
+            let height = (available.height * 0.88).clamp(px(540.), px(1060.));
+            let bounds = Bounds::centered(None, size(width, height), cx);
             cx.spawn(async move |cx| {
                 cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(px(1180.), px(720.))),
+                        window_min_size: Some(size(px(760.), px(540.))),
                         titlebar: Some(gpui_kit::TitlebarOptions {
                             title: Some("Cephalon".into()),
                             ..Default::default()

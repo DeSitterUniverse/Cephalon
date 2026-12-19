@@ -8,7 +8,9 @@ import threading
 import time
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from .inference_http import urlopen
 
 from ..schemas import Message, RagSettings, SourceChunk
 from . import evidence_packing, models, prompt_budget, support
@@ -99,7 +101,7 @@ def _server_completion(
     stream: bool,
     response_format: dict[str, Any] | None = None,
 ) -> Any:
-    server = models.server_settings(app_state)
+    server = models.approved_server(app_state)
     request_payload: dict[str, Any] = {
         "model": getattr(app_state, "active_model_name", None) or server.model_name,
         "messages": messages,

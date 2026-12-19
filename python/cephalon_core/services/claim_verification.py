@@ -20,6 +20,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from ..schemas import SourceChunk
+from .citation_tags import CitationStream, expand_citations
 
 
 ENTAILMENT_STATES = {
@@ -94,7 +95,7 @@ def strip_hidden_reasoning(text: str) -> str:
 
     clean = str(text or "")
     clean = HIDDEN_THINK_BLOCK_PATTERN.sub("\n", clean)
-    return THINK_CLOSE_PATTERN.sub("", clean).strip()
+    return expand_citations(THINK_CLOSE_PATTERN.sub("", clean).strip())
 
 
 class VisibleAnswerFilter:
@@ -111,6 +112,7 @@ class VisibleAnswerFilter:
     def __init__(self) -> None:
         self._buffer = ""
         self._in_thinking = False
+        self._citations = CitationStream()
 
     def feed(self, text: str) -> str:
         self._buffer += str(text or "")
@@ -140,17 +142,17 @@ class VisibleAnswerFilter:
                 emitted.append(self._buffer[:-keep] if keep else self._buffer)
                 self._buffer = self._buffer[-keep:] if keep else ""
             break
-        return "".join(emitted)
+        return self._citations.feed("".join(emitted))
 
     def finish(self) -> str:
         if self._in_thinking:
             self._buffer = ""
-            return ""
+            return self._citations.finish()
         pending = self._buffer
         self._buffer = ""
-        if pending.casefold() in self._OPEN_TAG[: len(pending)].casefold():
-            return ""
-        return THINK_CLOSE_PATTERN.sub("", pending)
+        if self._OPEN_TAG.startswith(pending.casefold()):
+            return self._citations.finish()
+        return self._citations.feed(THINK_CLOSE_PATTERN.sub("", pending)) + self._citations.finish()
 
 
 def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[str, Any]:

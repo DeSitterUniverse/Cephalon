@@ -11,6 +11,7 @@ name = "cephalon"
 path = "src/main.rs"
 
 [dependencies]
+getrandom = "0.4.4"
 gpui-kit = "=1.0.0"
 image = { version = "0.25.1", default-features = false, features = ["png"] }
 async-channel = "2"

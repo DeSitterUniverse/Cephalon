@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct PendingTurn {
     pub(super) prompt: String,
     pub(super) regenerate_message_id: Option<String>,
+    pub(super) result_chat: Option<String>,
     draft: Option<String>,
     history_end: Option<usize>,
     prior_selection: Option<String>,
@@ -17,6 +18,7 @@ impl PendingTurn {
             prompt,
             draft: Some(draft),
             regenerate_message_id: None,
+            result_chat: None,
             history_end: None,
             prior_selection: None,
         }
@@ -34,6 +36,7 @@ impl PendingTurn {
             prompt: messages[index].raw_content.clone(),
             draft: None,
             regenerate_message_id: Some(answer_id.to_owned()),
+            result_chat: None,
             history_end: Some(index),
             prior_selection: None,
         })
@@ -68,6 +71,9 @@ impl PendingTurn {
 
 impl NativeApp {
     pub(super) fn regenerate_message(&mut self, answer_id: &str, cx: &mut Context<Self>) {
+        if self.research.private {
+            return;
+        }
         if let Some(turn) = PendingTurn::for_answer(&self.messages, answer_id) {
             self.send_turn(turn, cx);
         } else {
@@ -84,6 +90,21 @@ impl NativeApp {
             return;
         };
         if !failed {
+            if let Some(id) = turn.result_chat {
+                if turn.regenerate_message_id.is_some() {
+                    // Hide subsequent turns immediately while the complete branch loads.
+                    let response = self.messages.pop();
+                    self.messages.truncate(turn.history_end.unwrap_or(0) + 1);
+                    self.messages.extend(response);
+                    self.data.conversation = None;
+                    self.notify(
+                        "New branch created. Your original chat is unchanged.",
+                        green(),
+                        cx,
+                    );
+                }
+                self.selected_conversation = Some(id);
+            }
             return;
         }
         let error = self

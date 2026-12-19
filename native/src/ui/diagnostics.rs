@@ -19,11 +19,12 @@ impl NativeApp {
                         trace.created_at
                     ))
                     .with_variant(
-                        if self.data.selected_trace.is_some()
-                            && self
-                                .selected_answer()
-                                .is_none_or(|answer| answer.sources.is_empty())
-                            && self.panel == Panel::Trace
+                        if self
+                            .data
+                            .selected_trace
+                            .as_ref()
+                            .and_then(|t| t["query_id"].as_str())
+                            == Some(&trace.query_id)
                         {
                             ButtonVariant::Primary
                         } else {
@@ -281,35 +282,100 @@ impl NativeApp {
             .child(runs)
     }
 
-    pub(super) fn render_support(&mut self, _cx: &mut Context<Self>) -> gpui_kit::Div {
-        match self
-            .selected_answer()
-            .and_then(|answer| answer.support.as_ref())
-        {
-            Some(support) => div()
+    pub(super) fn render_support(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let mut panel = div().flex().flex_col().gap_3();
+        let Some(answer) = self.selected_answer() else {
+            return panel.child("Select an answer to inspect its claims.");
+        };
+        let Some(support) = &answer.support else {
+            return panel.child("No claim checks are available for this answer.");
+        };
+        let validation = &support["claim_validation"];
+        let Some(claims) = validation["claims"]
+            .as_array()
+            .or_else(|| support["claims"].as_array())
+            .filter(|c| !c.is_empty())
+        else {
+            return panel
+                .child("No individual claims were checked.")
+                .child(diagnostic_value("Support record", support));
+        };
+        let verified = claims
+            .iter()
+            .filter(|c| c["entailment_status"] == "entailed")
+            .count();
+        panel=panel.child(div().text_size(px(18.)).child(format!("{verified} of {} claims supported",claims.len())))
+            .child(div().text_size(px(12.)).text_color(muted()).child("Automated checks compare terms, numbers and citations. Inspect the excerpts before relying on a claim."));
+        if validation["truncated"].as_bool() == Some(true) {
+            panel = panel.child(
+                div()
+                    .text_color(yellow())
+                    .child("Only part of this answer was checked."),
+            );
+        }
+        for (i, claim) in claims.iter().enumerate() {
+            let status = value_string(claim, &["entailment_status", "status"])
+                .unwrap_or_else(|| "unverified".into());
+            let (label, color) = match status.as_str() {
+                "entailed" | "supported" => ("Supported", green()),
+                "partially_entailed" | "weak" => ("Partly supported", yellow()),
+                "contradicted" => ("Conflicting evidence", red()),
+                "citation_missing" | "uncited" => ("Missing citation", yellow()),
+                "unsupported" => ("Unsupported", red()),
+                _ => ("Not verified", muted()),
+            };
+            let mut card = div()
+                .rounded_lg()
+                .p_3()
+                .bg(panel_2())
                 .flex()
                 .flex_col()
                 .gap_2()
-                .flex_1()
                 .child(
                     div()
-                        .text_color(green())
-                        .child("Answer-support diagnostics"),
+                        .text_color(color)
+                        .text_size(px(13.))
+                        .child(format!("{} · {label}", i + 1)),
                 )
                 .child(
                     div()
-                        .p_2()
-                        .bg(panel_3())
-                        .border_1()
-                        .border_color(line())
-                        .text_size(px(11.))
-                        .text_color(muted())
-                        .child(diagnostic_value("Support details", support)),
-                ),
-            None => div()
-                .p_3()
-                .text_color(muted())
-                .child("Answer-support details appear after a response."),
+                        .text_color(text())
+                        .child(value_string(claim, &["text"]).unwrap_or_default()),
+                )
+                .when_some(value_string(claim, &["reason"]), |row, reason| {
+                    row.child(div().text_color(muted()).text_size(px(12.)).child(reason))
+                });
+            let mut links = div().flex().flex_wrap().gap_1();
+            for id in claim["source_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let marker = id.to_owned();
+                let answer_id = answer.id.clone();
+                links = links.child(
+                    Button::new(format!("claim-{i}-{id}"))
+                        .compact()
+                        .secondary()
+                        .label(format!("Read {id}"))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.open_source_citation(marker.clone(), answer_id.clone(), cx)
+                        })),
+                );
+            }
+            if claim["invalid_source_ids"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
+                card = card.child(
+                    div()
+                        .text_color(red())
+                        .child("A referenced source is missing."),
+                );
+            }
+            panel = panel.child(card.child(links));
         }
+        panel
     }
 }

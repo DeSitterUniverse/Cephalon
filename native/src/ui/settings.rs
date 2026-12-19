@@ -2,6 +2,20 @@
 
 use super::*;
 
+pub(super) fn remote_host(url: &str) -> Result<Option<String>, &'static str> {
+    let url = reqwest::Url::parse(url).map_err(|_| "Enter a valid llama.cpp server URL.")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("Use an HTTP or HTTPS address without credentials, a query or a fragment.");
+    }
+    let host = url.host_str().ok_or("Enter a server address.")?;
+    Ok((!matches!(host, "localhost" | "127.0.0.1" | "[::1]")).then(|| host.to_owned()))
+}
+
 impl NativeApp {
     pub(super) fn render_fixed_model(
         &mut self,
@@ -242,6 +256,15 @@ impl NativeApp {
                             .on_click(cx.listener(|this, _, _, cx| this.set_theme(true, cx))),
                     ),
             )
+            .child(div().flex().items_center().flex_wrap().gap_2()
+                .child(Button::new("smaller-type").secondary().label("A−").accessibility_label("Decrease text size").tooltip("Ctrl + minus")
+                    .on_click(cx.listener(|app,_,_,cx|app.update_text_size(-1.,cx))))
+                .child(Button::new("reset-type").ghost().label(format!("{} px",self.reading_size)).tooltip("Reset · Ctrl + 0")
+                    .on_click(cx.listener(|app,_,_,cx|app.update_text_size(0.,cx))))
+                .child(Button::new("larger-type").secondary().label("A+").accessibility_label("Increase text size").tooltip("Ctrl + plus")
+                    .on_click(cx.listener(|app,_,_,cx|app.update_text_size(1.,cx)))))
+            .child(div().text_color(muted()).text_size(px(12.)).child("Ctrl + K  Search   ·   Ctrl + L  Composer\nCtrl + N  New chat   ·   Ctrl + .  Stop\nAlt + ← / →  Browse evidence   ·   Esc  Close"))
+            .child(self.storage_summary(cx))
             .child(Input::new(&self.inputs.get(InputTarget::ServerUrl)).id("server-url"))
             .child(Input::new(&self.inputs.get(InputTarget::ModelName)).id("model-name"))
             .child(div().id("server-context").child(NumberInput::new(
@@ -255,7 +278,7 @@ impl NativeApp {
                         Button::new("save-server")
                             .label("Save endpoint")
                             .secondary()
-                            .on_click(cx.listener(|this, _, _, cx| this.save_server_settings(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.save_server_settings(window,cx))),
                     )
                     .child(
                         Button::new("load-model")

@@ -2,11 +2,12 @@ import json
 from contextlib import nullcontext
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from fastapi import HTTPException
 
 from ..schemas import LlamaServerSettings
+from .inference_http import urlopen
 
 
 SERVER_LOADING_STATUSES = {"loading", "starting", "initializing", "busy"}
@@ -26,8 +27,15 @@ def server_settings(app_state) -> LlamaServerSettings:
     return LlamaServerSettings()
 
 
-def _server_request(app_state, path: str, *, timeout: float = 2.0) -> dict:
+def approved_server(app_state) -> LlamaServerSettings:
     config = server_settings(app_state)
+    if not config.local and not config.allow_remote:
+        raise RuntimeError("Confirm the remote chat server in Settings before connecting.")
+    return config
+
+
+def _server_request(app_state, path: str, *, timeout: float = 2.0) -> dict:
+    config = approved_server(app_state)
     request = Request(f"{config.server_url}{path}", method="GET")
     try:
         with urlopen(request, timeout=timeout) as response:

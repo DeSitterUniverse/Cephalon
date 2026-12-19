@@ -41,24 +41,25 @@ Cephalon uses one local retrieval stack:
 | Embedder | EmbeddingGemma 2 Text 270M Q8_0 | managed llama.cpp Vulkan server, mean pooling, L2-normalized 768-dimensional vectors |
 | Reranker | Jina Reranker v3.5 | Q8_0 GGUF through pinned llama.cpp PR #26286, Vulkan, listwise cosine scores |
 
-Dense LanceDB and SQLite FTS5 results remain independent and are fused with reciprocal-rank fusion. When the reranker is available, the full fused candidate set is reranked listwise. If the reranker is unavailable, Cephalon continues in clearly marked degraded mode. If the embedder is unavailable, retrieval is safely disabled.
+Dense LanceDB and SQLite FTS5 results remain independent and are fused with reciprocal-rank fusion. When the reranker is available, the full fused candidate set is reranked listwise. If the reranker is unavailable, Cephalon continues in clearly marked degraded mode. If the embedder is unavailable, local keyword search and collection reviews still work.
 
 ## Retrieval model provenance
 
-EmbeddingGemma 2 uses the pinned text-only Q8_0 [Unsloth GGUF conversion](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) of [Google's model](https://huggingface.co/google/embeddinggemma-2); Jina v3.5 uses a pinned [official Safetensors snapshot](https://huggingface.co/Jina v3.5-Embedding/Jina v3.5-Reranker-V1-Nano-R2). Install manifests record immutable revisions and hashes. Queries use `task: search result | query: ` and indexed passages use `title: none | text: `. No vision/audio projector is installed.
+EmbeddingGemma 2 uses the pinned text-only Q8_0 [Unsloth GGUF conversion](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) of [Google's model](https://huggingface.co/google/embeddinggemma-2). Jina v3.5 uses a pinned [official GGUF snapshot](https://huggingface.co/jinaai/jina-reranker-v3.5-GGUF). Install manifests record immutable revisions and hashes. Queries use `task: search result | query: ` and indexed passages use `title: none | text: `. No vision/audio projector is installed.
 
 Review each model repository's license before distributing its files.
 
 ## Quick start
 
-The desktop app supports Windows and Linux. Q8 embedding inference has been smoke-checked on Windows with an RX 6700 XT; performance and retrieval quality have not been benchmarked for this runtime. The commands use PowerShell. See [retrieval operations](docs/rag/operations.md) for the current model setup.
+The desktop app supports Windows and Linux. You can open the workspace and inspect saved material before installing models. The commands use PowerShell. See [retrieval operations](docs/rag/operations.md) for the current model setup.
 
-1. Install Rust, Python 3.14, and a recent llama.cpp build with `llama-server`.
+1. Install Rust via rustup, Python 3.14 and a recent llama.cpp build with `llama-server`. The workspace pins Rust 1.100.1.
 
 2. Install Cephalon dependencies:
 
    ```powershell
-   py -3.14 scripts\setup_python.py
+   py -3.14 -m venv .venv
+   .\.venv\Scripts\python.exe scripts\setup_python.py
    ```
 
 3. Start the chat server with the GGUF you want to use. Cephalon does not choose or load this model for you:
@@ -186,10 +187,24 @@ The packaged application includes Cephalonâ€™s Python backend. It does not 
 
 The Settings page reports model installation state, integrity checks, runtime health, process IDs, active paths, and reindex progress. Diagnostic views expose retrieval evidence, claim validation, candidate rankings, latency measurements, and index-health information.
 
-The local API can be used for scripting and troubleshooting:
+The desktop starts a loopback-only API with a per-launch bearer token. Only the process identity is public. To use scripts, launch a dedicated backend with a shared, randomly generated credential. Keep the key in the current shell and out of files and command arguments.
+
+```powershell
+$env:CEPHALON_API_TOKEN = .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))"
+$env:CEPHALON_EXTERNAL_BACKEND = '1'
+$server = Start-Process -PassThru -WindowStyle Hidden .\.venv\Scripts\python.exe -ArgumentList 'python/main.py'
+$headers = @{ Authorization = "Bearer $env:CEPHALON_API_TOKEN" }
+# Once the dedicated server has started
+Invoke-RestMethod http://127.0.0.1:8765/health -Headers $headers
+```
+
+Run the native app or the smoke scripts in that same shell. When finished, stop the dedicated process with `Stop-Process -Id $server.Id` if it is still running, and remove both session environment variables. Choose the same `CEPHALON_PORT` for client and API. Remote chat inference requires explicit approval for the destination in Settings. A remote operator receives the prompts, relevant history and excerpts that the app sends to generate or verify an answer, including in private sessions.
 
 | Endpoint                          | Purpose                                                     |
 | --------------------------------- | ----------------------------------------------------------- |
+| `GET /documents/search?q=term`    | Search the current index without models                    |
+| `GET /privacy/storage`            | Local chat, trace and memory record counts                  |
+| `POST /reviews`                   | Compare a selection of papers and save each evidence row    |
 | `GET /health`                     | Overall backend and retrieval-stack health                  |
 | `GET /models/status`              | Installed models, integrity state, and reindex requirements |
 | `GET /runtime/embedder/status`    | Embedding-server process and health                         |
