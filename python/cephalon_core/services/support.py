@@ -89,7 +89,8 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
                 "reason": "Citation tag does not identify a source in the final context.",
             })
         else:
-            citations.append(classify_citation_support(source.chunk_id, sources))
+            # Two different spans can share a chunk anchor.
+            citations.append(classify_citation_support(source.chunk_id, [source]))
 
     if malformed_citations:
         status = "unsupported"
@@ -97,10 +98,8 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         status = "not_applicable"
     elif not citations:
         status = "unsupported"
-    elif any(item["status"] == "unsupported" for item in citations):
+    elif any(str(item["chunk_id"]).startswith("unknown:") for item in citations):
         status = "unsupported"
-    elif any(item["status"] == "weak" for item in citations):
-        status = "weak"
     else:
         status = "supported"
 
@@ -133,6 +132,21 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         source = source_by_id.get(str(source_id).upper()) if source_id else None
         citation["claim_ids"] = claim_ids_by_source.get(str(source_id), [])
         citation["claims"] = claim_text_by_source.get(str(source_id), [])
+        # Relevance belongs in diagnostics. Only attached claims can justify
+        # displaying a citation as supported.
+        citation["retrieval_status"] = citation["status"]
+        attached = [claim for claim in claim_validation["claims"] if source_id in claim["source_ids"]]
+        if not attached or any(claim["status"] == "unsupported" for claim in attached):
+            citation["status"] = "unsupported"
+            citation["reason"] = "No attached claim." if not attached else next(
+                claim["reason"] for claim in attached if claim["status"] == "unsupported"
+            )
+        elif any(claim["status"] == "weak" for claim in attached):
+            citation["status"] = "weak"
+            citation["reason"] = "At least one attached claim has incomplete support."
+        else:
+            citation["status"] = "supported"
+            citation["reason"] = "The attached claims passed the evidence checks."
         citation["evidence"] = (
             (source.evidence_text if source.evidence_text is not None else source.snippet)
             if source else None
@@ -156,9 +170,11 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         "uncited_source_count": len(uncited_source_ids),
         "citation_precision": round(len(valid_source_ids) / len(cited_source_ids), 6) if cited_source_ids else 0.0,
     }
-    if claim_validation["unsupported_claim_count"] > 0:
+    if claim_validation["unsupported_claim_count"] > 0 or unused_citation_source_ids:
         status = "unsupported"
-    elif claim_validation["weak_claim_count"] > 0 and status == "supported":
+    elif status == "supported" and (
+        claim_validation["weak_claim_count"] or claim_validation["uncited_claim_count"] or claim_validation["truncated"]
+    ):
         status = "weak"
     return {
         "status": status,

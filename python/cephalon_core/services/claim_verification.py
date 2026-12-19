@@ -160,15 +160,19 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         if source.source_id
     }
     claims: list[dict[str, Any]] = []
-    for index, statement in enumerate(_claim_statements(visible_answer)[:MAX_VERIFIED_CLAIMS], start=1):
+    truncated = False
+    for statement in _claim_statements(visible_answer):
         clean = statement.strip()
         if not clean or clean.startswith("<think>") or clean.startswith("</think>"):
             continue
         cited_ids = _cited_source_ids(clean)
         claim_text = SOURCE_TAG_PATTERN.sub("", clean).strip(" -*#\t")
         claim_terms = _terms(claim_text)
-        if len(claim_terms) < 2:
+        if len(claim_terms) < 2 and not NUMBER_RE.search(claim_text):
             continue
+        if len(claims) >= MAX_VERIFIED_CLAIMS:
+            truncated = True
+            break
         known_sources = [source_by_id[source_id] for source_id in cited_ids if source_id in source_by_id]
         unknown_ids = [source_id for source_id in cited_ids if source_id not in source_by_id]
         evidence_by_source = {
@@ -192,6 +196,9 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         elif unknown_ids:
             entailment = "unsupported"
             reason = "One or more citation tags do not identify supplied evidence."
+        elif not all(text.strip() for text in evidence_by_source.values()):
+            entailment = "unsupported"
+            reason = "One or more sources were excluded from the model-visible evidence."
         elif numeric["status"] in {"contradicted", "unit_mismatch"}:
             entailment = "contradicted"
             reason = numeric["reason"]
@@ -212,10 +219,11 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
             reason = "The cited evidence does not contain enough material support."
 
         claims.append({
-            "claim_id": f"C{index}",
+            "claim_id": f"C{len(claims) + 1}",
             "text": claim_text,
             "source_ids": cited_ids,
-            "status": _legacy_status(entailment),
+            "invalid_source_ids": unknown_ids + [sid for sid, text in evidence_by_source.items() if not text.strip()],
+            "status": claim_support_label(entailment),
             "entailment_status": entailment,
             "reason": reason,
             "coverage": round(best_coverage, 6),
@@ -225,6 +233,7 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         })
 
     summary = _summary(claims)
+    summary["truncated"] = truncated
     summary["hidden_reasoning_removed"] = visible_answer != str(answer_text or "")
     return summary
 
@@ -235,7 +244,7 @@ def _summary(claims: list[dict[str, Any]]) -> dict[str, Any]:
         for state in sorted(ENTAILMENT_STATES)
     }
     return {
-        "method": "deterministic_entailment_and_numeric_v2",
+        "method": "deterministic_entailment_and_numeric_v3",
         "claim_count": len(claims),
         "entailed_claim_count": counts["entailed"],
         "partially_entailed_claim_count": counts["partially_entailed"],
@@ -621,7 +630,28 @@ def _claim_statements(answer_text: str) -> list[str]:
         answer_text or "",
         flags=re.IGNORECASE,
     )
-    return [statement for statement in CLAIM_SPLIT_PATTERN.split(normalized) if statement.strip()]
+    # Split at a local citation before the next assertion. Splitting every
+    # "and" would break names and detach numbers from their units.
+    normalized = re.sub(
+        rf"({tag})\s*[,;]?\s+(?:and|but|whereas|while|yet)\s+(?=\w)",
+        r"\1\n",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    statements = []
+    for statement in CLAIM_SPLIT_PATTERN.split(normalized):
+        if not statement.strip():
+            continue
+        # Explicitly separated propositions can share a trailing reference.
+        # Do not borrow one when another local tag already identifies a span.
+        parts = re.split(r"\s*;\s+(?=\w)", statement)
+        trailing = re.search(rf"((?:{tag}\s*)+)[.!?]?$", statement, flags=re.IGNORECASE)
+        if trailing and len(parts) > 1 and not any(SOURCE_TAG_PATTERN.search(p) for p in parts[:-1]):
+            statements.extend(f"{part} {trailing.group(1)}" for part in parts[:-1])
+            statements.append(parts[-1])
+        else:
+            statements.extend(parts)
+    return statements
 
 
 def _cited_source_ids(text: str) -> list[str]:
@@ -645,7 +675,7 @@ def _term_coverage(claim_terms: set[str], evidence_terms: set[str]) -> float:
     return len(claim_terms & evidence_terms) / len(claim_terms) if claim_terms else 0.0
 
 
-def _legacy_status(entailment: str) -> str:
+def claim_support_label(entailment: str) -> str:
     return {
         "entailed": "supported",
         "partially_entailed": "weak",

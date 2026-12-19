@@ -1,5 +1,40 @@
 # Scientific RAG evaluation
 
+## Reading current reports
+
+New runs record `meta.metrics_version = 2`. Compare runs only when their
+versions, case IDs and model configurations match. Each applicable metric
+reports a denominator in `aggregate.metric_counts`. The original answer grader
+remains available in `meta.legacy_metrics_by_id` for historical comparisons.
+It does not contribute to the v2 aggregate.
+
+- `citation_id_validity` (also exposed as `citation_precision` for existing
+  clients) measures whether the tags resolve to unique supplied IDs. This
+  says nothing about the truth of the answer.
+- `citation_source_recall` counts only cited expected documents, including
+  version checks when labelled. `citation_chunk_recall` tracks expected chunks.
+  `citation_evidence_precision` and `citation_evidence_recall` compare cited
+  sources with labelled locations, cells, assets or text. Without detailed
+  labels they use the expected chunks or documents.
+- For exact cells, label every gold target with `doc_id`, `document_version`
+  (the indexed content hash), `table_id` and `cell_refs`. A bare sheet address
+  can occur in multiple workbooks. Missing gold identity sets
+  `cell_citation_scorable = 0` and excludes the case from cell and joint
+  averages. Missing identity in the answer earns no credit. Verification-only
+  cells never count as cited result cells.
+- `claim_support_precision` counts deterministically supported cited claims
+  among cited claims. `citation_completeness` uses all assessed statements as
+  its denominator. Both are conservative diagnostic heuristics. Audit a sample
+  of paraphrases, contradictions and compound statements by hand.
+- `correct_refusal` applies only to cases labelled for refusal and
+  `over_refusal` only to answerable cases. `end_to_end_pass` requires all
+  applicable answer, numeric and citation checks. Missing answer labels or
+  unresolved gold targets set `scorable = 0`. Missing answers on labelled
+  cases fail. Retrieval-only runs omit answer metrics.
+
+The small public regression set in `python/test_evidence_scoring.py` runs
+without model files. Keep private holdout labels separate from tuning queries.
+
 Earlier recorded runs in this document used the former retrieval models. Their
 scores and thresholds are historical; a new run is required before making a
 quantitative quality claim about EmbeddingGemma 2 and Jina v3.5. The current production

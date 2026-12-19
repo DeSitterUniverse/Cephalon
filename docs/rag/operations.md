@@ -68,7 +68,7 @@ All controls are booleans, default `true`, have no unit, and accept only
 | `evidence_ledger` | `CEPHALON_EVIDENCE_LEDGER` | Empty disabled ledger; gap round cannot start | No |
 | `coverage_selection` | `CEPHALON_COVERAGE_SELECTION` | Pre-A6 selection and compression | No |
 | `gap_retrieval` | `CEPHALON_GAP_RETRIEVAL` | Thorough stays single retrieval pass | No |
-| `verified_answer_repair` | `CEPHALON_VERIFIED_ANSWER_REPAIR` | Thorough always uses its legacy repair completion | No |
+| `verified_answer_repair` | `CEPHALON_VERIFIED_ANSWER_REPAIR` | Skip repair completions and flag unresolved claims for review | No |
 | n/a | `CEPHALON_TYPED_TABLES` | Typed table rows are not written or routed; table text remains retrievable | Yes when re-enabled |
 | n/a | `CEPHALON_TABLE_EXECUTION` | No typed planning, deterministic execution, or named-document unit scan; hybrid text retrieval remains | No |
 

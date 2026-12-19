@@ -13,10 +13,15 @@ import math
 import re
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, Iterable
 
 from .. import storage
+from ..schemas import SourceChunk
+from .claim_verification import SOURCE_TAG_PATTERN, strip_hidden_reasoning, verify_answer_claims
+from .support import SOURCE_LIKE_PATTERN
+
+METRICS_VERSION = 2
 
 CITATION_PATTERN = re.compile(r"\[\[src:([A-Za-z0-9_-]+)\]\]", re.IGNORECASE)
 NUMBER_PATTERN = re.compile(
@@ -96,13 +101,13 @@ def retrieval_metrics(
     }
 
 
-def answer_metrics(
+def legacy_answer_metrics(
     *,
     item: dict[str, Any],
     answer: str,
     sources: list[dict[str, Any]],
 ) -> dict[str, float]:
-    """Compute deterministic answer, requirement, citation, and numeric scores."""
+    """Reproduce the v1 grader exclusively for historical comparisons."""
 
     clean_answer = str(answer or "").strip()
     answer_lower = clean_answer.casefold()
@@ -177,6 +182,162 @@ def answer_metrics(
     return metrics
 
 
+def _version(source: dict[str, Any]) -> str:
+    provenance = source.get("provenance") or {}
+    return str(source.get("document_version") or provenance.get("document_version")
+               or source.get("content_hash") or provenance.get("content_hash") or "")
+
+
+def _cell_keys(source: dict[str, Any]) -> set[tuple[str, str, str, str]]:
+    """Addresses repeat across files, versions and even two tables on one page."""
+    return {
+        (str(source.get("doc_id") or ""), _version(source), str(source.get("table_id") or ""), str(ref))
+        for ref in source.get("cell_refs") or [] if ref
+    }
+
+
+def _matches_target(source: dict[str, Any], target: dict[str, Any]) -> bool:
+    for key in ("doc_id", "chunk_id", "table_id", "page_number"):
+        if target.get(key) is not None and source.get(key) != target[key]:
+            return False
+    if _version(target) and _version(source) != _version(target):
+        return False
+    if target.get("asset_id") and not any(
+        asset.get("asset_id") == target["asset_id"] for asset in source.get("assets") or []
+    ):
+        return False
+    if target.get("cell_refs") and not _cell_keys(target).intersection(_cell_keys(source)):
+        return False
+    text = _source_text(source).casefold()
+    return all(str(term).casefold() in text for term in target.get("text_contains") or [])
+
+
+def _source_text(source: dict[str, Any]) -> str:
+    if source.get("evidence_text") is not None:
+        return str(source["evidence_text"])
+    return str(source.get("snippet") or source.get("text") or "")
+
+
+def _claim_source(source: dict[str, Any]) -> SourceChunk:
+    """Accept the compact benchmark payload as well as full streamed records."""
+    return SourceChunk.model_validate({
+        "rank": 0, "doc_id": "", "doc_name": "", "score": 0, "chunk_id": "",
+        "snippet": _source_text(source), **source,
+    })
+
+
+def _numeric_match(assertion: dict[str, Any], text: str) -> bool:
+    expected = float(assertion["expected_value"])
+    tolerance = max(0.0, float(assertion.get("tolerance", 0)))
+    unit = str(assertion.get("unit") or "").strip()
+    for match in NUMBER_PATTERN.finditer(text):
+        if unit and not re.match(rf"\s*{re.escape(unit)}(?!\w)", text[match.end():]):
+            continue
+        if abs(float(match.group().replace(",", "")) - expected) <= tolerance:
+            return True
+    return False
+
+
+def answer_metrics(
+    *, item: dict[str, Any], answer: str, sources: list[dict[str, Any]],
+) -> dict[str, float]:
+    """Score v2 using only cited, model-visible evidence and labelled targets.
+
+    Unknown labels are excluded from aggregates. A labelled question with an
+    empty response or missing citations is a failure, not an excluded case.
+    """
+    visible = strip_hidden_reasoning(answer)
+    text = SOURCE_TAG_PATTERN.sub("", visible).strip()
+    folded = text.casefold()
+    refused = any(marker in folded for marker in REFUSAL_MARKERS) or folded.startswith(REFUSAL_PREFIXES)
+    expected_refusal = bool(item.get("expected_refusal"))
+    metrics: dict[str, float] = {}
+    if expected_refusal:
+        metrics["correct_refusal"] = float(refused)
+    else:
+        metrics["over_refusal"] = float(refused)
+    requirements = item.get("requirements") or []
+    accepted = [str(value).strip().casefold() for value in item.get("accepted_answers") or [] if str(value).strip()]
+    assertions = item.get("numeric_assertions") or []
+    if requirements:
+        metrics["requirement_coverage"] = _ratio(
+            sum(_requirement_matches(r, folded) for r in requirements), len(requirements),
+        )
+    if accepted:
+        metrics["accepted_answer_match"] = float(
+            refused if expected_refusal else any(re.search(rf"(?<!\w){re.escape(a)}(?!\w)", folded) for a in accepted)
+        )
+    if assertions:
+        metrics["numeric_accuracy"] = _ratio(sum(_numeric_match(a, text) for a in assertions), len(assertions))
+
+    ids = {match.group(1).upper() for match in SOURCE_TAG_PATTERN.finditer(visible)}
+    malformed = sum(SOURCE_TAG_PATTERN.fullmatch(m.group()) is None for m in SOURCE_LIKE_PATTERN.finditer(visible))
+    counts = Counter(str(s.get("source_id") or "").upper() for s in sources)
+    cited = [
+        s for s in sources
+        if (sid := str(s.get("source_id") or "").upper()) in ids and counts[sid] == 1
+    ]
+    tag_count = len(ids) + malformed
+    if tag_count:
+        metrics["citation_id_validity"] = _ratio(len(cited), tag_count)
+        metrics["citation_precision"] = metrics["citation_id_validity"]  # Historical runner alias.
+        metrics["invalid_citation_rate"] = _ratio(tag_count - len(cited), tag_count)
+
+    gold = item.get("gold_evidence") or []
+    docs = set(item.get("expected_doc_ids") or []) or {g["doc_id"] for g in gold if g.get("doc_id")}
+    chunks = set(item.get("expected_chunk_ids") or [])
+    if docs:
+        versions = {doc: {_version(g) for g in gold if g.get("doc_id") == doc and _version(g)} for doc in docs}
+        hits = {s["doc_id"] for s in cited if s.get("doc_id") in docs
+                and (not versions[s["doc_id"]] or _version(s) in versions[s["doc_id"]])}
+        metrics["citation_source_recall"] = _ratio(len(hits), len(docs))
+    if chunks:
+        metrics["citation_chunk_recall"] = _ratio(len(chunks.intersection(s.get("chunk_id") for s in cited)), len(chunks))
+
+    targets = gold or [{"chunk_id": c} for c in chunks] or [{"doc_id": d} for d in docs]
+    labelled = all(any(t.get(k) for k in ("doc_id", "chunk_id", "table_id", "asset_id", "text_contains")) for t in targets)
+    gold_cells = {key for t in gold for key in _cell_keys(t)}
+    if gold_cells or any(t.get("source_kind") == "cell" for t in gold):
+        scoped = bool(gold_cells) and all(all(key) for key in gold_cells)
+        metrics["cell_citation_scorable"] = float(scoped)
+        labelled = labelled and scoped
+        if scoped:
+            cited_cells = {key for s in cited for key in _cell_keys(s)}
+            matching = gold_cells.intersection(cited_cells)
+            metrics["cell_citation_precision"] = _ratio(len(matching), len(cited_cells))
+            metrics["cell_citation_recall"] = _ratio(len(matching), len(gold_cells))
+    if targets and labelled:
+        metrics["citation_evidence_precision"] = _ratio(
+            sum(any(_matches_target(s, t) for t in targets) for s in cited), tag_count,
+        )
+        metrics["citation_evidence_recall"] = _ratio(
+            sum(any(_matches_target(s, t) for s in cited) for t in targets), len(targets),
+        )
+
+    # Correct source identity is necessary but does not prove that the claim
+    # is supported. A wrong number in a compound claim vetoes the joint pass.
+    if not expected_refusal and (targets or tag_count or sources):
+        claims = verify_answer_claims(visible, [_claim_source(s) for s in cited])["claims"]
+        supported = sum(c["entailment_status"] == "entailed" for c in claims)
+        cited_claims = sum(bool(c["source_ids"]) for c in claims)
+        metrics["claim_support_precision"] = _ratio(supported, cited_claims)
+        metrics["citation_completeness"] = _ratio(supported, len(claims))
+
+    scorable = labelled and bool(expected_refusal or requirements or accepted or assertions)
+    metrics["scorable"] = float(scorable)
+    if scorable:
+        checks = [
+            metrics[name] == 1 for name in (
+                "accepted_answer_match", "requirement_coverage", "numeric_accuracy", "citation_id_validity",
+                "citation_source_recall", "citation_chunk_recall", "citation_evidence_precision",
+                "citation_evidence_recall", "cell_citation_precision", "cell_citation_recall",
+                "claim_support_precision", "citation_completeness",
+            ) if name in metrics
+        ]
+        metrics["end_to_end_pass"] = float(bool(text) and refused == expected_refusal and all(checks))
+    return metrics
+
+
 def run_eval_set(
     conn,
     eval_items: list[dict[str, Any]],
@@ -193,8 +354,9 @@ def run_eval_set(
     run_id = str(uuid.uuid4())
     started = int(time.time())
     answers_by_id = answers_by_id or {}
-    sources_by_id = sources_by_id or retrieved_by_id
+    sources_by_id = sources_by_id if sources_by_id is not None else retrieved_by_id
     rows = []
+    legacy_metrics = {}
     for item in eval_items:
         item_id = str(item["id"])
         metrics = retrieval_metrics(
@@ -204,6 +366,9 @@ def run_eval_set(
             k=k,
         )
         if item_id in answers_by_id:
+            legacy_metrics[item_id] = legacy_answer_metrics(
+                item=item, answer=answers_by_id[item_id], sources=sources_by_id.get(item_id, []),
+            )
             metrics.update(
                 answer_metrics(
                     item=item,
@@ -224,6 +389,7 @@ def run_eval_set(
     metric_names = sorted({name for row in rows for name in row["metrics"]})
     aggregate = {name: _avg(row["metrics"][name] for row in rows if name in row["metrics"]) for name in metric_names}
     aggregate["case_count"] = len(rows)
+    aggregate["metric_counts"] = dict(Counter(name for row in rows for name in row["metrics"]))
     aggregate["domain_breakdown"] = _grouped_metrics(rows, "domain")
     aggregate["category_breakdown"] = _grouped_metrics(rows, "category")
     storage.save_eval_run(
@@ -234,7 +400,7 @@ def run_eval_set(
             "top_k": k,
             "created_at": started,
             "aggregate": aggregate,
-            "meta": run_meta or {},
+            "meta": {**(run_meta or {}), "metrics_version": METRICS_VERSION, "legacy_metrics_by_id": legacy_metrics},
             "results": rows,
         },
     )

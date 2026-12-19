@@ -26,10 +26,10 @@ jobs:
       - name: Install Python runtime
         run: python scripts/setup_python.py
       - name: Run Python tests
-        run: python -m pytest python/test_backend_stabilization.py python/test_rag_observability.py -q
+        run: python -m pytest python -q
       - name: Check formatting
         run: cargo fmt --check
       - name: Check native GPUI Kit shell
-        run: cargo check
+        run: cargo check --locked
       - name: Run native Rust tests
-        run: cargo test
+        run: cargo test --locked

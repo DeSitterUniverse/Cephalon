@@ -473,19 +473,22 @@ async def create_eval_run(request: Request, body: EvalRunRequest):
     app_state = state(request)
     if app_state.startup_error:
         raise HTTPException(status_code=503, detail=app_state.startup_error)
-    if getattr(app_state, "retrieval_error", None) or _retrieval_index_unavailable(app_state):
-        raise HTTPException(status_code=503, detail=getattr(app_state, "retrieval_error", None) or "The embedding index requires reindexing.")
     settings = storage.get_rag_settings(app_state.sqlite).model_copy(update={"top_k": body.top_k, "rerank_top_n": min(body.top_k, 10)})
     retrieved_by_id = {}
     for item in body.evals:
-        if item.id in body.sources:
+        if item.id in body.sources or item.id in body.answers:
             # End-to-end evaluation must grade the evidence actually shown to
             # the generator and user. Re-running retrieval here can select a
             # different candidate set, doubles listwise-reranker cost, and
             # invalidates citation attachment metrics. Retrieval-only callers
             # omit this field and continue through the normal live path below.
-            retrieved_by_id[item.id] = body.sources[item.id]
+            retrieved_by_id[item.id] = body.sources.get(item.id, [])
             continue
+        if getattr(app_state, "retrieval_error", None) or _retrieval_index_unavailable(app_state):
+            raise HTTPException(
+                status_code=503,
+                detail=getattr(app_state, "retrieval_error", None) or "The embedding index requires reindexing.",
+            )
         vector = await retrieval.get_query_embedding(app_state, item.question)
         _context, sources, _meta = await retrieval.retrieve_context(app_state, item.question, vector, settings)
         # Preserve source identifiers and provenance so answer/citation metrics
@@ -498,7 +501,7 @@ async def create_eval_run(request: Request, body: EvalRunRequest):
         retrieved_by_id,
         body.top_k,
         answers_by_id=body.answers,
-        sources_by_id=body.sources or retrieved_by_id,
+        sources_by_id=body.sources,
         run_meta=body.run_meta,
     )
     return run

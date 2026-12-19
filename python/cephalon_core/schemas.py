@@ -189,6 +189,7 @@ class SourceChunk(BaseModel):
     rank: int
     source_id: str | None = None
     doc_id: str
+    document_version: str | None = None
     doc_name: str
     chunk_id: str
     parent_id: str | None = None
@@ -248,6 +249,7 @@ class GoldEvidence(BaseModel):
     id: str
     source_kind: Literal["text", "table", "cell", "asset"] = "text"
     doc_id: str | None = None
+    document_version: str | None = None
     chunk_id: str | None = None
     text_contains: list[str] = Field(default_factory=list)
     page_number: int | None = None

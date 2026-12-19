@@ -535,9 +535,12 @@ def test_all_cell_bearing_operations_reach_exact_gold_citation_scores(payload, e
     source = _sources_for_execution(state.sqlite, execute_plan(state.sqlite, plan), plan)[0]
 
     metrics = evaluation.answer_metrics(
-        item={"gold_evidence": [{"source_kind": "cell", "cell_refs": sorted(expected_refs)}]},
+        item={"gold_evidence": [{
+            "source_kind": "cell", "doc_id": source.doc_id, "document_version": "hash",
+            "table_id": table_id, "cell_refs": sorted(expected_refs),
+        }]},
         answer="Deterministic result. [[src:S1]]",
-        sources=[source.model_dump(mode="json")],
+        sources=[{**source.model_dump(mode="json"), "document_version": "hash"}],
     )
 
     assert set(source.cell_refs) == expected_refs

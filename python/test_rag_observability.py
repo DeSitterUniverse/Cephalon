@@ -51,7 +51,7 @@ def test_answer_metrics_recognize_current_and_legacy_canonical_refusals():
     assert natural["correct_refusal"] == 1.0
     assert natural_first_person["correct_refusal"] == 1.0
     assert natural_first_person["accepted_answer_match"] == 1.0
-    assert partial["correct_refusal"] == 1.0
+    assert "correct_refusal" not in partial
     assert partial["over_refusal"] == 0.0
 
 
@@ -357,13 +357,16 @@ def test_evaluator_scores_only_cells_attached_to_cited_sources():
         "gold_evidence": [{
             "id": "E1",
             "source_kind": "cell",
+            "doc_id": "doc-1",
+            "document_version": "hash-a",
             "table_id": "tbl-a",
             "cell_refs": ["Results!C4", "Results!C5"],
         }],
     }
+    identity = {"doc_id": "doc-1", "document_version": "hash-a", "table_id": "tbl-a"}
     sources = [
-        {"source_id": "S1", "cell_refs": ["Results!C4", "Results!C5"]},
-        {"source_id": "S2", "cell_refs": ["Results!C9"]},
+        {**identity, "source_id": "S1", "cell_refs": ["Results!C4", "Results!C5"]},
+        {**identity, "source_id": "S2", "cell_refs": ["Results!C9"]},
     ]
 
     exact = evaluation.answer_metrics(item=item, answer="20 kg [[src:S1]]", sources=sources)
