@@ -1,6 +1,6 @@
 //! Explicit research scope. A changed or empty selection must never widen a query.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) enum Scope {
@@ -17,7 +17,7 @@ pub(super) struct Research {
     pub(super) selected: BTreeSet<String>,
     pub(super) advanced: bool,
     pub(super) private: bool,
-    memory: Option<bool>,
+    pub(super) memory: Option<bool>,
     pub(super) keyword: KeywordSearch,
 }
 
@@ -36,7 +36,74 @@ impl Document {
     }
 }
 
+/// Rebuild once per library update. Rendering a chat token should not walk all
+/// documents or allocate a complete vector of IDs to decide whether Send works.
+#[derive(Debug, Default)]
+pub(super) struct DocumentIndex {
+    current: HashSet<String>,
+    pub(super) stale: usize,
+    pub(super) collections: BTreeMap<String, Collection>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Collection {
+    pub(super) current: usize,
+    total: usize,
+}
+
+impl WorkspaceData {
+    pub(super) fn index(&self) -> &DocumentIndex {
+        self.document_index.get_or_init(|| {
+            let mut index = DocumentIndex::default();
+            for document in &self.documents {
+                let current = document.current();
+                if current {
+                    index.current.insert(document.id.clone());
+                }
+                if document.stale_embedding {
+                    index.stale += 1;
+                }
+                for tag in &document.tags {
+                    let collection = index.collections.entry(tag.clone()).or_default();
+                    collection.total += 1;
+                    collection.current += usize::from(current);
+                }
+            }
+            index
+        })
+    }
+}
+
+impl DocumentIndex {
+    pub(super) fn current_count(&self) -> usize {
+        self.current.len()
+    }
+}
+
 impl Research {
+    pub(super) fn scope_count(&self, data: &WorkspaceData) -> Result<Option<usize>, &'static str> {
+        let count = match &self.scope {
+            Scope::Library | Scope::Chat => return Ok(None),
+            Scope::Selected => {
+                if self
+                    .selected
+                    .iter()
+                    .any(|id| !data.index().current.contains(id))
+                {
+                    return Err(
+                        "A selected document is missing or stale. Update the selection or reindex.",
+                    );
+                }
+                self.selected.len()
+            }
+            Scope::Collection(tag) => data.index().collections.get(tag).map_or(0, |c| c.current),
+        };
+        if count == 0 {
+            return Err("Choose at least one indexed document.");
+        }
+        Ok(Some(count))
+    }
+
     pub(super) fn uses_memory(&self, settings: &RagSettings) -> bool {
         !self.private
             && self.scope == Scope::Library
@@ -61,30 +128,20 @@ impl Research {
 
     pub(super) fn document_ids(
         &self,
-        documents: &[Document],
+        data: &WorkspaceData,
     ) -> Result<Option<Vec<String>>, &'static str> {
-        let ids: Vec<_> = match &self.scope {
-            Scope::Library | Scope::Chat => return Ok(None),
-            Scope::Selected => documents
-                .iter()
-                .filter(|doc| self.selected.contains(&doc.id) && doc.current())
-                .map(|doc| doc.id.clone())
-                .collect(),
-            Scope::Collection(tag) => documents
-                .iter()
-                .filter(|doc| doc.tags.contains(tag) && doc.current())
-                .map(|doc| doc.id.clone())
-                .collect(),
-        };
-        if ids.is_empty() {
-            return Err("Choose at least one indexed document.");
-        }
-        if self.scope == Scope::Selected && ids.len() != self.selected.len() {
-            return Err(
-                "A selected document is missing or stale. Update the selection or reindex.",
-            );
-        }
-        Ok(Some(ids))
+        self.scope_count(data)?;
+        Ok(match &self.scope {
+            Scope::Chat | Scope::Library => None,
+            Scope::Selected => Some(self.selected.iter().cloned().collect()),
+            Scope::Collection(tag) => Some(
+                data.documents
+                    .iter()
+                    .filter(|d| d.current() && d.tags.contains(tag))
+                    .map(|d| d.id.clone())
+                    .collect(),
+            ),
+        })
     }
 }
 
@@ -200,18 +257,9 @@ impl NativeApp {
             controls = controls.child(advanced);
         }
         if let Scope::Collection(tag) = &research.scope {
-            let total = self
-                .data
-                .documents
-                .iter()
-                .filter(|doc| doc.tags.contains(tag))
-                .count();
-            let ready = self
-                .data
-                .documents
-                .iter()
-                .filter(|doc| doc.tags.contains(tag) && doc.current())
-                .count();
+            let collection = self.data.index().collections.get(tag);
+            let total = collection.map_or(0, |c| c.total);
+            let ready = collection.map_or(0, |c| c.current);
             controls = controls.child(div().text_size(px(12.)).text_color(muted()).child(format!(
                 "{} of {} documents available in #{tag}",
                 ready, total
@@ -363,23 +411,26 @@ mod tests {
     #[test]
     fn removing_the_last_selected_document_never_silently_broadens_scope() {
         let mut research = Research::default();
-        let mut docs = vec![Document {
+        let mut data = WorkspaceData::default();
+        data.documents = vec![Document {
             id: "a".into(),
             status: "ready".into(),
             chunks: 1,
             tags: vec!["methods".into()],
             ..Default::default()
         }];
-        assert_eq!(research.document_ids(&docs), Ok(None));
+        assert_eq!(research.document_ids(&data), Ok(None));
         research.toggle("a".into());
-        assert_eq!(research.document_ids(&docs), Ok(Some(vec!["a".into()])));
-        docs[0].stale_embedding = true;
-        assert!(research.document_ids(&docs).is_err());
+        assert_eq!(research.document_ids(&data), Ok(Some(vec!["a".into()])));
+        data.documents[0].stale_embedding = true;
+        data.document_index.take();
+        assert!(research.document_ids(&data).is_err());
         research.toggle("a".into());
-        assert!(research.document_ids(&docs).is_err());
+        assert!(research.document_ids(&data).is_err());
         research.scope = Scope::Collection("methods".into());
-        assert!(research.document_ids(&docs).is_err());
-        docs[0].stale_embedding = false;
-        assert_eq!(research.document_ids(&docs), Ok(Some(vec!["a".into()])));
+        assert!(research.document_ids(&data).is_err());
+        data.documents[0].stale_embedding = false;
+        data.document_index.take();
+        assert_eq!(research.document_ids(&data), Ok(Some(vec!["a".into()])));
     }
 }

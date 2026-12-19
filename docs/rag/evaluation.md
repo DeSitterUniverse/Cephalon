@@ -22,6 +22,9 @@ It does not contribute to the v2 aggregate.
   `cell_citation_scorable = 0` and excludes the case from cell and joint
   averages. Missing identity in the answer earns no credit. Verification-only
   cells never count as cited result cells.
+- `citation_support_precision` counts cited IDs whose excerpts support all
+  their attached claims. An irrelevant second citation cannot inherit support
+  from a correct first one. Unused or malformed tags count against precision.
 - `claim_support_precision` counts deterministically supported cited claims
   among cited claims. `citation_completeness` uses all assessed statements as
   its denominator. Both are conservative diagnostic heuristics. Audit a sample

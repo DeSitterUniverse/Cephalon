@@ -42,7 +42,7 @@ class _Response:
 def _install_chat_server(monkeypatch, *, draft="Unsupported hypothesis. [[src:S1]]"):
     calls = []
 
-    def completion(_app, messages, settings, *, stream, response_format=None):
+    def completion(_app, messages, settings, *, stream, response_format=None, cancellation=None):
         calls.append((messages, settings.max_tokens))
         if stream:
             return _Response()

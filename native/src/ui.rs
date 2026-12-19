@@ -119,7 +119,8 @@ enum InputTarget {
     ContextTokens,
     EvalQuestion,
     EvalDocument,
-    Rename,
+    RenameChat,
+    RenameDocument,
     Tag,
     RagTopK,
     RagRerankTopN,
@@ -159,7 +160,8 @@ impl InputEntities {
             (InputTarget::ContextTokens, "Context tokens"),
             (InputTarget::EvalQuestion, "Evaluation question"),
             (InputTarget::EvalDocument, "Expected document id"),
-            (InputTarget::Rename, "Rename"),
+            (InputTarget::RenameChat, "Chat title"),
+            (InputTarget::RenameDocument, "Document name"),
             (InputTarget::Tag, "Add a tag"),
             (InputTarget::RagTopK, "Top K"),
             (InputTarget::RagRerankTopN, "Rerank top N"),
@@ -347,6 +349,7 @@ enum ConfirmationAction {
 
 #[derive(Debug, Default)]
 struct WorkspaceData {
+    document_index: std::cell::OnceCell<research::DocumentIndex>,
     health: Option<HealthResponse>,
     models: ModelsResponse,
     documents: Vec<Document>,
@@ -425,10 +428,6 @@ struct Snapshot {
     settings: Option<RagSettings>,
     server: Option<LlamaServerSettings>,
     retrieval: Option<FixedRetrievalStatus>,
-    index_health: Option<IndexHealth>,
-    traces: Vec<RetrievalTraceSummary>,
-    eval_runs: Vec<crate::api::EvalRun>,
-    reindex_progress: Option<ReindexProgress>,
     conversation: Option<Conversation>,
 }
 
@@ -749,7 +748,7 @@ impl NativeApp {
                     if generation == this.documents_refresh_generation {
                         if let Ok((documents, selected)) = result {
                             this.data.documents = documents;
-                            this.rows.invalidate();
+                            this.invalidate_document_views();
                             if let Some(selected) = selected {
                                 if let Some(document) = this
                                     .data
@@ -1007,13 +1006,8 @@ impl NativeApp {
         self.data.health = Some(snapshot.health);
         self.data.models = snapshot.models;
         self.model_status = model_status_from_data(&self.data.models, self.data.health.as_ref());
-        self.event_status = if self.data.models.active_model.is_some() {
-            EventStatus::Connected
-        } else {
-            EventStatus::Connecting
-        };
         self.data.documents = snapshot.documents;
-        self.rows.invalidate();
+        self.invalidate_document_views();
         self.refresh_jobs(cx);
         self.data.conversations = snapshot.conversations;
         self.data.settings = snapshot.settings;
@@ -1022,10 +1016,6 @@ impl NativeApp {
         }
         self.data.server = snapshot.server;
         self.data.retrieval = snapshot.retrieval;
-        self.data.index_health = snapshot.index_health;
-        self.data.traces = snapshot.traces;
-        self.data.eval_runs = snapshot.eval_runs;
-        self.data.reindex_progress = snapshot.reindex_progress;
         self.data.conversation = snapshot.conversation;
         if let Some(server) = self.data.server.clone() {
             self.set_unfocused_input_text(InputTarget::ServerUrl, server.server_url, cx);
@@ -1057,6 +1047,7 @@ impl NativeApp {
                 .iter()
                 .map(ChatMessage::from)
                 .collect();
+            self.set_unfocused_input_text(InputTarget::RenameChat, conversation.title.clone(), cx);
         } else if self.selected_conversation.is_some() {
             self.load_selected_conversation(cx);
         }
@@ -1102,6 +1093,11 @@ impl NativeApp {
                                 .iter()
                                 .map(ChatMessage::from)
                                 .collect();
+                            this.set_unfocused_input_text(
+                                InputTarget::RenameChat,
+                                conversation.title.clone(),
+                                cx,
+                            );
                             this.data.conversation = Some(conversation);
                             this.chat_scroll.remeasure();
                         }
@@ -1264,7 +1260,7 @@ impl NativeApp {
             .find(|conversation| conversation.id == id)
             .map(|conversation| conversation.title.clone())
             .unwrap_or_default();
-        self.set_input_text(InputTarget::Rename, title, cx);
+        self.set_input_text(InputTarget::RenameChat, title, cx);
         self.load_selected_conversation(cx);
         cx.notify();
     }
@@ -1277,7 +1273,7 @@ impl NativeApp {
             .find(|document| document.id == id)
             .map(|document| document.name.clone())
             .unwrap_or_default();
-        self.set_input_text(InputTarget::Rename, name, cx);
+        self.set_input_text(InputTarget::RenameDocument, name, cx);
         self.selected_document = Some(id.clone());
         self.choose_panel(Panel::Document, cx);
         let api = self.api.clone();
@@ -1293,7 +1289,7 @@ impl NativeApp {
                             .find(|item| item.id == full.id)
                         {
                             *row = full;
-                            app.rows.invalidate();
+                            app.invalidate_document_views();
                             cx.notify();
                         }
                     }
@@ -1347,7 +1343,10 @@ impl NativeApp {
             self.left_open = false;
         }
         match panel {
-            Panel::Settings => self.refresh_retrieval_status(cx),
+            Panel::Settings => {
+                self.refresh_retrieval_status(cx);
+                self.refresh_reindex_progress(cx);
+            }
             Panel::Imports => self.refresh_jobs(cx),
             Panel::Reviews => self.refresh_reviews(cx),
             Panel::Health => {
@@ -1383,7 +1382,7 @@ impl NativeApp {
         let Some(model) = self.data.models.active_model.clone() else {
             return;
         };
-        let Ok(document_ids) = self.research.document_ids(&self.data.documents) else {
+        let Ok(document_ids) = self.research.document_ids(&self.data) else {
             return;
         };
         let prompt = turn.prompt.clone();
@@ -1392,13 +1391,15 @@ impl NativeApp {
         let regenerate = regenerate_message_id.is_some();
         // A history read started before Send cannot replace this turn.
         self.conversation_request_generation = self.conversation_request_generation.wrapping_add(1);
-        turn.remember_selection(self.selected_answer_id.clone());
+        turn.remember_position(self.selected_answer_id.clone(), &self.chat_scroll);
         self.pending_turn = Some(turn);
         self.selected_answer_id = None;
         self.evidence = Default::default();
         self.query_generation = self.query_generation.wrapping_add(1);
         let request_generation = self.query_generation;
-        self.chat_scroll.set_follow_mode(gpui_kit::FollowMode::Tail);
+        if !regenerate || self.chat_scroll.is_following_tail() {
+            self.chat_scroll.set_follow_mode(gpui_kit::FollowMode::Tail);
+        }
         let assistant_id = format!("draft-{request_generation}");
         if !regenerate {
             self.messages.push(ChatMessage {
@@ -2092,7 +2093,10 @@ impl NativeApp {
         };
         match name.as_str() {
             "evidence_required" => settings.evidence_required = !settings.evidence_required,
-            "conversation_memory" => settings.conversation_memory = !settings.conversation_memory,
+            "conversation_memory" => {
+                self.research.memory = None;
+                settings.conversation_memory = !settings.conversation_memory;
+            }
             "trace_persistence" => settings.trace_persistence = !settings.trace_persistence,
             "hierarchical_context" => {
                 settings.hierarchical_context = !settings.hierarchical_context
@@ -2177,7 +2181,10 @@ impl NativeApp {
         let Some(id) = self.selected_document.clone() else {
             return;
         };
-        let name = self.input_text(InputTarget::Rename, cx).trim().to_string();
+        let name = self
+            .input_text(InputTarget::RenameDocument, cx)
+            .trim()
+            .to_string();
         if name.is_empty() {
             return;
         }
@@ -2187,7 +2194,7 @@ impl NativeApp {
                 let result = smol::unblock(move || api.rename_document(&id, &name)).await;
                 let _ = this.update(cx, |this, cx| match result {
                     Ok(document) => {
-                        this.set_input_text(InputTarget::Rename, document.name.clone(), cx);
+                        this.set_input_text(InputTarget::RenameDocument, document.name.clone(), cx);
                         this.notify("Document renamed.", green(), cx);
                         this.refresh_documents(cx);
                     }
@@ -2202,7 +2209,10 @@ impl NativeApp {
         let Some(id) = self.selected_conversation.clone() else {
             return;
         };
-        let title = self.input_text(InputTarget::Rename, cx).trim().to_string();
+        let title = self
+            .input_text(InputTarget::RenameChat, cx)
+            .trim()
+            .to_string();
         if title.is_empty() {
             return;
         }
@@ -2212,7 +2222,11 @@ impl NativeApp {
                 let result = smol::unblock(move || api.rename_conversation(&id, &title)).await;
                 let _ = this.update(cx, |this, cx| match result {
                     Ok(conversation) => {
-                        this.set_input_text(InputTarget::Rename, conversation.title.clone(), cx);
+                        this.set_input_text(
+                            InputTarget::RenameChat,
+                            conversation.title.clone(),
+                            cx,
+                        );
                         this.data.conversation = Some(conversation);
                         this.notify("Chat renamed.", green(), cx);
                         this.refresh_conversations(cx);
@@ -2758,11 +2772,6 @@ fn load_snapshot(
         .retrieval_stack
         .clone()
         .or_else(|| api.fixed_retrieval_status().ok());
-    let reindex_progress = api.reindex_progress().ok();
-    let index_health = api.index_health().ok();
-    // Load secondary diagnostics only when the reader opens that panel.
-    let traces = Vec::new();
-    let eval_runs = Vec::new();
     let selected = selected_conversation
         .and_then(|id| api.conversation(id).ok())
         .or_else(|| {
@@ -2778,10 +2787,6 @@ fn load_snapshot(
         settings,
         server,
         retrieval,
-        reindex_progress,
-        index_health,
-        traces,
-        eval_runs,
         conversation: selected,
     })
 }

@@ -21,7 +21,10 @@ from typing import Any
 
 from ..schemas import RagSettings, SourceChunk
 from . import retrieval
-from .evidence_ledger import build_evidence_ledger, document_identity_matches, is_qualifying_evidence
+from .evidence_ledger import (
+    SUFFICIENT_TERM_COVERAGE, build_evidence_ledger, document_identity_matches,
+    evidence_need_coverage, is_qualifying_evidence,
+)
 from .prompt_budget import estimate_tokens
 
 
@@ -169,7 +172,11 @@ async def retrieve_with_gap_control(
             matching_gaps = [gap for gap in named_gaps if document_identity_matches(gap, candidate)]
             # A targeted named-paper round must not spend its bounded slots on
             # an unrelated document or a bibliography-only fragment.
-            if not matching_gaps or not is_qualifying_evidence(evidence):
+            if not any(
+                evidence_need_coverage(gap, evidence) >= SUFFICIENT_TERM_COVERAGE
+                if gap.get("fact_query") or gap.get("requested_unit") else is_qualifying_evidence(evidence)
+                for gap in matching_gaps
+            ):
                 continue
         while f"S{next_id}" in used_ids:
             next_id += 1
@@ -253,9 +260,10 @@ def _build_gap_query(prompt: str, gaps: list[dict[str, Any]]) -> str:
         for need in gap.get("missing_needs") or gap.get("evidence_need", []):
             if str(need) not in needs:
                 needs.append(str(need))
-        if title:
+        if title and not gap.get("fact_query"):
             continue
-        for term in re.findall(r"[\wµμ]+", str(gap.get("text", "")).lower(), flags=re.UNICODE):
+        lookup = gap.get("fact_query") or gap.get("text", "")
+        for term in re.findall(r"[\wµμ]+", str(lookup).lower(), flags=re.UNICODE):
             if len(term) >= 3 and term not in GAP_STOPWORDS and term not in material:
                 material.append(term)
     # Evidence hints make a single-question retry distinct from the initial

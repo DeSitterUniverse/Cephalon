@@ -48,6 +48,11 @@ impl LibraryRows {
 }
 
 impl NativeApp {
+    pub(super) fn invalidate_document_views(&mut self) {
+        self.rows.invalidate();
+        self.data.document_index.take();
+    }
+
     fn document_row(&self, row: usize, cx: &mut Context<Self>) -> gpui_kit::Div {
         let Some(doc) = self
             .rows
@@ -164,6 +169,42 @@ impl NativeApp {
         let view = cx.entity();
         let selected = self.research.selected.len();
         let active = self.imports.active_count();
+        let mut collections = div().flex().flex_wrap().gap_1();
+        for (i, (tag, summary)) in self
+            .data
+            .index()
+            .collections
+            .iter()
+            .filter(|(tag, _)| {
+                !has_query
+                    || tag.to_lowercase().contains(
+                        self.rows
+                            .search
+                            .trim()
+                            .trim_start_matches('#')
+                            .to_lowercase()
+                            .as_str(),
+                    )
+            })
+            .take(3)
+            .enumerate()
+        {
+            let scope = Scope::Collection(tag.clone());
+            let active = self.research.scope == scope;
+            collections = collections.child(
+                Button::new(format!("collection-{i}"))
+                    .label(format!("#{} · {}", clamp_text(tag, 12), summary.current))
+                    .tooltip(format!("Search the {tag} collection"))
+                    .compact()
+                    .aria_selected(active)
+                    .with_variant(if active {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| app.set_scope(scope.clone(), cx))),
+            );
+        }
         let list = if count == 0 {
             let message = if self.data.documents.is_empty() {
                 "Drop files here, or import a document or folder."
@@ -220,6 +261,9 @@ impl NativeApp {
                     ),
             )
             .child(Input::new(&self.inputs.get(InputTarget::Search)).id("library-search"))
+            .when(!self.data.index().collections.is_empty(), |library| {
+                library.child(collections)
+            })
             .when(has_query, |panel| {
                 panel.child(
                     Button::new("search-contents")

@@ -135,12 +135,21 @@ class VisibleAnswerFilter:
                 self._in_thinking = True
                 continue
 
-            # Hold a possible partial opening tag until the next delta. A
-            # normal answer ending in "I think" does not begin with '<'.
-            keep = len(self._OPEN_TAG) - 1
-            if len(self._buffer) > keep:
-                emitted.append(self._buffer[:-keep] if keep else self._buffer)
-                self._buffer = self._buffer[-keep:] if keep else ""
+            # Keep a possible opening tag, including a split attribute list.
+            # Once a tag starts with attributes we already know its body must
+            # be hidden, so do not buffer arbitrary amounts of model output.
+            start = self._buffer.rfind("<")
+            suffix = self._buffer[start:] if start >= 0 else ""
+            if re.match(r"<think\b", suffix, re.I) and len(suffix) > 6:
+                emitted.append(self._buffer[:start])
+                self._buffer = ""
+                self._in_thinking = True
+            elif suffix and self._OPEN_TAG.startswith(suffix.casefold()):
+                emitted.append(self._buffer[:start])
+                self._buffer = suffix
+            else:
+                emitted.append(self._buffer)
+                self._buffer = ""
             break
         return self._citations.feed("".join(emitted))
 
@@ -181,7 +190,7 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         known_sources = [source_by_id[source_id] for source_id in cited_ids if source_id in source_by_id]
         unknown_ids = [source_id for source_id in cited_ids if source_id not in source_by_id]
         evidence_by_source = {
-            source.source_id or "unknown": (
+            source.source_id.upper(): (
                 source.evidence_text if source.evidence_text is not None else source.snippet or ""
             )
             for source in known_sources
@@ -194,6 +203,7 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         combined_evidence = "\n".join(evidence_by_source.values())
         numeric = _verify_numbers(claim_text, combined_evidence, known_sources)
         negation_conflict = _negation_conflict(claim_text, evidence_by_source)
+        scalar_lookup = _is_scalar_lookup(claim_text) and numeric["status"] == "entailed"
 
         if not cited_ids:
             entailment = "citation_missing"
@@ -213,6 +223,9 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         elif numeric["status"] in {"unsupported", "missing_cell", "ambiguous_operation"}:
             entailment = "unsupported"
             reason = numeric["reason"]
+        elif scalar_lookup:
+            entailment = "entailed"
+            reason = "The stated value and unit match the cited evidence."
         elif best_coverage >= ENTAILED_TERM_COVERAGE:
             entailment = "entailed"
             reason = "The cited evidence contains most material terms and passes deterministic checks."
@@ -223,10 +236,35 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
             entailment = "unsupported"
             reason = "The cited evidence does not contain enough material support."
 
+        source_support = {}
+        for source in known_sources:
+            sid = source.source_id.upper()
+            status = claim_support_label(entailment)
+            if len(known_sources) > 1 and status != "unsupported":
+                # The best matching passage cannot vouch for another tag.
+                # Recheck numbers locally, even when the terms are identical.
+                local = _verify_numbers(claim_text, evidence_by_source[sid], [source])
+                numerical_support = local["status"] in {"entailed", "not_applicable"}
+                if numeric["status"] == "entailed" and not numerical_support:
+                    # An operand can establish a joint result without stating
+                    # it alone. Confirm the proof actually needs this excerpt.
+                    rest = [s for s in known_sources if s.source_id.upper() != sid]
+                    remaining = "\n".join(evidence_by_source[s.source_id.upper()] for s in rest)
+                    numerical_support = _verify_numbers(claim_text, remaining, rest)["status"] != "entailed"
+                if not numerical_support:
+                    status = "unsupported"
+                elif not scalar_lookup:
+                    if coverage_by_source[sid] < PARTIAL_TERM_COVERAGE:
+                        status = "unsupported"
+                    elif coverage_by_source[sid] < ENTAILED_TERM_COVERAGE:
+                        status = "weak"
+            source_support[sid] = status
+        source_support.update({sid: "unsupported" for sid in unknown_ids})
         claims.append({
             "claim_id": f"C{len(claims) + 1}",
             "text": claim_text,
             "source_ids": cited_ids,
+            "source_support": source_support,
             "span_ids": [
                 span["id"] for source in known_sources
                 for span in source.provenance.get("evidence_spans", []) if span.get("id")
@@ -245,6 +283,12 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
     summary["truncated"] = truncated
     summary["hidden_reasoning_removed"] = visible_answer != str(answer_text or "")
     return summary
+
+
+def _is_scalar_lookup(claim: str) -> bool:
+    """Only the bare scalar or the exact deterministic lookup wrapper qualifies."""
+    value = claim.removeprefix("The named document reports ").strip(" *\t.")
+    return bool(NUMBER_RE.fullmatch(value))
 
 
 def _summary(claims: list[dict[str, Any]]) -> dict[str, Any]:
@@ -280,6 +324,7 @@ def _verify_numbers(claim: str, evidence: str, sources: list[SourceChunk] | None
     checks: list[dict[str, Any]] = []
     contradicted = False
     unsupported = False
+    unit_mismatch = False
     for claim_value in claim_values:
         direct = next((value for value in evidence_values if _compatible_units(claim_value.unit, value.unit) and _close(claim_value.value, value.value)), None)
         if direct:
@@ -305,12 +350,17 @@ def _verify_numbers(claim: str, evidence: str, sources: list[SourceChunk] | None
                 "method": "recomputed_or_direct_mismatch",
                 "evidence_values": [value.raw for value in comparable[:8]],
             })
+        elif any(_close(claim_value.value, value.value) for value in evidence_values):
+            unit_mismatch = True
+            checks.append({"claim_value": claim_value.raw, "status": "unit_mismatch", "method": "incompatible_unit"})
         else:
             unsupported = True
             checks.append({"claim_value": claim_value.raw, "status": "unsupported", "method": "no_comparable_evidence"})
     if _direction_conflict(claim, evidence, evidence_values):
         contradicted = True
         checks.append({"status": "contradicted", "method": "direction_mismatch"})
+    if unit_mismatch:
+        return {"status": "unit_mismatch", "reason": "The cited scalar has an incompatible unit.", "checks": checks}
     if contradicted:
         return {"status": "contradicted", "reason": "A numerical claim does not match cited values or deterministic recomputation.", "checks": checks}
     if unsupported:
@@ -594,14 +644,16 @@ def _numeric_values(text: str) -> list[NumericValue]:
 
 def _normalize_unit(unit: str) -> str:
     raw = unit.strip().replace("μ", "µ")
-    # One-letter scientific units are case-sensitive: M, m, K and k cannot be
-    # folded without turning a correct scalar into false supporting evidence.
-    if len(raw) == 1 and raw.isalpha():
-        return raw
+    # Spellings may be folded. SI symbols and prefixes must retain their
+    # exact case, including mV vs MV, µA vs µa, and mHz vs MHz.
     lowered = raw.lower()
     if lowered in {"and", "or", "for", "of", "to", "in", "by", "was", "were", "is", "are", "from"}:
         return ""
-    return UNIT_ALIASES.get(lowered, lowered)
+    if lowered in {"joule", "joules"}:
+        return "J"
+    if lowered in {"watt", "watts"}:
+        return "W"
+    return UNIT_ALIASES.get(lowered, raw)
 
 
 def _compatible_units(left: str, right: str) -> bool:
@@ -674,7 +726,7 @@ def _cited_source_ids(text: str) -> list[str]:
 
 def _terms(text: str) -> set[str]:
     return {
-        _term_root(term) for term in re.findall(r"[\w.-]+", text.lower(), flags=re.UNICODE)
+        _term_root(term) for term in re.findall(r"[\w]+(?:[.-][\w]+)*", text.lower(), flags=re.UNICODE)
         if len(term) >= 3 and term not in CLAIM_STOPWORDS
     }
 

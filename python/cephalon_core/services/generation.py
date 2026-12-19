@@ -10,7 +10,7 @@ from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from .inference_http import urlopen
+from .inference_http import open_completion
 
 from ..schemas import Message, RagSettings, SourceChunk
 from . import evidence_packing, models, prompt_budget, support
@@ -100,6 +100,7 @@ def _server_completion(
     *,
     stream: bool,
     response_format: dict[str, Any] | None = None,
+    cancellation: "CompletionCancellation | None" = None,
 ) -> Any:
     server = models.approved_server(app_state)
     request_payload: dict[str, Any] = {
@@ -122,9 +123,10 @@ def _server_completion(
         method="POST",
     )
     try:
-        return urlopen(request, timeout=300)
+        return open_completion(request, cancellation)
     except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        with exc:
+            detail = exc.read(500).decode("utf-8", errors="replace")
         message = f"llama.cpp server returned HTTP {exc.code}: {detail}"
         models.mark_model_error(app_state, message, disconnect=exc.code in {502, 503, 504})
         raise RuntimeError(message) from exc
@@ -133,6 +135,8 @@ def _server_completion(
         models.mark_model_error(app_state, message, disconnect=True)
         raise RuntimeError(message) from exc
     except OSError as exc:
+        if cancellation and cancellation.is_cancelled():
+            raise RuntimeError("Generation cancelled.") from exc
         message = f"Could not reach llama.cpp server at {server.server_url}: {exc}"
         models.mark_model_error(app_state, message, disconnect=True)
         raise RuntimeError(message) from exc
@@ -177,6 +181,13 @@ class CompletionCancellation:
         with self._lock:
             response = self._response
             self._response = None
+        connection_socket = getattr(response, "sock", None)
+        if connection_socket is not None:
+            try:
+                connection_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return
         # HTTPResponse.close() can wait for a blocked buffered read. Shutting
         # down its socket wakes that read; the generator then closes it itself.
         raw = getattr(getattr(response, "fp", None), "raw", None)
@@ -202,7 +213,7 @@ def _stream_server_completion(
     app_state, messages: list[dict[str, str]], settings: RagSettings,
     cancellation: CompletionCancellation | None = None,
 ) -> Iterator[str]:
-    with _server_completion(app_state, messages, settings, stream=True) as response:
+    with _server_completion(app_state, messages, settings, stream=True, cancellation=cancellation) as response:
         if cancellation is not None:
             cancellation.bind(response)
         try:
@@ -380,7 +391,9 @@ def _draft_answer(
             return ""
         record = _track_request(query_meta, "draft", request, context)
         record["queue_ms"] = round((time.perf_counter() - started) * 1000, 2)
-        with _server_completion(app_state, request.messages, draft_settings, stream=False) as response:
+        with _server_completion(
+            app_state, request.messages, draft_settings, stream=False, cancellation=cancellation,
+        ) as response:
             result = _read_json_response(response, cancellation)
     record["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
     return _response_content(result)
@@ -462,6 +475,7 @@ def validate_draft_claims(
                 validation_settings,
                 stream=False,
                 response_format=CLAIM_AUDIT_RESPONSE_FORMAT,
+                cancellation=cancellation,
             ) as response:
                 response_payload = _read_json_response(response, cancellation)
         record["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
@@ -602,7 +616,7 @@ def _compact_audit_for_repair(audit: dict[str, Any]) -> str:
     for claim in audit.get("claims", []):
         if len(compact_claims) >= MAX_CONSTRAINED_AUDIT_CLAIMS:
             break
-        if not isinstance(claim, dict) or claim.get("entailment_status") == "entailed":
+        if not isinstance(claim, dict) or not _claim_needs_repair(claim):
             continue
         numeric = claim.get("numeric_verification") or {}
         text = str(claim.get("text") or claim.get("claim") or "")
@@ -611,6 +625,7 @@ def _compact_audit_for_repair(audit: dict[str, Any]) -> str:
             "claim_id": claim.get("claim_id"),
             "claim": text if len(text) <= MAX_REPAIR_AUDIT_CLAIM_CHARS else None,
             "source_ids": [str(source_id) for source_id in (claim.get("source_ids") or [])[:8]],
+            "source_support": dict(list((claim.get("source_support") or {}).items())[:8]),
             "status": str(claim.get("entailment_status") or claim.get("status") or "unsupported"),
             "numeric_status": str(numeric.get("status") or "not_applicable"),
             "reason": reason if len(reason) <= MAX_REPAIR_AUDIT_REASON_CHARS else None,
@@ -622,12 +637,14 @@ def _compact_audit_for_repair(audit: dict[str, Any]) -> str:
     )
 
 
+def _claim_needs_repair(claim: dict[str, Any]) -> bool:
+    return claim.get("entailment_status") != "entailed" or "unsupported" in (claim.get("source_support") or {}).values()
+
+
 def _audit_needs_repair(draft: str, audit: dict[str, Any]) -> bool:
     """Return whether Thorough mode may spend its single repair completion."""
 
-    return not draft.strip() or any(
-        claim["entailment_status"] != "entailed" for claim in audit.get("claims", [])
-    )
+    return not draft.strip() or any(_claim_needs_repair(claim) for claim in audit.get("claims", []))
 
 
 def stream_response_events(

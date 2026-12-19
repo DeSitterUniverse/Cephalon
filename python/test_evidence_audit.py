@@ -79,7 +79,7 @@ def test_claims_are_sent_to_validator_with_stable_ids(monkeypatch):
             content = json.dumps({"claims": [verdict(1)], "overall": "entailed"})
             return json.dumps({"choices": [{"message": {"content": content}}]}).encode()
 
-    def complete(_state, messages, _settings, *, stream, response_format):
+    def complete(_state, messages, _settings, *, stream, response_format, cancellation=None):
         captured.update(messages=messages, schema=response_format["json_schema"]["schema"])
         return Response()
 

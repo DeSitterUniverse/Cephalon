@@ -62,15 +62,8 @@ pub(super) struct Capabilities {
 impl WorkspaceData {
     pub(super) fn capabilities(&self) -> Capabilities {
         let stack = self.retrieval.as_ref();
-        let mut current = 0;
-        let mut stale = 0;
-        for document in &self.documents {
-            if document.stale_embedding {
-                stale += 1;
-            } else if document.status == "ready" && document.chunks > 0 {
-                current += 1;
-            }
-        }
+        let current = self.index().current_count();
+        let stale = self.index().stale;
         Capabilities {
             reindex_required: stack.is_some_and(|s| s.reindex_required),
             embedding: RuntimeState::of(stack.and_then(|s| s.embedder.as_ref())),
@@ -152,7 +145,7 @@ impl NativeApp {
                 .is_some_and(|s| s.evidence_required)
                 .then_some("Choose a document scope when evidence is required.");
         }
-        if let Err(reason) = self.research.document_ids(&self.data.documents) {
+        if let Err(reason) = self.research.scope_count(&self.data) {
             return Some(reason);
         }
         let retrieval = self.data.capabilities();
@@ -271,6 +264,7 @@ mod tests {
             ..Default::default()
         };
         data.documents.push(document.clone());
+        data.document_index.take();
         assert!(!data.capabilities().ready());
         data.retrieval
             .as_mut()
@@ -284,9 +278,11 @@ mod tests {
             .status = "running".into();
         document.stale_embedding = true;
         data.documents.push(document);
+        data.document_index.take();
         assert!(data.capabilities().ready());
         assert_eq!(data.capabilities().retrieval_label(), "Without reranking");
         data.documents.remove(0);
+        data.document_index.take();
         assert_eq!(data.capabilities().retrieval_label(), "Reindex required");
         assert!(!data.capabilities().ready());
     }

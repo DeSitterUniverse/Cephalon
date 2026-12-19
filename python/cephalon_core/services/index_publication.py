@@ -101,7 +101,7 @@ class Publication:
 
     def publish(self, conn, *, chunks: int, summaries: int) -> None:
         """Switch the pointer within the caller's open SQLite transaction."""
-        for table, expected in (("chunks", chunks), ("chunks_fts", chunks), ("summary_nodes", summaries)):
+        for table, expected in (("chunks", chunks), ("summary_nodes", summaries)):
             count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE doc_id = ?", (self.doc_id,)).fetchone()[0]
             if count != expected:
                 raise ValueError(f"Incomplete publication in {table}")

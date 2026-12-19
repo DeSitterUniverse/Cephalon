@@ -133,10 +133,10 @@ impl NativeApp {
         let Some(review) = &state.current else {
             let count = self
                 .research
-                .document_ids(&self.data.documents)
+                .scope_count(&self.data)
                 .ok()
                 .flatten()
-                .map_or(0, |ids| ids.len());
+                .unwrap_or(0);
             panel=panel.child(div().text_color(text()).text_size(px(17.)).child("Compare documents"))
                 .child(div().text_color(muted()).child("Select indexed files or a collection. This saves a local review of methods, findings and limitations using excerpts from those files."))
                 .child(Input::new(&self.inputs.get(InputTarget::ReviewQuestion)).id("review-focus"))
@@ -144,7 +144,7 @@ impl NativeApp {
                     .label(if count==0 {"Select documents first".into()} else {format!("Review {count} documents")})
                     .disabled(count==0||state.loading||self.research.private)
                     .on_click(cx.listener(|app,_,_,cx|{
-                        if let Ok(Some(ids))=app.research.document_ids(&app.data.documents) {
+                        if let Ok(Some(ids))=app.research.document_ids(&app.data) {
                             let question=app.input_text(InputTarget::ReviewQuestion,cx);
                             app.run_review(ReviewAction::Start(ids,question),cx);
                         }

@@ -330,6 +330,9 @@ impl NativeApp {
                         if app.right_open && app.layout != LayoutMode::Wide {
                             app.left_open = false;
                         }
+                        if app.right_open && app.panel == Panel::Reviews {
+                            app.refresh_reviews(cx);
+                        }
                         cx.notify();
                     })),
             );

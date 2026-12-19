@@ -245,7 +245,7 @@ def test_thorough_response_effort_drafts_then_refines(monkeypatch):
                 ])
             return iter([])
 
-    def fake_completion(_app_state, messages, settings, *, stream, response_format=None):
+    def fake_completion(_app_state, messages, settings, *, stream, response_format=None, cancellation=None):
         calls.append({
             "messages": messages,
             "settings": settings,

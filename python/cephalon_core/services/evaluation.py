@@ -337,6 +337,15 @@ def answer_metrics(
         audit = verify_answer_claims(visible, [_claim_source(s) for s in cited])
         claims = audit["claims"]
         metrics["claim_audit_complete"] = float(not audit["truncated"])
+        if tag_count:
+            attached = defaultdict(list)
+            for claim in claims:
+                for sid, status in claim["source_support"].items():
+                    attached[sid].append(status)
+            metrics["citation_support_precision"] = _ratio(
+                sum(all(status == "supported" for status in statuses) for statuses in attached.values()),
+                tag_count,
+            )
         supported = sum(c["entailment_status"] == "entailed" for c in claims)
         cited_claims = sum(bool(c["source_ids"]) for c in claims)
         metrics["claim_support_precision"] = _ratio(supported, cited_claims)
@@ -350,7 +359,7 @@ def answer_metrics(
                 "accepted_answer_match", "requirement_coverage", "numeric_accuracy", "citation_id_validity",
                 "citation_source_recall", "citation_chunk_recall", "citation_evidence_precision",
                 "citation_evidence_recall", "cell_citation_precision", "cell_citation_recall",
-                "claim_support_precision", "citation_completeness", "claim_audit_complete",
+                "claim_support_precision", "citation_completeness", "claim_audit_complete", "citation_support_precision",
             ) if name in metrics
         ]
         metrics["end_to_end_pass"] = float(bool(text) and refused == expected_refusal and all(checks))

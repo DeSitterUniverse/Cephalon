@@ -10,6 +10,7 @@ pub(super) struct PendingTurn {
     draft: Option<String>,
     history_end: Option<usize>,
     prior_selection: Option<String>,
+    prior_scroll: Option<gpui_kit::ListOffset>,
 }
 
 impl PendingTurn {
@@ -17,6 +18,7 @@ impl PendingTurn {
         Self {
             prompt,
             draft: Some(draft),
+            prior_scroll: None,
             regenerate_message_id: None,
             result_chat: None,
             history_end: None,
@@ -35,6 +37,7 @@ impl PendingTurn {
         Some(Self {
             prompt: messages[index].raw_content.clone(),
             draft: None,
+            prior_scroll: None,
             regenerate_message_id: Some(answer_id.to_owned()),
             result_chat: None,
             history_end: Some(index),
@@ -42,8 +45,13 @@ impl PendingTurn {
         })
     }
 
-    pub(super) fn remember_selection(&mut self, selection: Option<String>) {
+    pub(super) fn remember_position(
+        &mut self,
+        selection: Option<String>,
+        scroll: &gpui_kit::ListState,
+    ) {
         self.prior_selection = selection;
+        self.prior_scroll = (!scroll.is_following_tail()).then(|| scroll.logical_scroll_top());
     }
 
     pub(super) fn history(&self, messages: &[ChatMessage]) -> Vec<Message> {
@@ -113,6 +121,10 @@ impl NativeApp {
             .filter(|m| m.error)
             .map(|m| m.error_detail.clone().unwrap_or_else(|| m.content.clone()));
         self.selected_answer_id = turn.prior_selection.clone();
+        if let Some(anchor) = turn.prior_scroll {
+            self.chat_scroll.pause_following_tail();
+            self.chat_scroll.scroll_to(anchor);
+        }
         if let Some(draft) = turn.rollback(&mut self.messages) {
             if self.input_text(InputTarget::Composer, cx).is_empty() {
                 self.set_input_text(InputTarget::Composer, draft, cx);

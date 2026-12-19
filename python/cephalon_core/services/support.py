@@ -48,7 +48,7 @@ def classify_citation_support(
         reason = "Citation score is below support threshold."
     return {
         "chunk_id": chunk_id,
-        "source_id": source.source_id,
+        "source_id": source.source_id.upper() if source.source_id else None,
         "doc_id": source.doc_id,
         "document_version": source.document_version,
         "span_ids": [span["id"] for span in source.provenance.get("evidence_spans", []) if span.get("id")],
@@ -139,12 +139,13 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         # displaying a citation as supported.
         citation["retrieval_status"] = citation["status"]
         attached = [claim for claim in claim_validation["claims"] if source_id in claim["source_ids"]]
-        if not attached or any(claim["status"] == "unsupported" for claim in attached):
+        statuses = [claim["source_support"][source_id] for claim in attached]
+        if not attached or "unsupported" in statuses:
             citation["status"] = "unsupported"
-            citation["reason"] = "No attached claim." if not attached else next(
+            citation["reason"] = "No attached claim." if not attached else next((
                 claim["reason"] for claim in attached if claim["status"] == "unsupported"
-            )
-        elif any(claim["status"] == "weak" for claim in attached):
+            ), "This excerpt does not independently support the attached claim.")
+        elif "weak" in statuses:
             citation["status"] = "weak"
             citation["reason"] = "At least one attached claim has incomplete support."
         else:
@@ -173,10 +174,11 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         "uncited_source_count": len(uncited_source_ids),
         "citation_precision": round(len(valid_source_ids) / len(cited_source_ids), 6) if cited_source_ids else 0.0,
     }
-    if claim_validation["unsupported_claim_count"] > 0 or unused_citation_source_ids:
+    if claim_validation["unsupported_claim_count"] > 0 or any(c["status"] == "unsupported" for c in citations):
         status = "unsupported"
     elif status == "supported" and (
-        claim_validation["weak_claim_count"] or claim_validation["uncited_claim_count"] or claim_validation["truncated"]
+        any(c["status"] == "weak" for c in citations) or claim_validation["weak_claim_count"]
+        or claim_validation["uncited_claim_count"] or claim_validation["truncated"]
     ):
         status = "weak"
     return {

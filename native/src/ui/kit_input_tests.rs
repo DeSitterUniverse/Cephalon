@@ -142,7 +142,7 @@ fn library_virtualizes_rows_and_selection_scopes_the_next_question(cx: &mut Test
                     ..Default::default()
                 })
                 .collect();
-            app.rows.invalidate();
+            app.invalidate_document_views();
             cx.notify();
         });
         window.render_frame(cx);
@@ -154,7 +154,7 @@ fn library_virtualizes_rows_and_selection_scopes_the_next_question(cx: &mut Test
         assert!(app
             .read(cx)
             .research
-            .document_ids(&app.read(cx).data.documents)
+            .document_ids(&app.read(cx).data)
             .is_err());
     })
     .unwrap();

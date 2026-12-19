@@ -10,7 +10,7 @@ from typing import Any
 from ..schemas import RagSettings, SourceChunk
 from . import evidence_spans, prompt_budget, retrieval, support
 from .evidence_ledger import (
-    MAX_LEDGER_SOURCES, build_evidence_ledger, document_identity_matches, plan_requirements,
+    MAX_LEDGER_SOURCES, UNIT_REQUEST, _contains_unit, build_evidence_ledger, document_identity_matches, plan_requirements,
 )
 from .table_retrieval import requested_unit_values
 
@@ -74,6 +74,7 @@ def _visible_unit_rows(prompt: str, sources: list[SourceChunk], table_trace: dic
     if len(requirements) != 1:
         return []
     named = [item for item in requirements if item.get("named_document")]
+    unit = UNIT_REQUEST.search(prompt)
     by_id = {s.source_id: s for s in sources}
     candidates = []
     for row in table_trace.get("requested_unit_candidates") or []:
@@ -81,7 +82,10 @@ def _visible_unit_rows(prompt: str, sources: list[SourceChunk], table_trace: dic
         if not source or (named and not any(document_identity_matches(r, source) for r in named)):
             continue
         visible = set(requested_unit_values(prompt, source.evidence_text))
-        values = [value for value in row.get("values", []) if value in visible]
+        values = [
+            value for value in row.get("values", [])
+            if value in visible and unit and _contains_unit(unit.group(1), value)
+        ]
         if values:
             candidates.append({"source_id": source.source_id, "values": values})
     return candidates

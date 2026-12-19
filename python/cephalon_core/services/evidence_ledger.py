@@ -79,6 +79,10 @@ QUOTED_TARGET_RE = re.compile(
     r"“([^”\n]{2,240})”|‘([^’\n]{2,240})’|\"([^\"\n]{2,240})\"|'([^'\n]{2,240})'",
     re.UNICODE,
 )
+TARGET_CLAUSE = re.compile(
+    r"\buse\s+(?:the\s+)?(.{2,240}?)\s+as\s+(?:the\s+)?target(?:\s+(?:paper|study|source|document))?\b",
+    re.IGNORECASE,
+)
 EVIDENCE_MARKER_RE = re.compile(
     r"\b(?:introduc\w*|propos\w*|present\w*|develop\w*|contribut\w*|"
     r"achiev\w*|improv\w*|outperform\w*|demonstrat\w*|show\w*|find\w*|"
@@ -143,6 +147,9 @@ def build_evidence_ledger(
                 qualifying = _contains_unit(requirement["requested_unit"], text)
                 matched_needs = ["value"] if qualifying else []
                 score = float(qualifying)
+            elif named and requirement.get("fact_query") and not structured:
+                score = _fact_coverage(requirement["fact_query"], text)
+                qualifying = score >= SUFFICIENT_TERM_COVERAGE
             elif named and not structured:
                 substantive = is_qualifying_evidence(text)
                 matched_needs = [
@@ -276,18 +283,25 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
 
     named_targets = extract_named_document_targets(raw_query)
     if named_targets:
-        evidence_need = requested_evidence_needs(raw_query)
-        unit = UNIT_REQUEST.search(raw_query)
+        # A title identifies the source, never the fact. In particular, a
+        # title containing "results" must not turn a lookup into a synthesis.
+        question = TARGET_CLAUSE.sub(" ", raw_query)
+        for title in named_targets:
+            question = re.sub(rf'["“‘\x27]{re.escape(title)}["”’\x27]', " ", question, flags=re.IGNORECASE)
+        question = " ".join(question.split()).strip(" .;,")
+        evidence_need = requested_evidence_needs(question)
+        unit = UNIT_REQUEST.search(question)
         return [
             {
                 "id": f"R{index}",
                 "subquery_id": "",
-                "text": f"{title} {' '.join(evidence_need)}",
+                "text": f"{title} {' '.join(evidence_need) or question}",
                 "named_document": True,
                 "requested_title": title,
                 "requested_aliases": document_aliases(title),
                 "evidence_need": ["value"] if unit else evidence_need,
                 **({"requested_unit": unit.group(1)} if unit else {}),
+                **({"fact_query": question} if not evidence_need and not unit else {}),
             }
             for index, title in enumerate(named_targets[:MAX_REQUIREMENTS], start=1)
         ]
@@ -310,14 +324,18 @@ def extract_named_document_targets(raw_query: str) -> list[str]:
     """Extract explicit quoted paper/study targets in first-use order."""
 
     if not re.search(
-        r"\b(?:target|paper|study|studies|source|synthesi[sz]|contribut|"
+        r"\b(?:target|paper|study|studies|source|according\s+to|synthesi[sz]|contribut|"
         r"result|finding|method|approach|performance|limitation|compare)\w*\b",
         raw_query,
         re.IGNORECASE,
     ):
         return []
     targets: list[str] = []
-    for match in QUOTED_TARGET_RE.finditer(raw_query or ""):
+    # A quoted identifier in the question is not a second document when an
+    # explicit target clause already identifies the requested files.
+    explicit = list(TARGET_CLAUSE.finditer(raw_query or ""))
+    titles = "\n".join(m.group(1) for m in explicit) if explicit else raw_query
+    for match in QUOTED_TARGET_RE.finditer(titles or ""):
         value = next((group for group in match.groups() if group), "").strip(" \t\r\n.,;:!?()[]")
         if len(value) < 2 or value.casefold() in {"paper", "study", "source"}:
             continue
@@ -327,13 +345,8 @@ def extract_named_document_targets(raw_query: str) -> list[str]:
     # tightly delimited ``use ... as the target`` form so ordinary prose is
     # not accidentally promoted into a document requirement.
     if not targets:
-        unquoted = re.search(
-            r"\buse\s+(?:the\s+)?(.{2,240}?)\s+as\s+(?:the\s+)?target(?:\s+(?:paper|study|source|document))?\b",
-            raw_query or "",
-            re.IGNORECASE,
-        )
-        if unquoted:
-            value = unquoted.group(1).strip(" \t\r\n.,;:!?()[]")
+        for match in explicit:
+            value = match.group(1).strip(" \t\r\n.,;:!?()[]")
             if value and value.casefold() not in {"paper", "study", "source", "document"}:
                 targets.append(value)
     return targets
@@ -348,11 +361,13 @@ def requested_evidence_needs(raw_query: str) -> list[str]:
         needs.append("contribution")
     if re.search(r"result|achiev|performance|finding|improv|outperform", lowered):
         needs.append("result")
-    if re.search(r"method|approach|how|pipeline|technique", lowered):
+    if re.search(r"\b(?:method|approach|pipeline|technique)|\bhow\s+(?:did|do)\s+(?:the authors|they)\b", lowered):
         needs.append("method")
     if re.search(r"limit|challenge|failure|drawback|caveat", lowered):
         needs.append("limitation")
-    return needs or ["contribution", "result", "method", "limitation"]
+    if not needs and re.search(r"\b(?:compare|contrast|summari[sz]|synthesi[sz]|overview)", lowered):
+        return ["contribution", "result", "method", "limitation"]
+    return needs
 
 
 def document_aliases(title: str) -> list[str]:
@@ -470,6 +485,10 @@ def evidence_need_coverage(requirement: dict[str, Any], evidence: str) -> float:
     and can still trigger the single bounded gap query.
     """
 
+    if requirement.get("fact_query"):
+        return _fact_coverage(requirement["fact_query"], evidence)
+    if requirement.get("requested_unit"):
+        return float(_contains_unit(requirement["requested_unit"], evidence))
     needs = [str(value).casefold() for value in requirement.get("evidence_need", [])]
     if not needs:
         return 0.0
@@ -495,7 +514,7 @@ def _fact_terms(text: str) -> set[str]:
         if term in LEDGER_STOPWORDS or (len(term) < 2 and not term.isdigit()):
             continue
         if len(term) > 4:
-            term = re.sub(r"(?:ings?|ed|s)$", "", term)
+            term = re.sub(r"(?:ings?|ed|(?<!s)s)$", "", term)
         if term in {"embedding", "embedder", "embedd"}:
             term = "embed"
         if term in {"rerank", "ranking", "reranker"}:
@@ -507,7 +526,8 @@ def _fact_terms(text: str) -> set[str]:
 def _contains_unit(unit: str, evidence: str) -> bool:
     if unit.casefold() in {"%", "percent"}:
         return bool(re.search(r"[\d.]\s*(?:%|percent(?:age)?\b)", evidence, re.IGNORECASE))
-    return bool(re.search(rf"[\d.]\s*{re.escape(unit)}(?!\w)", evidence))
+    symbol = re.escape(unit.replace("μ", "µ"))
+    return bool(re.search(rf"[\d.]\s*{symbol}(?!\w)", evidence.replace("μ", "µ")))
 
 
 def _fact_coverage(question: str, evidence: str) -> float:
@@ -526,6 +546,11 @@ def _fact_coverage(question: str, evidence: str) -> float:
         if not _contains_unit(unit, evidence):
             return 0.0
     available = _fact_terms(evidence)
+    # A duration in the same unit says nothing about the applicable policy.
+    # For example, a response deadline cannot establish a refund deadline.
+    topic = required - {"many", "business", "day", "days", "hour", "week", "month", "year", "minute", "second"}
+    if topic and not topic.intersection(available):
+        return 0.0
     if not available.difference(required):
         return 0.0
     return len(required & available) / len(required)

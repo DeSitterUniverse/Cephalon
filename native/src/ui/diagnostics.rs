@@ -225,7 +225,10 @@ impl NativeApp {
                 Button::new("refresh-health")
                     .label("Refresh health")
                     .secondary()
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_health(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_health(cx);
+                        this.refresh_index_health(cx);
+                    })),
             )
             .child(
                 Button::new("export-metrics")

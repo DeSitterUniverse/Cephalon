@@ -193,7 +193,7 @@ impl NativeApp {
                             .on_click(cx.listener(|this, _, _, cx| this.add_tag(cx))),
                     ),
             )
-            .child(Input::new(&self.inputs.get(InputTarget::Rename)).id("rename-document"))
+            .child(Input::new(&self.inputs.get(InputTarget::RenameDocument)).id("rename-document"))
             .child(
                 div()
                     .flex()

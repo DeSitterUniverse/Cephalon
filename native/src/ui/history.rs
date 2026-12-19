@@ -45,7 +45,7 @@ impl NativeApp {
             .and_then(|id| self.history.drafts.remove(id))
             .unwrap_or_default();
         self.set_input_text(InputTarget::Composer, draft, cx);
-        self.set_input_text(InputTarget::Rename, "", cx);
+        self.set_input_text(InputTarget::RenameChat, "", cx);
         self.panel = Panel::History;
         if self.layout == LayoutMode::Narrow {
             self.right_open = false;
@@ -220,7 +220,7 @@ impl NativeApp {
                 );
             if selected && !archived {
                 row = row
-                    .child(Input::new(&self.inputs.get(InputTarget::Rename)).id("rename-chat"))
+                    .child(Input::new(&self.inputs.get(InputTarget::RenameChat)).id("rename-chat"))
                     .child(
                         Button::new("save-chat-name")
                             .label("Rename")

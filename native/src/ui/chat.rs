@@ -701,11 +701,10 @@ impl NativeApp {
         }
     }
 
-    fn message_row(&self, index: usize, cx: &mut Context<Self>) -> gpui_kit::Div {
+    fn message_row(&self, index: usize, blocked: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
         let Some(message) = self.messages.get(index) else {
             return div();
         };
-        let blocker = self.send_blocker();
         let user = message.role == "user";
         let message_key = message
             .id
@@ -829,7 +828,7 @@ impl NativeApp {
                             .disabled(
                                 self.research.private
                                     || self.is_typing
-                                    || blocker.is_some()
+                                    || blocked
                                     || regenerate_id.is_none(),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -898,7 +897,10 @@ impl NativeApp {
                 .pt_3()
                 .child(
                     gpui_kit::list(self.chat_scroll.clone(), move |index, _, cx| {
-                        view.update(cx, |app, cx| app.message_row(index, cx).into_any_element())
+                        view.update(cx, |app, cx| {
+                            app.message_row(index, blocker.is_some(), cx)
+                                .into_any_element()
+                        })
                     })
                     .size_full(),
                 )

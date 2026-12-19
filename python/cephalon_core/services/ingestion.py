@@ -380,12 +380,13 @@ def _replace_document_rows(
                 sqlite_conn, path, content_hash, extraction_mode, doc_id, metadata,
                 indexed_stat=indexed_stat, commit=False,
             )
-            cursor.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM summary_nodes WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM parent_chunks WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM document_assets WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM tables WHERE doc_id = ?", (doc_id,))
+            if publication.replacing:
+                cursor.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM summary_nodes WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM parent_chunks WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM document_assets WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM tables WHERE doc_id = ?", (doc_id,))
             cursor.executemany(
                 """
                 INSERT INTO parent_chunks (id, doc_id, parent_index, text, summary, token_count, created_at)
@@ -419,6 +420,10 @@ def _replace_document_rows(
                 "INSERT INTO chunks_fts (chunk_id, doc_id, text) VALUES (?, ?, ?)",
                 fts_rows,
             )
+            # FTS5 stores doc_id as UNINDEXED. Counting by that column scans the
+            # entire library, whereas executemany reports this batch's changes.
+            if cursor.rowcount != len(chunk_rows):
+                raise ValueError("Incomplete publication in chunks_fts")
             cursor.executemany(
                 """
                 INSERT INTO document_assets (
@@ -599,7 +604,6 @@ def refresh_document_staleness(
         app_state.sqlite,
         "SELECT * FROM documents WHERE type = 'file' AND status = 'ready'",
     )
-    stale_count = 0
     reasons_by_document: dict[str, list[str]] = {}
     changes = []
 
@@ -645,7 +649,6 @@ def refresh_document_staleness(
         reasons.extend(reason for reason in detected["reasons"] if reason not in reasons)
         is_stale = bool(reasons)
         if is_stale:
-            stale_count += 1
             reasons_by_document[row["id"]] = reasons
         observed = (
             int(is_stale), json.dumps(reasons, separators=(",", ":")) if reasons else None,
@@ -659,13 +662,14 @@ def refresh_document_staleness(
                 *observed, row["id"], stored["content_hash"], stored["indexed_mtime_ns"],
                 stored["embedding_config_hash"], stored["chunking_config_hash"],
                 stored["observed_mtime_ns"], stored["observed_content_hash"],
+                stored["active_generation"], stored["stale_embedding"], stored["stale_reasons"],
             ))
 
     # File I/O happens outside the lock. A concurrent publication or newer
     # observation must not be overwritten by this scan's earlier snapshot.
     if changes:
         with storage.SQLITE_LOCK, app_state.sqlite:
-            app_state.sqlite.executemany(
+            updated = app_state.sqlite.executemany(
                 """
                 UPDATE documents
                 SET stale_embedding = ?, stale_reasons = ?, observed_size_bytes = ?,
@@ -673,13 +677,22 @@ def refresh_document_staleness(
                 WHERE id = ? AND status = 'ready' AND content_hash IS ? AND indexed_mtime_ns IS ?
                     AND embedding_config_hash IS ? AND chunking_config_hash IS ?
                     AND observed_mtime_ns IS ? AND observed_content_hash IS ?
+                    AND active_generation IS ? AND stale_embedding IS ? AND stale_reasons IS ?
                 """,
                 changes,
             )
+            if updated.rowcount != len(changes):
+                # A newer writer won. Report its durable state instead of the
+                # earlier observation that we just declined to publish.
+                current = app_state.sqlite.execute("""
+                    SELECT id, stale_reasons FROM documents
+                    WHERE type = 'file' AND status = 'ready' AND stale_embedding = 1
+                """)
+                reasons_by_document = {row["id"]: json.loads(row["stale_reasons"] or "[]") for row in current}
 
     return {
         "checked_document_count": len(rows),
-        "stale_document_count": stale_count,
+        "stale_document_count": len(reasons_by_document),
         "reasons_by_document": reasons_by_document,
     }
 

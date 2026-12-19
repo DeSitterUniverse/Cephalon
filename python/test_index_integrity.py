@@ -171,6 +171,47 @@ def test_reindex_same_bytes_invalidates_current_passages_even_if_public_ids_surv
     assert document_scope.sources_current(library.sqlite, after)
 
 
+def test_slow_scan_cannot_mark_new_parser_generation_stale(library, tmp_path, monkeypatch):
+    path = tmp_path / "paper.md"
+    doc_id = index(library, path, "Current aurora result.")
+    storage.execute(library.sqlite, "UPDATE documents SET parser_version = 'previous' WHERE id = ?", (doc_id,))
+    original_hash = documents.get_file_hash
+
+    def reindex_while_scan_is_reading(path):
+        # Interleave a real publication between the snapshot and the scan's
+        # update without changing the file hash, mtime or chunking settings.
+        digest = original_hash(path)
+        monkeypatch.setattr(documents, "get_file_hash", original_hash)
+        result = asyncio.run(ingestion.process_single_file(library, path, RagSettings(), existing_doc_id=doc_id))
+        assert result["status"] == "ready", result
+        return digest
+
+    monkeypatch.setattr(documents, "get_file_hash", reindex_while_scan_is_reading)
+    scan = ingestion.refresh_document_staleness(library, force_hash=True)
+    assert scan["stale_document_count"] == 0 and scan["reasons_by_document"] == {}
+    assert [source.doc_id for source in retrieval.keyword_search(library, "aurora")] == [doc_id]
+
+
+def test_fresh_import_avoids_full_fts_scans_and_reindex_removes_only_the_previous_text(library, tmp_path):
+    first = index(library, tmp_path / "first.md", "Unrelated observation in a neighbouring document.")
+    path = tmp_path / "second.md"
+    statements = []
+    library.sqlite.set_trace_callback(statements.append)
+    try:
+        second = index(library, path, "Superseded observation.")
+    finally:
+        library.sqlite.set_trace_callback(None)
+    sql = [" ".join(command.lower().split()) for command in statements]
+    assert any(command.startswith("insert into chunks_fts ") for command in sql)
+    assert not any(command.startswith(("delete from chunks_fts ", "select count(*) from chunks_fts ")) for command in sql)
+    assert {source.doc_id for source in retrieval.keyword_search(library, "observation")} == {first, second}
+    path.write_text("Replacement finding.", encoding="utf-8")
+    result = asyncio.run(ingestion.process_single_file(library, str(path), RagSettings(), existing_doc_id=second))
+    assert result["status"] == "ready", result
+    assert [source.doc_id for source in retrieval.keyword_search(library, "observation")] == [first]
+    assert [source.doc_id for source in retrieval.keyword_search(library, "replacement")] == [second]
+
+
 def test_edits_survive_polling_restart_and_failed_publication(library, tmp_path):
     path = tmp_path / "paper.md"
     doc_id = index(library, path, "An initial finding.")

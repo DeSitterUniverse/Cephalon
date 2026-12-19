@@ -18,3 +18,10 @@ def test_malformed_groups_are_never_silently_repaired_or_dropped():
         stream = CitationStream()
         assert "".join(stream.feed(char) for char in answer) + stream.finish() == answer
         assert expand_citations(answer) == answer
+
+
+def test_thought_attributes_and_split_end_tags_never_leak_live():
+    content = "A<think lang='en'>private</think>Yes."
+    for i in range(len(content) + 1):
+        stream = VisibleAnswerFilter()
+        assert stream.feed(content[:i]) + stream.feed(content[i:]) + stream.finish() == "AYes."
