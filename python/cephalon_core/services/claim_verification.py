@@ -58,7 +58,7 @@ NUMBER_RE = re.compile(
     r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][−+-]?\d+)?)"
     rf"[ \t]*(%|{_UNIT_PRODUCT})?",
 )
-NEGATION_RE = re.compile(r"\b(?:no|not|never|neither|without|failed to|did not|does not|was not|were not)\b", re.IGNORECASE)
+NEGATION_RE = re.compile(r"\b(?:no|not(?!\s+only\b)|never|neither|without|failed to|\w+n['’]t)\b", re.I)
 CLAIM_STOPWORDS = {
     "about", "after", "again", "also", "because", "before", "being", "between", "could", "does",
     "from", "have", "into", "more", "most", "other", "should", "than", "that", "their", "there",
@@ -245,7 +245,7 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         numeric_evidence = _subject_evidence(claim_text, evidence_by_source)
         combined_evidence = "\n".join(numeric_evidence.values())
         numeric = _verify_numbers(claim_text, combined_evidence, known_sources)
-        negation_conflict = _negation_conflict(claim_text, evidence_by_source)
+        polarity_conflict = _polarity_conflict(claim_text, evidence_by_source)
         scalar_lookup = _is_scalar_lookup(claim_text) and numeric["status"] == "entailed"
 
         if not cited_ids:
@@ -260,9 +260,9 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         elif numeric["status"] in {"contradicted", "unit_mismatch"}:
             entailment = "contradicted"
             reason = numeric["reason"]
-        elif negation_conflict:
+        elif polarity_conflict:
             entailment = "contradicted"
-            reason = "Highly similar cited evidence has opposite negation polarity."
+            reason = "A matching statement in the cited evidence has opposite polarity."
         elif numeric["status"] in {"unsupported", "missing_cell", "ambiguous_operation"}:
             entailment = "unsupported"
             reason = numeric["reason"]
@@ -322,7 +322,7 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
             "coverage": round(best_coverage, 6),
             "coverage_by_source": {key: round(value, 6) for key, value in coverage_by_source.items()},
             "numeric_verification": numeric,
-            "negation_conflict": negation_conflict,
+            "negation_conflict": polarity_conflict,  # Existing semantic-audit veto.
         })
 
     summary = _summary(claims)
@@ -369,6 +369,10 @@ def _detached_finding(claim: str, evidence: str) -> bool:
     A sentence that just mentions the claimed subject cannot vouch for a
     different experiment's result. Leave pronouns and short anaphora alone.
     """
+    # Numeric attributions are checked against the specific rows below.
+    labels = _subject_terms(claim)[1] if not NUMBER_RE.search(claim) else set()
+    if len(labels) == 1 and not labels <= _subject_terms(evidence)[0]:
+        return True
     verb = re.search(r"\b\w{3,}ed\b", claim, re.I)
     if not verb or not _EVIDENCE_BOUNDARY.search(evidence):
         return False
@@ -389,6 +393,10 @@ def _detached_finding(claim: str, evidence: str) -> bool:
         if not match or not outcome.intersection(_terms(sentence[match.end():])):
             continue
         prefix = sentence[:match.start()].strip()
+        other_labels = _subject_terms(prefix)[1] if labels else set()
+        if other_labels and labels.isdisjoint(other_labels):
+            different = True
+            continue
         other = subject(prefix)
         if actor & other or len(other) < 2 or re.match(r"^(?:it|they|this|these|our|we)\b", prefix, re.I):
             return False
@@ -420,21 +428,30 @@ def _subject_rows(passage: str):
             yield "", sentence
 
 
+_LINKING_WORDS = {"the", "was", "are", "has", "had", "and", "for"}
+_REPORTING_TERMS = {"measur", "observ", "record", "report"}
+
+
+def _subject_terms(text: str) -> tuple[set[str], set[str]]:
+    """Short labels such as A and P2 are significant, but 7 A is a measurement."""
+    prose = NUMBER_RE.sub(lambda m: "" if _measurement_unit(m) else (m.group(2) or ""), text)
+    prose = re.sub(r"^A\s+(?=[A-Za-z])", "", prose.strip())
+    labels = set(re.findall(r"\b[A-Z]{1,2}\d*\b", prose))
+    labels.update(re.findall(r"\b(?i:group|cohort|arm)\s+([A-Z]\w+)\b", prose))
+    return labels | (_terms(prose) - _LINKING_WORDS), labels
+
+
 def _subject_evidence(claim: str, evidence: dict[str, str]) -> dict[str, str]:
     """Require a direct reading to share its subject's sentence or row."""
-    if len(_numeric_values(claim)) != 1 or _is_scalar_lookup(claim):
+    values = _numeric_values(claim)
+    if not values or _is_scalar_lookup(claim):
         return evidence
-    # An explicit calculation may legitimately need several rows or sources.
-    if re.search(r"\b(?:average|mean|sum|total|difference|differed|gap)\b", claim, re.I):
+    subjects, labels = _subject_terms(claim)
+    # Calculations can draw on several rows, sometimes from distinct groups.
+    # For one explicitly labelled group, only its rows may supply the operands.
+    calculation = len(values) != 1 or re.search(r"\b(?:average|mean|sum|total|difference|differed|gap)\b", claim, re.I)
+    if calculation and len(labels) != 1:
         return evidence
-
-    def anchors(text):
-        # A value, its unit and common linking words cannot identify a subject.
-        prose = NUMBER_RE.sub(lambda m: "" if _measurement_unit(m) else (m.group(2) or ""), text)
-        labels = set(re.findall(r"\b[A-Z]{1,2}\d*\b", prose.strip().removeprefix("A ")))
-        return labels | (_terms(prose) - {"the", "was", "are", "has", "had", "and", "for"})
-
-    subjects = anchors(claim)
     shared = []
     headers = {}
     for sid, passage in evidence.items():
@@ -444,17 +461,31 @@ def _subject_evidence(claim: str, evidence: dict[str, str]) -> dict[str, str]:
             if not header and sentence.rstrip(' \t"”’').endswith("?"):
                 continue
             if header not in headers:
-                headers[header] = subjects & anchors(header)
-            shared.append((sid, sentence, headers[header] | (subjects & anchors(sentence))))
+                headers[header] = subjects & _subject_terms(header)[0]
+            hits = headers[header] | (subjects & _subject_terms(sentence)[0])
+            if labels <= hits:
+                shared.append((sid, sentence, hits))
+    selected = {sid: [] for sid in evidence}
+    if calculation:
+        for sid, sentence, _ in shared:
+            selected[sid].append(sentence)
+        return {sid: "\n".join(sentences) for sid, sentences in selected.items()}
     required = {term for _, _, hits in shared for term in hits}
     # A count noun is part of the asserted subject. Reducing every
     # "42 <noun>" to a bare scalar must not license a different outcome.
     measurement = NUMBER_RE.search(claim)
+    counted = set()
     if measurement.group(2) and not _measurement_unit(measurement):
-        required |= subjects & _terms(measurement.group(2))
-    selected = {sid: [] for sid in evidence}
+        counted = subjects & _terms(measurement.group(2))
+        required |= counted
+    # A neighbouring sentence saying "temperature was measured" must not
+    # require a reported latency to repeat "measured". Keep substantive
+    # qualifiers and count nouns mandatory, regardless of the claimed value.
+    if not any(hits == required and NUMBER_RE.search(sentence) for _, sentence, hits in shared):
+        if required - _REPORTING_TERMS - labels:
+            required -= _REPORTING_TERMS - counted
     for sid, sentence, hits in shared:
-        if hits == required:
+        if required <= hits:
             selected[sid].append(sentence)
     return {sid: "\n".join(sentences) for sid, sentences in selected.items()}
 
@@ -507,7 +538,7 @@ def _verify_numbers(claim: str, evidence: str, sources: list[SourceChunk] | None
         else:
             unsupported = True
             checks.append({"claim_value": claim_value.raw, "status": "unsupported", "method": "no_comparable_evidence"})
-    if _direction_conflict(claim, evidence, evidence_values):
+    if _direction_conflict(claim, evidence, claim_values):
         contradicted = True
         checks.append({"status": "contradicted", "method": "direction_mismatch"})
     if unit_mismatch:
@@ -744,22 +775,36 @@ def _structured_failure(status: str, reason: str, **extra) -> dict[str, Any]:
     return {"status": status, "reason": reason, "checks": [], **extra}
 
 
-def _direction_conflict(claim: str, evidence_text: str, evidence_values: list[NumericValue]) -> bool:
-    """Check increase/decrease language only when evidence states from/to order."""
-
-    if "from" not in evidence_text.lower() or " to " not in evidence_text.lower():
-        return False
-    groups = _unit_groups(evidence_values)
-    pair = next((values[:2] for values in groups.values() if len(values) >= 2), None)
-    if not pair:
-        return False
-    delta = pair[1].value - pair[0].value
+def _direction_conflict(claim: str, evidence_text: str, claim_values: list[NumericValue]) -> bool:
+    """Compare ordered endpoints in the relevant sentence, never across readings."""
     lowered = claim.lower()
-    expects_decrease = bool(re.search(r"\b(?:decreas\w*|reduc\w*|lower\w*|faster)\b", lowered))
-    expects_increase = bool(re.search(r"\b(?:increas\w*|higher\w*|grew|slower)\b", lowered))
+    expects_decrease = bool(_DECREASE.search(lowered))
+    expects_increase = bool(_INCREASE.search(lowered))
     if "improv" in lowered and re.search(r"\b(?:latency|time|error|loss)\b", lowered):
         expects_decrease = True
-    return (expects_decrease and delta > 0) or (expects_increase and delta < 0)
+    if not (expects_increase or expects_decrease):
+        return False
+    subjects = _without_predicates(claim, (_INCREASE, _DECREASE)) - _REPORTING_TERMS
+    for _, sentence in _subject_rows(evidence_text):
+        change = re.search(r"\bfrom\s+(.+?)\s+to\s+(.+)", sentence, re.I)
+        if not change or (subjects and subjects.isdisjoint(_subject_terms(sentence)[0])):
+            continue
+        before, after = (_numeric_values(part) for part in change.groups())
+        if not before or not after:
+            continue
+        left, right = before[-1], after[0]
+        if not left.unit or left.unit != right.unit:
+            continue
+        if len(claim_values) == 2:
+            if not all(any(_compatible_units(value.unit, endpoint.unit) and _close(value.value, endpoint.value)
+                           for endpoint in (left, right)) for value in claim_values):
+                continue
+        elif not any(value.unit in {left.unit, "%"} for value in claim_values):
+            continue
+        delta = right.value - left.value
+        if (expects_decrease and delta > 0) or (expects_increase and delta < 0):
+            return True
+    return False
 
 
 def _derived_value(claim: str, target: NumericValue, evidence: list[NumericValue]) -> tuple[float, str] | None:
@@ -845,14 +890,60 @@ def _unit_groups(values: list[NumericValue]) -> dict[str, list[NumericValue]]:
     return groups
 
 
-def _negation_conflict(claim: str, evidence_by_source: dict[str, str]) -> bool:
-    claim_terms = _terms(claim)
+_INCREASE = re.compile(r"\b(?:increas\w*|higher|grew|rose|rises?|rising|slower)\b", re.I)
+_DECREASE = re.compile(r"\b(?:decreas\w*|reduc\w*|lower\w*|fell|drop(?:s|ped|ping)?|faster)\b", re.I)
+_OPPOSITES = (
+    (_INCREASE, _DECREASE),
+    (re.compile(r"\b(?:improv\w*|better)\b", re.I), re.compile(r"\b(?:worsen\w*|worse)\b", re.I)),
+    (re.compile(r"\bpositive(?:ly)?\b", re.I), re.compile(r"\bnegative(?:ly)?\b", re.I)),
+)
+
+
+def _polarities(text: str) -> tuple[int, ...]:
+    # Mixed statements have no single direction. In particular a reduction
+    # in error can be an improvement, so compare only within the same pair.
+    return tuple(int(bool(up.search(text))) - int(bool(down.search(text))) for up, down in _OPPOSITES)
+
+
+def _without_predicates(text: str, pair: tuple[re.Pattern, re.Pattern]) -> set[str]:
+    for predicate in pair:
+        text = predicate.sub("", text)
+    return _subject_terms(text)[0]
+
+
+def _polarity_conflict(claim: str, evidence_by_source: dict[str, str]) -> bool:
+    """Compare the closest declarative sentences independently for every citation."""
+    claim_terms, labels = _subject_terms(claim)
     claim_negated = bool(NEGATION_RE.search(claim))
+    direction = _polarities(claim)
     for evidence in evidence_by_source.values():
-        evidence_terms = _terms(evidence)
-        union = claim_terms | evidence_terms
-        similarity = len(claim_terms & evidence_terms) / len(union) if union else 0.0
-        if similarity >= CONTRADICTION_TERM_SIMILARITY and claim_negated != bool(NEGATION_RE.search(evidence)):
+        if not claim_negated and not any(direction) and not NEGATION_RE.search(evidence):
+            continue
+        closest = (0.0, False)
+        for header, sentence in _subject_rows(evidence):
+            if not header and sentence.rstrip(' \t"”’').endswith("?"):
+                continue
+            terms, _ = _subject_terms(f"{header} {sentence}")
+            if not labels <= terms:
+                continue
+            negated = any(
+                match.group().casefold() != "without" or claim_terms.intersection(_terms(sentence[match.end():]))
+                for match in NEGATION_RE.finditer(sentence)
+            )
+            left, right = claim_terms, terms
+            opposite = False
+            for pair, a, b in zip(_OPPOSITES, direction, _polarities(sentence)):
+                if a * b < 0:
+                    opposite = True
+                    # Compare the shared subject and outcome independently
+                    # of the two deliberately different predicates.
+                    left = _without_predicates(claim, pair)
+                    right = _without_predicates(f"{header} {sentence}", pair)
+                    break
+            union = left | right
+            similarity = len(left & right) / len(union) if union else 0.0
+            closest = max(closest, (similarity, opposite or claim_negated != negated))
+        if closest[0] >= CONTRADICTION_TERM_SIMILARITY and closest[1]:
             return True
     return False
 
