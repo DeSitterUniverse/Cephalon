@@ -396,6 +396,30 @@ def _detached_finding(claim: str, evidence: str) -> bool:
     return mentioned and different
 
 
+def _subject_rows(passage: str):
+    """Keep Markdown header terms with each row without lending it numbers."""
+    if "|" not in passage:
+        for sentence in _EVIDENCE_BOUNDARY.split(passage):
+            yield "", sentence
+        return
+    lines = passage.splitlines()
+    index = 0
+    while index < len(lines):
+        header = lines[index]
+        index += 1
+        if "|" in header and index < len(lines):
+            cells = lines[index].strip().strip("|").split("|")
+            width = len(header.strip().strip("|").split("|"))
+            if width >= 2 and len(cells) == width and all(re.fullmatch(r":?-{3,}:?", cell.strip()) for cell in cells):
+                index += 1
+                while index < len(lines) and len(lines[index].strip().strip("|").split("|")) == width:
+                    yield header, lines[index]
+                    index += 1
+                continue
+        for sentence in _EVIDENCE_BOUNDARY.split(header):
+            yield "", sentence
+
+
 def _subject_evidence(claim: str, evidence: dict[str, str]) -> dict[str, str]:
     """Require a direct reading to share its subject's sentence or row."""
     if len(_numeric_values(claim)) != 1 or _is_scalar_lookup(claim):
@@ -407,15 +431,21 @@ def _subject_evidence(claim: str, evidence: dict[str, str]) -> dict[str, str]:
     def anchors(text):
         # A value, its unit and common linking words cannot identify a subject.
         prose = NUMBER_RE.sub(lambda m: "" if _measurement_unit(m) else (m.group(2) or ""), text)
-        labels = set(re.findall(r"\b[A-Z]{1,2}\b", prose.strip().removeprefix("A ")))
+        labels = set(re.findall(r"\b[A-Z]{1,2}\d*\b", prose.strip().removeprefix("A ")))
         return labels | (_terms(prose) - {"the", "was", "are", "has", "had", "and", "for"})
 
     subjects = anchors(claim)
-    shared = [
-        (sid, sentence, subjects & anchors(sentence))
-        for sid, passage in evidence.items()
-        for sentence in _EVIDENCE_BOUNDARY.split(passage)
-    ]
+    shared = []
+    headers = {}
+    for sid, passage in evidence.items():
+        for header, sentence in _subject_rows(passage):
+            # Example questions can restate a subject or suggest a value
+            # without asserting it. Only count declarative evidence here.
+            if not header and sentence.rstrip(' \t"”’').endswith("?"):
+                continue
+            if header not in headers:
+                headers[header] = subjects & anchors(header)
+            shared.append((sid, sentence, headers[header] | (subjects & anchors(sentence))))
     required = {term for _, _, hits in shared for term in hits}
     # A count noun is part of the asserted subject. Reducing every
     # "42 <noun>" to a bare scalar must not license a different outcome.

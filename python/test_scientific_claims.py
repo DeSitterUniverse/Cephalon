@@ -15,6 +15,24 @@ def verify(answer, *excerpts):
     return verify_answer_claims(answer, sources)["claims"]
 
 
+@pytest.mark.parametrize("pipe", ["|", ""])
+def test_markdown_headers_describe_each_row_but_cannot_supply_another_rows_value(pipe):
+    table = "\n".join(f"{pipe}{line}{pipe}" for line in (
+        " Priority | Example | Target ",
+        " :--- | --- | ---: ",
+        " P2 | Model fails to load | 1 business day ",
+        " P3 | Question about settings | 3 business days ",
+    ))
+    claim = "The target for a P2 priority issue where a model fails to load is 1 business day. [[src:S1]]"
+    footer = '\n## Help\nAsk: "What is the target for a model loading issue?"'
+    correct, = verify(claim, table + footer)
+    assert correct["entailment_status"] == "entailed"
+    wrong, = verify("The target for priority P2 is 3 business days. [[src:S1]]", table)
+    assert wrong["entailment_status"] != "entailed"
+    unrelated, = verify(claim, table.replace("1 business day", "pending") + "\n1 business day")
+    assert unrelated["entailment_status"] != "entailed"
+
+
 @pytest.mark.parametrize("reading", ["p−7", "− 7", "- 7", "−.7e1", "− 70e−1"])
 def test_explicit_minus_in_source_cannot_be_discarded(reading):
     evidence = f"The measured offset was {reading} mV."
