@@ -87,6 +87,10 @@ TARGET_CLAUSE = re.compile(
 )
 _EXCLUDED_SOURCE = re.compile(r"\b(?:rather than|instead of|not)\s+(?:in|by|from)\s+", re.I)
 _NEXT_TITLE = re.compile(r"\s*(?:,\s*)?(?:or|and)\s+(?:(?:in|by|from)\s+)?", re.I)
+_FILE_EXT = re.compile(r"\.(?:pdf|txt|md|csv|json|xlsx?|tsv|docx?|pptx?)$", re.I)
+_EDITION = re.compile(
+    r"\b(?:edition|version|revision|revised|updated|draft|pilot|preprint|supplement|appendix|v\d+|part\s+\w+)\b", re.I,
+)
 _DOCUMENT_PREAMBLE = re.compile(
     r"^\s*(?:among|considering|of|between)\s+(?:[a-z]+\s+){0,5}"
     r"(?:studies|papers|reports|sources|documents),\s*(?=what|which|how)", re.I,
@@ -369,7 +373,8 @@ def extract_named_document_targets(raw_query: str, *, has_exclusions: bool = Fal
 
     # "in A, not in B" is itself a source instruction. A unit lookup can
     # also name a file directly without a noun like "report" or "study".
-    unit_source = UNIT_REQUEST.search(raw_query) and re.search(r"""\b(?:in|from|by|for)\s+["“‘']""", raw_query, re.I)
+    unit = UNIT_REQUEST.search(raw_query)
+    unit_source = unit and re.search(r"""\b(?:in|from|by|for)\s+["“‘']""", raw_query, re.I)
     if not has_exclusions and not unit_source and not re.search(
         r"\b(?:target|paper|study|studies|reports\b|the\s+report\b|source|document|according\s+to|synthesi[sz]|contribut|"
         r"result|finding|method|approach|performance|limitation|compare)\w*\b",
@@ -382,6 +387,10 @@ def extract_named_document_targets(raw_query: str, *, has_exclusions: bool = Fal
     # explicit target clause already identifies the requested files.
     explicit = list(TARGET_CLAUSE.finditer(raw_query or ""))
     titles = "\n".join(m.group(1) for m in explicit) if explicit else raw_query
+    if not explicit and unit and unit_source and unit_source.start() >= unit.end():
+        # A quantity before "expressed in <unit> in <file>" may be quoted.
+        # Keep every positive title after the source preposition.
+        titles = raw_query[unit_source.start():]
     for match in QUOTED_TARGET_RE.finditer(titles or ""):
         value = next((group for group in match.groups() if group), "").strip(" \t\r\n.,;:!?()[]")
         if len(value) < 2 or value.casefold() in {"paper", "study", "source"}:
@@ -432,6 +441,7 @@ def requires_bound_title(requirement: dict[str, Any]) -> bool:
     """A shortcut reporting measurements or excluding files needs a unique identity."""
     return bool(requirement.get("named_document") and (
         requirement.get("requested_unit") or requirement.get("excluded_titles")
+        or _FILE_EXT.search(requirement.get("requested_title") or "")
     ))
 
 
@@ -447,26 +457,41 @@ def resolve_answer_title(title: str, documents: list[dict[str, Any]]) -> str | N
     if not aliases or not aliases[0]:
         return None
     full = aliases[0]
+    extension = _FILE_EXT.search(title)
     first = full.split()[0]
     ascii_slug = re.sub(r"[^a-z0-9]+", " ", full).strip()
     exact, main, truncated = set(), set(), set()
     for row in documents:
+        filename = row.get("document_path") or row.get("document_name") or ""
+        if extension and not filename.casefold().endswith(extension.group().casefold()):
+            continue
         for name in (row.get("document_name"), row.get("document_path")):
             if not name:
                 continue
             key = _normalized_identifier(re.split(r"[\\/]", name)[-1])
             if key == full:
                 exact.add(row["doc_id"])
+            elif extension:
+                continue
             elif key in aliases[1:]:
-                main.add(row["doc_id"])
+                if not _EDITION.search(full[len(key):]):
+                    main.add(row["doc_id"])
             else:
                 # An archive may prepend a collection name and sequence ID.
                 start = (" " + key + " ").find(f" {first} ")
                 if start <= 0 or not any(ch.isdigit() for ch in key[:start]):
                     continue
                 suffix = key[start:]
-                if (full.startswith(suffix) or ascii_slug.startswith(suffix)) and len(_identifier_tokens(suffix)) >= 3:
-                    truncated.add(row["doc_id"])
+                if len(_identifier_tokens(suffix)) < 3:
+                    continue
+                for variant in (full, ascii_slug):
+                    if not variant.startswith(suffix):
+                        continue
+                    # A single missing qualifier can select a different
+                    # edition. Do not infer it from the base document.
+                    rest = variant[len(suffix):]
+                    if not rest or (len(rest.split()) >= 2 and not _EDITION.search(rest)):
+                        truncated.add(row["doc_id"])
     matches = exact or (main | truncated)
     return next(iter(matches)) if len(matches) == 1 else None
 
@@ -492,6 +517,9 @@ def document_identity_matches(requirement: dict[str, Any], candidate: SourceChun
             return bool(name and any(f" {name} " in f" {value} " for value in normalized_identities))
 
         for value in excluded:
+            if extension := _FILE_EXT.search(value):
+                if not any(identity.casefold().endswith(extension.group().casefold()) for identity in identities):
+                    continue
             name = _normalized_identifier(value)
             if matches(name) and (not matches(requested) or len(requested) <= len(name)):
                 return False
@@ -575,7 +603,7 @@ def _candidate_identity_strings(candidate: SourceChunk | dict[str, Any]) -> list
 
 def _normalized_identifier(value: str) -> str:
     clean = normalize("NFKC", str(value or "")).casefold().replace("_", " ")
-    clean = re.sub(r"\.(?:pdf|txt|md|csv|json|xlsx?|tsv|docx?)$", "", clean)
+    clean = _FILE_EXT.sub("", clean)
     return " ".join(re.findall(r"[\wµμ]+", clean, flags=re.UNICODE))
 
 
