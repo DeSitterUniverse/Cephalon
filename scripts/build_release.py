@@ -59,6 +59,8 @@ def main() -> None:
     shutil.copytree(REPO_ROOT / "assets", package_dir / "assets")
     include_setup_tools(package_dir)
     run(sys.executable, "scripts/setup_retrieval_models.py", "--help", cwd=package_dir)
+    engine = package_dir / "backend" / "engine" / ("engine.exe" if os.name == "nt" else "engine")
+    run(sys.executable, "scripts/smoke_package.py", str(engine))
     if os.name != "nt":
         # Keep the icon next to the portable desktop entry as well as in the
         # asset directory. The desktop file must not capture the CI checkout

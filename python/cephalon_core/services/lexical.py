@@ -25,6 +25,27 @@ class LexicalQuery:
         return all(pattern.search(text) for pattern in self.exact)
 
 
+def _literal_pattern(literal: str) -> re.Pattern:
+    escaped = re.escape(literal)
+    escaped = re.sub(r"(?:\\ )*([<>≤≥]=?|=)(?:\\ )*", r"\\s*\1\\s*", escaped)
+    return re.compile(r"(?<!\w)" + escaped + r"(?!\w)", re.IGNORECASE)
+
+
+def protected_literals(prompt: str) -> list[re.Pattern] | None:
+    """Return distinct exact-match patterns, or decline to prune an oversized request."""
+    literals = {}
+    normalized = prompt.replace("“", '"').replace("”", '"')
+    for token in _TOKEN.finditer(normalized):
+        value = token.group(token.lastgroup).strip()
+        if token.lastgroup == "term" and not (value.isupper() and len(value) > 1 or any(c.isdigit() for c in value)):
+            continue
+        if re.search(r"\w", value):
+            literals[value.casefold()] = value
+        if len(literals) > 32 or len(value) > 256:
+            return None
+    return [_literal_pattern(value) for value in literals.values()]
+
+
 def compile_query(prompt: str, stopwords: set[str], *, keyword: bool) -> LexicalQuery:
     """Treat operators and punctuation as reader input, never as an FTS program."""
     clauses = {}
@@ -39,9 +60,7 @@ def compile_query(prompt: str, stopwords: set[str], *, keyword: bool) -> Lexical
             # A mixed natural-language search can mention several identifiers.
             # Apply strict matching for keyword mode and standalone literals.
             if keyword or token.group().strip() == prompt.strip():
-                escaped = re.escape(literal)
-                escaped = re.sub(r"(?:\\ )*([<>≤≥]=?|=)(?:\\ )*", r"\\s*\1\\s*", escaped)
-                exact.append(re.compile(r"(?<!\w)" + escaped + r"(?!\w)", re.IGNORECASE))
+                exact.append(_literal_pattern(literal))
             clauses[f'"{literal}"'] = None
             continue
         raw = token.group()

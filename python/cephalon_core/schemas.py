@@ -12,6 +12,7 @@ class Message(BaseModel):
 class RagSettings(BaseModel):
     top_k: int = 20
     rerank_top_n: int = 3
+    rerank_candidate_limit: int | None = Field(default=None, ge=1, le=256)
     max_tokens: int = 4096
     temperature: float = 0.4
     parent_target_tokens: int = 520

@@ -35,6 +35,63 @@ It does not contribute to the v2 aggregate.
 The small public regression set in `python/test_evidence_scoring.py` runs
 without model files. Keep private holdout labels separate from tuning queries.
 
+## Comparing matched measurements
+
+Run the public scorecard from the project root. It uses the Python standard
+library and performs no inference or network access.
+
+```powershell
+.venv/Scripts/python.exe scripts/benchmark_scorecard.py base.json candidate.json --output paired.json
+.venv/Scripts/python.exe scripts/benchmark_scorecard.py base.json candidate.json --groups labels.json --group-by domain --group-by category
+.venv/Scripts/python.exe -m pytest python/test_benchmark_scorecard.py
+```
+
+Supply either two exports from `/eval/runs/{id}` with per-case `results`, or
+two JSON objects keyed by an opaque case ID. Each entry represents one
+measurement. A synthetic retrieval input looks like this.
+
+```json
+{
+  "demo-01": {"recall_at_k": 1, "ndcg_at_k": 0.8, "mrr": 0.5, "elapsed": 3.1, "rerank_error": null},
+  "demo-02": {"recall_at_k": 0, "ndcg_at_k": 0, "mrr": 0, "elapsed": 1.9, "rerank_error": "degraded"}
+}
+```
+
+- Match hardware, index snapshot, top-k, prompts, model artifacts, query
+  order, response mode and timing boundaries. Use separate runs for cold
+  startup, first unique queries, later unique queries and exact repeats.
+  `elapsed` is per-case wall time in seconds. A timer around `POST /eval/runs`
+  includes API work, retrieval and persistence. It cannot identify GPU time.
+- Provide `metrics_version: 2` for flat answer rows. The script can infer v2
+  from distinctive fields such as `over_refusal` or `end_to_end_pass`. Only
+  use `--assume-v2` after checking the original grader. Explicit version or
+  top-k mismatches fail. Null conditions in the output require manual checks.
+- The default comparison requires equal ID sets. `--allow-partial` reports
+  unmatched counts and compares only shared cases. Each metric reports its
+  paired denominator and one-sided counts. Missing values stay missing.
+  Answerable and unanswerable cases have separate refusal denominators.
+  Degraded rows with scores still contribute. Inspect `errors` and missing
+  counts alongside quality, since failed runs can omit their worst cases.
+- Group metadata can come from the row, its `case` object, or a `--groups`
+  file keyed by case ID. An entry can be a label or an object containing
+  `domain`, `category`, `group`, `mode` or `workload`. Use `--group-by id_prefix`
+  only when text before the first hyphen encodes the intended group. The
+  report omits case IDs, questions, paths and error text. Group names are
+  anonymized by default. `--show-groups` can expose sensitive labels. Review
+  small groups for disclosure risk before sharing any aggregate.
+- Deltas are candidate minus baseline. Lower latency, over-refusal, invalid
+  citation rate and reranker error rate count as wins. The script computes
+  p50 and p95 at interpolated rank `(n - 1) × q`. Each 95% interval uses the
+  2.5th and 97.5th percentiles of 2,000 paired case resamples with seed 73
+  by default. A one-case group has no interval. Small samples, correlated
+  questions about the same paper and repeated timings can yield misleadingly
+  narrow intervals. A flat interval on a tiny slice cannot establish parity.
+
+The public tests use synthetic paired data, including omitted scores,
+reordered cases, malformed runs and private error messages. They verify
+scorecard arithmetic and redaction. Any retrieval or answer quality estimate
+requires actual measurements from both systems.
+
 Earlier recorded runs in this document used the former retrieval models. Their
 scores and thresholds are historical; a new run is required before making a
 quantitative quality claim about EmbeddingGemma 2 and Jina v3.5. The current production

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -14,7 +15,7 @@ import numpy as np
 from .. import storage
 from ..config import EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID, EMBEDDING_MODEL_REVISION, RERANKER_LLAMA_CPP_REVISION, RERANKER_MODEL_ID, RERANKER_PRECISION, RERANKER_REVISION, RERANKER_SCORE_TYPE, RERANKER_WORKER_SHA256, embedding_config_hash
 from ..schemas import RagSettings, SourceChunk
-from . import chat_privacy, conversation_memory, document_scope, lexical, metrics
+from . import chat_privacy, conversation_memory, document_scope, lexical, metrics, rerank_budget
 from . import observability
 from . import embedding_runtime, reranker_runtime
 from .context_assembly import assemble_hierarchical_context
@@ -46,6 +47,7 @@ EMBEDDING_INFERENCE_BATCH_SIZE = 16
 # workloads just over the old limit from cyclically evicting every cache hit
 # and repeatedly paying reranker model startup.
 RERANK_CACHE_LIMIT = 256
+_RERANK_CACHE_LOCK = threading.Lock()
 RERANK_TEXT_LIMIT = 700
 CONTEXT_REQUIREMENT_COVERAGE = 0.34
 # Compression bonuses are intentionally smaller than lexical relevance (whose
@@ -241,20 +243,34 @@ async def save_permanent_memory(app_state, conversation_id: str, message_id: str
     await asyncio.to_thread(conversation_memory.publish, app_state, conversation_id, message_id, lance_data[0])
 
 
+def _rank_by_prior(prompt: str, results: list[dict], worker_ms: float) -> list[dict]:
+    for row in results:
+        score = _retrieval_prior_score(prompt, row)
+        row.update(
+            rerank_score=None, reranker_raw_score=None, listwise_rank=None, score=score, final_score=score,
+            rerank_source="fallback", rerank_worker_ms=worker_ms,
+        )
+    return sorted(results, key=lambda row: row["score"], reverse=True)
+
+
 def rerank(app_state, prompt: str, results: list[dict]) -> list[dict]:
     if not results:
         return []
     cache_key = _rerank_cache_key(prompt, results, getattr(app_state, "settings", None))
-    cache: OrderedDict[str, list[dict]] = OrderedDict() if chat_privacy.private() else getattr(app_state, "rerank_cache", None)
-    if cache is None:
-        cache = OrderedDict()
-        app_state.rerank_cache = cache
-    cached_scores = cache.get(cache_key)
+    with _RERANK_CACHE_LOCK:
+        cache = OrderedDict() if chat_privacy.private() else getattr(app_state, "rerank_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            app_state.rerank_cache = cache
+        cached_scores = cache.get(cache_key)
+        if cached_scores is not None:
+            cache.move_to_end(cache_key)
     if cached_scores is not None and len(cached_scores) == len(results):
-        cache.move_to_end(cache_key)
         listwise_results = cached_scores
+        origin, worker_ms = "cache", 0.0
     else:
         documents = [_rerank_text(res.get("text", "")) for res in results]
+        worker_started = time.perf_counter()
         try:
             listwise_results = reranker_runtime.rerank(app_state, prompt, documents)
         except RuntimeError as exc:
@@ -266,27 +282,26 @@ def rerank(app_state, prompt: str, results: list[dict]) -> list[dict]:
                 app_state.reranker_runtime_status = runtime_status
             runtime_status["last_failure"] = str(exc)
             runtime_status["status"] = "error"
-            for res in results:
-                res["rerank_score"] = None
-                res["reranker_raw_score"] = None
-                res["listwise_rank"] = None
-                res["score"] = round(_retrieval_prior_score(prompt, res), 6)
-                res["final_score"] = res["score"]
-            return sorted(results, key=lambda item: item["score"], reverse=True)
-        cache[cache_key] = listwise_results
-        cache.move_to_end(cache_key)
-        while len(cache) > RERANK_CACHE_LIMIT:
-            cache.popitem(last=False)
-    runtime_status = getattr(app_state, "reranker_runtime_status", None)
-    if isinstance(runtime_status, dict):
-        runtime_status["status"] = "running"
-        runtime_status["last_failure"] = None
+            return _rank_by_prior(prompt, results, round((time.perf_counter() - worker_started) * 1000, 3))
+        origin, worker_ms = "worker", round((time.perf_counter() - worker_started) * 1000, 3)
+        with _RERANK_CACHE_LOCK:
+            cache[cache_key] = listwise_results
+            cache.move_to_end(cache_key)
+            while len(cache) > RERANK_CACHE_LIMIT:
+                cache.popitem(last=False)
+        # Replaying scores provides no evidence that a failed worker recovered.
+        runtime_status = getattr(app_state, "reranker_runtime_status", None)
+        if isinstance(runtime_status, dict):
+            runtime_status["status"] = "running"
+            runtime_status["last_failure"] = None
     by_index = {int(item["index"]): item for item in listwise_results}
     for listwise_rank, item in enumerate(listwise_results, start=1):
         input_index = int(item["index"])
         if input_index not in by_index or not 0 <= input_index < len(results):
             raise RuntimeError("Reranker returned an invalid candidate index.")
         res = results[input_index]
+        res["rerank_source"] = origin
+        res["rerank_worker_ms"] = worker_ms
         raw_score = float(item["score"])
         res["reranker_raw_score"] = raw_score
         res["listwise_rank"] = listwise_rank
@@ -1227,11 +1242,33 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
         }
         anchors = [row for row in candidates if row["id"] in anchor_ids]
         non_anchors = [row for row in candidates if row["id"] not in anchor_ids]
-        # Preserve the complete fused candidate set for reranking.
+        # Candidate reduction is opt-in. Retain the original listwise order.
         rerank_candidates = anchors + non_anchors
         rerank_started = time.perf_counter()
-        all_ranked = await asyncio.to_thread(rerank, app_state, prompt, rerank_candidates)
-        _attach_document_identities(app_state, all_ranked)
+        await asyncio.to_thread(_attach_document_identities, app_state, rerank_candidates)
+        shortlist_started = time.perf_counter()
+        submitted, budget = rerank_budget.shortlist(
+            prompt, rerank_candidates, requirements,
+            limit=settings.rerank_candidate_limit, final_count=settings.rerank_top_n,
+        )
+        trace["rerank_budget"] = budget
+        trace["latency"]["rerank_shortlist_ms"] = round((time.perf_counter() - shortlist_started) * 1000, 3)
+        all_ranked = await asyncio.to_thread(rerank, app_state, prompt, submitted)
+        origin = all_ranked[0].get("rerank_source") if all_ranked else "empty"
+        worker_ms = all_ranked[0].get("rerank_worker_ms", 0.0) if all_ranked else 0.0
+        trace["rerank_source"] = origin
+        trace["latency"]["rerank_worker_ms"] = worker_ms
+        if budget["omitted_count"]:
+            if origin == "fallback":
+                # Pruning only saves worker time. When the worker is down,
+                # score the complete pool using the inexpensive retrieval prior.
+                all_ranked = _rank_by_prior(prompt, rerank_candidates, worker_ms)
+            else:
+                submitted_ids = {row["id"] for row in submitted}
+                trace["unused_candidates"].extend(
+                    {**_trace_candidate(row, rank), "reason": "outside rerank candidate budget"}
+                    for rank, row in enumerate(rerank_candidates, start=1) if row["id"] not in submitted_ids
+                )
         trace["latency"]["rerank_ms"] = round((time.perf_counter() - rerank_started) * 1000, 2)
         if memory_only:
             reranked = all_ranked[:settings.rerank_top_n]
@@ -1493,6 +1530,9 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
             "query_length": len(prompt),
             "subquery_count": len(subqueries),
             "retrieval_latency_ms": elapsed_ms,
+            "rerank_source": trace.get("rerank_source"),
+            "rerank_budget": trace.get("rerank_budget"),
+            "rerank_worker_ms": trace["latency"].get("rerank_worker_ms"),
             "search_modes": search_modes,
             "source_count": len(all_sources),
             "scores": [source.score for source in all_sources],
