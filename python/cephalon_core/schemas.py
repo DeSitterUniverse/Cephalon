@@ -1,6 +1,6 @@
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 from urllib.parse import urlparse
 
 
@@ -306,6 +306,11 @@ class EvalItem(BaseModel):
     id: str
     question: str
     expected_doc_ids: list[str] = Field(default_factory=list)
+    document_id_map: dict[str, str] = Field(
+        default_factory=dict, exclude=True,
+        validation_alias=AliasChoices("document_id_map", "_resolved_doc_ids_by_key"),
+        description="Manifest keys mapped to the indexed document IDs in expected_doc_ids.",
+    )
     expected_chunk_ids: list[str] = Field(default_factory=list)
     reference_answer: str | None = None
     tags: list[str] = Field(default_factory=list)
@@ -326,6 +331,27 @@ class EvalItem(BaseModel):
         default=False,
         description="Execute this case three times for latency variance without duplicate grading.",
     )
+
+    @model_validator(mode="after")
+    def resolve_evidence_documents(self) -> Self:
+        """Store gold labels in the same ID space as the captured sources."""
+        if not self.document_id_map:
+            return self
+        expected = set(self.expected_doc_ids)
+        resolved = []
+        for target in self.gold_evidence:
+            key = target.doc_id
+            if key is None:
+                resolved.append(target)
+                continue
+            doc_id = self.document_id_map.get(key, key)
+            if not doc_id or doc_id not in expected:
+                raise ValueError("Gold evidence must resolve to an expected document.")
+            if key in expected and key != doc_id:
+                raise ValueError("A manifest key cannot override an indexed document ID.")
+            resolved.append(target.model_copy(update={"doc_id": doc_id}))
+        self.gold_evidence = resolved
+        return self
 
 
 class EvalRunRequest(BaseModel):

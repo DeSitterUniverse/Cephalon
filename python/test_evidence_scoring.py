@@ -3,9 +3,11 @@
 import sqlite3
 
 import pytest
+from pydantic import ValidationError
 
 from cephalon_core import storage
 from cephalon_core.config import Settings
+from cephalon_core.schemas import EvalItem
 from cephalon_core.services import evaluation
 
 
@@ -13,6 +15,45 @@ WORKBOOK = {"doc_id": "gold", "document_version": "v1", "table_id": "measurement
 GOLD_CELL = {**WORKBOOK, "id": "E1", "source_kind": "cell", "cell_refs": ["Sheet1!B2"]}
 ITEM = {"expected_doc_ids": ["gold"], "gold_evidence": [GOLD_CELL], "accepted_answers": ["20 kg"]}
 SOURCE = {**GOLD_CELL, "source_id": "S1", "evidence_text": "The payload weighed 20 kg."}
+
+
+@pytest.mark.parametrize("field", ["document_id_map", "_resolved_doc_ids_by_key"])
+def test_manifest_keys_are_resolved_before_scoring_and_persistence(field):
+    case = {
+        **ITEM, "id": "mass", "question": "What was the mass?",
+        field: {"manifest-key": "gold"},
+        "gold_evidence": [{**GOLD_CELL, "doc_id": "manifest-key"}],
+    }
+    item = EvalItem.model_validate(case).model_dump()
+    assert item["gold_evidence"][0]["doc_id"] == "gold"
+    assert case["gold_evidence"][0]["doc_id"] == "manifest-key"
+    assert field not in item
+    scores = evaluation.answer_metrics(item=item, answer="The payload weighed 20 kg. [[src:S1]]", sources=[SOURCE])
+    assert scores["citation_evidence_recall"] == scores["cell_citation_recall"] == 1
+    wrong = {**SOURCE, "doc_id": "manifest-key"}
+    scores = evaluation.answer_metrics(item=item, answer="The payload weighed 20 kg. [[src:S1]]", sources=[wrong])
+    assert scores["citation_evidence_recall"] == scores["cell_citation_recall"] == 0
+
+
+@pytest.mark.parametrize(("key", "mapping"), [
+    ("unknown", {"paper": "gold"}),
+    ("paper", {"paper": "wrong"}),
+    ("gold", {"gold": "other"}),
+])
+def test_manifest_map_rejects_missing_unexpected_and_shadowed_document_ids(key, mapping):
+    with pytest.raises(ValidationError, match="document"):
+        EvalItem.model_validate({
+            **ITEM, "id": "mass", "question": "What was the mass?", "expected_doc_ids": ["gold", "other"],
+            "document_id_map": mapping, "gold_evidence": [{**GOLD_CELL, "doc_id": key}],
+        })
+
+
+def test_numeric_grader_respects_complete_units_and_unicode_signs():
+    item = {"numeric_assertions": [{"expected_value": 7, "unit": "m"}]}
+    for answer in ("7 m/s", "7 m^2", "−7 m"):
+        assert evaluation.answer_metrics(item=item, answer=answer, sources=[])["numeric_accuracy"] == 0
+    signed = {"numeric_assertions": [{"expected_value": -7, "unit": "μV"}]}
+    assert evaluation.answer_metrics(item=signed, answer="−7 µV", sources=[])["numeric_accuracy"] == 1
 
 
 @pytest.mark.parametrize("other", [

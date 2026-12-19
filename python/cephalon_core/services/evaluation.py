@@ -20,6 +20,7 @@ from .. import storage
 from ..schemas import SourceChunk
 from .claim_verification import SOURCE_TAG_PATTERN, strip_hidden_reasoning, verify_answer_claims
 from .support import SOURCE_LIKE_PATTERN
+from .table_models import measurement_pattern
 
 METRICS_VERSION = 2
 
@@ -244,10 +245,10 @@ def _numeric_match(assertion: dict[str, Any], text: str) -> bool:
     expected = float(assertion["expected_value"])
     tolerance = max(0.0, float(assertion.get("tolerance", 0)))
     unit = str(assertion.get("unit") or "").strip()
-    for match in NUMBER_PATTERN.finditer(text):
-        if unit and not re.match(rf"\s*{re.escape(unit)}(?!\w)", text[match.end():]):
-            continue
-        if abs(float(match.group().replace(",", "")) - expected) <= tolerance:
+    pattern = measurement_pattern(unit) if unit else NUMBER_PATTERN
+    for match in pattern.finditer(text.replace("−", "-")):
+        value = match.group(1) if unit else match.group()
+        if abs(float(value.replace(",", "")) - expected) <= tolerance:
             return True
     return False
 

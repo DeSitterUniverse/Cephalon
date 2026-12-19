@@ -41,6 +41,31 @@ It does not contribute to the v2 aggregate.
 The small public regression set in `python/test_evidence_scoring.py` runs
 without model files. Keep private holdout labels separate from tuning queries.
 
+### Resolving manifest keys
+
+For a corpus imported on a different machine, send the current indexed IDs in
+`expected_doc_ids`. If a target in `gold_evidence` still uses a manifest key,
+provide the explicit mapping on that evaluation item. For example, a case for
+the file identified by `paper-a` can use the following fields.
+
+```json
+{
+  "id": "mass",
+  "question": "What was the payload mass?",
+  "expected_doc_ids": ["local-42"],
+  "document_id_map": {"paper-a": "local-42"},
+  "gold_evidence": [{"id": "E1", "doc_id": "paper-a", "page_number": 2, "text_contains": ["20 kg"]}],
+  "accepted_answers": ["20 kg"]
+}
+```
+
+The evaluator also accepts the runner's `_resolved_doc_ids_by_key` field.
+With a map, each supplied gold document must resolve to an expected ID.
+An alias cannot change the meaning of an existing indexed ID. The saved
+case uses resolved IDs. No mapping is applied to the model's citations.
+Rerun evaluations that compared manifest keys with indexed IDs before using
+their evidence scores. Document retrieval scores are unaffected.
+
 ## Comparing matched measurements
 
 Run the public scorecard from the project root. It uses the Python standard
