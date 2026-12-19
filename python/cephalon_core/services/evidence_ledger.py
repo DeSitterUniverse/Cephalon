@@ -82,8 +82,14 @@ QUOTED_TARGET_RE = re.compile(
     re.UNICODE,
 )
 TARGET_CLAUSE = re.compile(
-    r"\buse\s+(?:the\s+)?(.{2,240}?)\s+as\s+(?:the\s+)?target(?:\s+(?:paper|study|source|document))?\b",
+    r"\buse\s+(?:the\s+)?(.{2,240}?)\s+as\s+(?:the\s+)?target(?:\s+(?:paper|study|source|document|report))?\b",
     re.IGNORECASE,
+)
+_EXCLUDED_SOURCE = re.compile(r"\b(?:rather than|instead of|not)\s+(?:in|by|from)\s+", re.I)
+_NEXT_TITLE = re.compile(r"\s*(?:,\s*)?(?:or|and)\s+(?:(?:in|by|from)\s+)?", re.I)
+_DOCUMENT_PREAMBLE = re.compile(
+    r"^\s*(?:among|considering|of|between)\s+(?:[a-z]+\s+){0,5}"
+    r"(?:studies|papers|reports|sources|documents),\s*(?=what|which|how)", re.I,
 )
 EVIDENCE_MARKER_RE = re.compile(
     r"\b(?:introduc\w*|propos\w*|present\w*|develop\w*|contribut\w*|"
@@ -274,6 +280,28 @@ def build_evidence_ledger(
     }
 
 
+def _without_excluded_titles(query: str) -> tuple[str, list[str]]:
+    """Remove quoted source attributions, preserving comparisons of actual facts."""
+    parts = []
+    excluded = []
+    cursor = 0
+    for clause in _EXCLUDED_SOURCE.finditer(query):
+        if clause.start() < cursor or not QUOTED_TARGET_RE.search(query, 0, clause.start()):
+            continue
+        title = QUOTED_TARGET_RE.match(query, clause.end())
+        if not title:
+            continue
+        parts.append(query[cursor:clause.start()])
+        while title and len(excluded) < MAX_REQUIREMENTS:
+            excluded.append(title.group()[1:-1].strip())
+            cursor = title.end()
+            join = _NEXT_TITLE.match(query, cursor)
+            title = QUOTED_TARGET_RE.match(query, join.end()) if join else None
+        if len(excluded) >= MAX_REQUIREMENTS:
+            break
+    return " ".join([*parts, query[cursor:]]), excluded
+
+
 def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[dict[str, Any]]:
     """Return bounded requirements, giving each explicitly named paper its own slot.
 
@@ -283,16 +311,25 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
     selected context omits one of them.
     """
 
-    named_targets = extract_named_document_targets(raw_query)
+    scoped, excluded = _without_excluded_titles(raw_query)
+    named_targets = extract_named_document_targets(scoped)
     if named_targets:
         # A title identifies the source, never the fact. In particular, a
         # title containing "results" must not turn a lookup into a synthesis.
-        question = TARGET_CLAUSE.sub(" ", raw_query)
+        question = TARGET_CLAUSE.sub(" ", scoped)
         for title in named_targets:
             question = re.sub(rf'["“‘\x27]{re.escape(title)}["”’\x27]', " ", question, flags=re.IGNORECASE)
         question = " ".join(question.split()).strip(" .;,")
+        if excluded:
+            question = _DOCUMENT_PREAMBLE.sub("", question)
         section = section_overview.requested(question)
         evidence_need = [] if section else requested_evidence_needs(question)
+        # A broad request for a paper's reported finding has no literal
+        # topic terms. Never apply this rule to a specific value or entity.
+        if not evidence_need and re.search(r"\breport(?:ed|s)?\b", question, re.I) and not (
+            _fact_terms(question) - {"author", "specifically", "precisely", "exactly", "report"}
+        ):
+            evidence_need = ["result"]
         unit = UNIT_REQUEST.search(question)
         return [
             {
@@ -302,6 +339,7 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
                 "named_document": True,
                 "requested_title": title,
                 "requested_aliases": document_aliases(title),
+                **({"excluded_titles": excluded} if excluded else {}),
                 **({"requested_section": section} if section else {}),
                 "evidence_need": ["value"] if unit else evidence_need,
                 **({"requested_unit": unit.group(1)} if unit else {}),
@@ -328,7 +366,7 @@ def extract_named_document_targets(raw_query: str) -> list[str]:
     """Extract explicit quoted paper/study targets in first-use order."""
 
     if not re.search(
-        r"\b(?:target|paper|study|studies|source|according\s+to|synthesi[sz]|contribut|"
+        r"\b(?:target|paper|study|studies|reports\b|the\s+report\b|source|according\s+to|synthesi[sz]|contribut|"
         r"result|finding|method|approach|performance|limitation|compare)\w*\b",
         raw_query,
         re.IGNORECASE,
@@ -395,11 +433,23 @@ def document_identity_matches(requirement: dict[str, Any], candidate: SourceChun
 
     if not requirement.get("named_document"):
         return True
-    if resolved := requirement.get("resolved_doc_id"):
-        return (candidate.get("doc_id") if isinstance(candidate, dict) else candidate.doc_id) == resolved
     aliases = requirement.get("requested_aliases") or document_aliases(str(requirement.get("requested_title") or ""))
     identities = _candidate_identity_strings(candidate)
     normalized_identities = [_normalized_identifier(value) for value in identities]
+    if excluded := requirement.get("excluded_titles"):
+        names = [_normalized_identifier(re.split(r"[\\/]", value)[-1]) for value in identities]
+        requested = _normalized_identifier(requirement["requested_title"])
+        # A short title can also be the prefix of a later edition. Prefer
+        # the longest complete identity over a shared prefix in either order.
+        def matches(name: str) -> bool:
+            return bool(name and any(f" {name} " in f" {value} " for value in names))
+
+        for value in excluded:
+            name = _normalized_identifier(value)
+            if matches(name) and (not matches(requested) or len(requested) <= len(name)):
+                return False
+    if resolved := requirement.get("resolved_doc_id"):
+        return (candidate.get("doc_id") if isinstance(candidate, dict) else candidate.doc_id) == resolved
     identity_tokens = set().union(*(_identifier_tokens(value) for value in identities)) if identities else set()
     for alias in aliases:
         normalized_alias = _normalized_identifier(alias)

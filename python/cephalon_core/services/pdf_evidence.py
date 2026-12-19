@@ -121,7 +121,8 @@ def supplements(
     named = [r for r in requirements if r.get("named_document")]
     query = ledger.TARGET_CLAUSE.sub(" ", prompt)
     for item in named:
-        query = re.sub(re.escape(item["requested_title"]), " ", query, flags=re.IGNORECASE)
+        for title in [item["requested_title"], *item.get("excluded_titles", [])]:
+            query = re.sub(re.escape(title), " ", query, flags=re.IGNORECASE)
     terms = _terms(query)
     documents: dict[str, list[SourceChunk]] = {}
     for source in sources:

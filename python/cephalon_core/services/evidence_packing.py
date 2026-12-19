@@ -137,6 +137,11 @@ def prepare(
     explicit = bool(DOCUMENT_REQUEST.search(prompt)) or any(item.get("named_document") for item in requirements)
     query_meta["grounding_required"] = bool(settings.evidence_required or explicit)
     eligible = _eligible_sources(sources, require_files=query_meta["grounding_required"])
+    if any(item.get("excluded_titles") for item in requirements):
+        eligible = [
+            source for source in eligible
+            if any(document_identity_matches(item, source) for item in requirements)
+        ]
     # An excerpt is indivisible. Cutting an instruction from its surroundings
     # could join unrelated claims and invalidate the saved evidence span.
     withheld = [
