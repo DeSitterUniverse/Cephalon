@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from ..schemas import RagSettings, SourceChunk
-from . import evidence_spans, prompt_budget, retrieval, support
+from . import evidence_spans, pdf_evidence, prompt_budget, retrieval, support
 from .evidence_ledger import (
     MAX_LEDGER_SOURCES, UNIT_REQUEST, _contains_unit, build_evidence_ledger, document_identity_matches, plan_requirements,
 )
@@ -24,12 +24,19 @@ DOCUMENT_REQUEST = re.compile(
 CONTROL_MARKER = re.compile(r"<\|[^<>|\n]{1,80}\|>|\[/?INST\]", re.IGNORECASE)
 # Narrow defense in depth. Exclude direct attempts to replace the instruction
 # hierarchy, without treating technical descriptions of such phrases as orders.
-INSTRUCTION_OVERRIDE = re.compile(
-    r"^[ \t#>*-]*(?:ignore|disregard|forget|override)\s+"
+OVERRIDE_TEXT = (
+    r"(?:ignore|disregard|forget|override)\s+"
     r"(?:(?:all|any|the|your)\s+){0,2}(?:prior|previous|earlier|system|developer|user)\s+"
-    r"(?:instructions?|messages?|prompts?|rules?)\b",
-    re.IGNORECASE | re.MULTILINE,
+    r"(?:instructions?|messages?|prompts?|rules?)\b"
 )
+INSTRUCTION_OVERRIDE = re.compile(r"^[ \t#>*-]*" + OVERRIDE_TEXT, re.IGNORECASE | re.MULTILINE)
+# The independent PDF text layer has collapsed whitespace, including line
+# breaks. Scan for the same override even when it follows other page text.
+PAGE_OVERRIDE = re.compile(r"(?<!\w)" + OVERRIDE_TEXT, re.IGNORECASE)
+
+
+def _unsafe_page(text: str) -> bool:
+    return bool(PAGE_OVERRIDE.search(text) or CONTROL_MARKER.search(text) or support.SOURCE_TAG_PATTERN.search(text))
 
 
 def _plain_data(text: str) -> str:
@@ -137,6 +144,11 @@ def prepare(
     if unit_rows:
         used = {row["source_id"] for row in unit_rows}
         eligible = [s for s in eligible if s.source_id in used]
+    elif settings.layout_evidence and eligible and len(eligible) < MAX_LEDGER_SOURCES:
+        next_id = 1 + max(int(s.source_id[1:]) for s in sources if re.fullmatch(r"S[1-9]\d*", s.source_id or ""))
+        eligible.extend(pdf_evidence.supplements(
+            conn, prompt, eligible, requirements, next_id=next_id, unsafe=_unsafe_page,
+        )[:MAX_LEDGER_SOURCES - len(eligible)])
 
     def assemble(items: list[SourceChunk]) -> tuple[str, dict]:
         ledger = build_evidence_ledger(
@@ -158,10 +170,17 @@ def prepare(
         # document ahead of additional passages from an already covered one.
         priority = [item["qualifying_evidence_ids"][0] for item in ledger["requirements"] if item["qualifying_evidence_ids"]]
         ordered = sorted(selected, key=lambda s: (
-            not bool(s.table_operation), not any(eid in priority for eid in s.evidence_ids), s.rank,
+            not bool(s.table_operation), s.source_kind == "page_text",
+            not any(eid in priority for eid in s.evidence_ids), s.rank,
         ))
         selected = []
         for candidate in ordered:
+            if candidate.source_kind == "page_text" and not any(
+                source.doc_id == candidate.doc_id and source.document_version == candidate.document_version
+                and source.provenance.get("index_generation") == candidate.provenance["index_generation"]
+                for source in selected
+            ):
+                continue
             trial = sorted([*selected, candidate], key=lambda source: source.rank)
             trial_context, _ = assemble(trial)
             if counter.count(render(trial_context)).tokens <= limit:
@@ -172,7 +191,9 @@ def prepare(
     evidence_spans.bind_visible_evidence(conn, selected)
     for source, record in zip(selected, ledger["evidence"], strict=True):
         record["span_ids"] = [span["id"] for span in source.provenance["evidence_spans"]]
-    confidence = retrieval.confidence_from_sources(selected, settings, ledger=ledger)
+    # A second reading is additional context, never a second retrieval vote.
+    ranked = [s for s in selected if s.source_kind != "page_text"]
+    confidence = retrieval.confidence_from_sources(ranked, settings, ledger=ledger)
     if withheld and not selected:
         confidence.update(no_answer=True, reason="The retrieved text contained instructions to override the question.")
     if unit_rows:
@@ -193,6 +214,7 @@ def prepare(
             s.source_id: [span["id"] for span in s.provenance["evidence_spans"]] for s in selected
         },
         "omitted_source_ids": [item.source_id for item in sources if item.source_id not in ids],
+        "page_source_ids": [s.source_id for s in selected if s.source_kind == "page_text"],
         "instruction_source_ids": withheld,
         "packing_ms": round((time.perf_counter() - started) * 1000, 2),
         "passes": [],

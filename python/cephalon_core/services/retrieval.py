@@ -960,6 +960,7 @@ def compress_context(
                 )
             preservation_bonus = _preservation_bonus(block_type, text)
             candidates.append({
+                "ordinal": len(candidates),
                 "source_id": source.source_id,
                 "sentence": text,
                 "terms": block_terms,
@@ -1053,6 +1054,9 @@ def compress_context(
 
     total_sentences = len(candidates)
     relevant_total = sum(1 for item in candidates if item["relevant"])
+    # Relevance decides membership. Render the selected sentences in their
+    # original order so qualifications and corrections keep their meaning.
+    kept.sort(key=lambda item: item["ordinal"])
     compressed = "\n".join(f"[[src:{item['source_id']}]] {item['sentence']}" for item in kept)
     evidence_by_source: dict[str, list[str]] = {}
     for item in kept:

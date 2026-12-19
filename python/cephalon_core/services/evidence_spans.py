@@ -11,7 +11,7 @@ from typing import Any
 
 from .. import storage
 from ..schemas import SourceChunk
-from . import document_scope, pdf_parser
+from . import document_scope, pdf_evidence, pdf_parser
 
 
 def page_region(row) -> tuple[float, float, float, float] | None:
@@ -40,7 +40,7 @@ def _origin_ids(source: SourceChunk) -> tuple[str, ...]:
 
 def _published_chunks(conn, sources: list[SourceChunk]) -> dict[str, dict]:
     ids = list(dict.fromkeys(
-        item for source in sources if source.document_version and not source.table_id
+        item for source in sources if source.document_version and not source.table_id and source.source_kind != "page_text"
         for item in _origin_ids(source)
     ))
     if not ids or conn is None:
@@ -73,8 +73,11 @@ def _locator(text: str, chunks: list[dict]) -> dict[str, Any]:
     return candidates[0] if candidates else {"resolution": "unresolved"}
 
 
-def _ranges(source: SourceChunk, chunks: list[dict]):
+def _ranges(conn, source: SourceChunk, chunks: list[dict]):
     text = source.evidence_text
+    if source.source_kind == "page_text":
+        yield 0, len(text), pdf_evidence.locator(conn, source)
+        return
     if source.table_id and source.cells:
         yield 0, len(text), {
             "resolution": "typed", "chunk_id": source.chunk_id, "table_id": source.table_id,
@@ -110,7 +113,7 @@ def bind_visible_evidence(conn, sources: list[SourceChunk]) -> None:
             and published[key]["active_generation"] == source.provenance.get("index_generation")
         ]
         spans = []
-        for start, end, locator in _ranges(source, chunks):
+        for start, end, locator in _ranges(conn, source, chunks):
             identity = {
                 "doc_id": source.doc_id, "document_version": source.document_version, **locator,
                 "text_sha256": hashlib.sha256(source.evidence_text[start:end].encode("utf-8")).hexdigest(),
