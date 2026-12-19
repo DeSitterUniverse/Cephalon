@@ -1,28 +1,35 @@
 # First launch
 
-Open Cephalon and choose Settings. The library, saved chats and keyword search work without a chat server. Model downloads are explicit. The packaged backend runs from the application directory. Files, settings and indexes default to `~/cephalon-data`.
+From the extracted release folder, run `cephalon-launch.cmd` on Windows or `./cephalon-launch.sh` on Linux. Cephalon opens with the library, saved chats and keyword search available even before you install a model. Files, settings and indexes default to `~/cephalon-data`.
 
 | Component | Default loopback port | Owner |
 | --- | --- | --- |
-| Chat generation via llama.cpp | 8080 | The user starts the chat server |
+| Qwen3.5 4B Q5_K_M chat | 8080 | Cephalon, on request |
 | EmbeddingGemma 2 text, Q8_0 | 8090 | Cephalon |
 | Jina reranker v3.5 worker | 8091 | Cephalon |
 | Local Cephalon API | 8765 | Cephalon |
 
-## Set up retrieval
+## Install and start Qwen
 
-The release includes [the operations guide](docs/rag/operations.md), installer and worker. From the extracted directory, use a Python 3.14 environment for the installer. Install `uv` for the isolated worker. The pinned Jina runtime also requires Git, CMake, a C++ toolchain and the Vulkan SDK. Check the model licenses before downloading.
+Qwen3.5 4B Q5_K_M is the default local chat model. It uses about 3.15 GB of disk space for weights, plus the llama.cpp runtime. From the extracted directory, use a Python 3.14 environment to run the installer. These commands download the pinned files and verify them. If you already installed the b11456 runtime for embedding, you can skip the last command.
 
 ```sh
 python -m pip install -r requirements-setup.txt
-python scripts/setup_retrieval_models.py --help
+python scripts/setup_retrieval_models.py qwen
+python scripts/setup_retrieval_models.py llama
 ```
 
-Follow the platform instructions in the guide. Restart Cephalon after installing runtimes. Check each component in Settings before importing a folder. If the reranker fails, keyword search remains available and hybrid search can continue with reduced ranking quality. Use **Reindex stale** to check file hashes and update changed files.
+If you have the pinned files locally, follow the [offline installation steps](docs/rag/operations.md#install-local-qwen). Open **Settings → Chat model → Local Qwen**, choose **Check installation** if shown, then **Start Qwen**. The model loads on demand with an 8,192-token context and reasoning disabled. The context includes the question, chat history, evidence and answer.
 
-## Connect a chat server
+## Set up document retrieval
 
-Run a compatible llama.cpp server bound to loopback, select its URL and context limit in Settings and connect. The context must fit both the evidence and the answer. For a first run try 8,192 tokens. The chat model is independent of the embedding and reranking models. Changing chat models does not require reindexing.
+Follow the [retrieval setup guide](docs/rag/operations.md#retrieval-setup) for EmbeddingGemma and Jina. They run separately from Qwen. The isolated Jina worker needs `uv`. Building its pinned runtime also requires Git, CMake, a C++ toolchain and the Vulkan SDK.
+
+Restart Cephalon after installing retrieval runtimes. Check each component in Settings before importing a folder. If Jina fails, keyword search remains available and hybrid search can continue with reduced ranking quality. Use **Reindex stale** to check file hashes and update changed files.
+
+## Use your own chat server
+
+Choose **Settings → Chat model → External server**, enter your llama.cpp endpoint and context limit, select **Save external endpoint**, then **Connect**. A remote server receives the text you send for inference. Review its address before confirming. To switch back, select **Local Qwen → Reset to recommended Qwen**. Switching chat models does not require reindexing.
 
 ## Local data
 

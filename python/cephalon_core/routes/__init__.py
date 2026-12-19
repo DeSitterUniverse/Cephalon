@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from .. import chat_store, storage
-from ..services import chat_privacy
+from ..services import chat_privacy, managed_chat
 from ..schemas import EvalRunRequest, IngestRequest, LlamaServerSettings, LoadModelRequest, QueryRequest, RagSettings
 from ..services import document_scope, embedding_runtime, evaluation, generation, ingestion, metrics, models, observability, reranker_runtime, retrieval, retrieval_control, support
 from ..services.claim_verification import strip_hidden_reasoning
@@ -291,11 +291,15 @@ async def ingest_obsidian_vault(request: Request):
 
 
 @router.post("/models/load")
-def load_model(request: Request, req: LoadModelRequest):
+async def load_model(request: Request, req: LoadModelRequest):
     app_state = state(request)
     if app_state.startup_error:
         raise HTTPException(status_code=503, detail=app_state.startup_error)
-    models.load_llm(app_state, req.model)
+    async with _chat_lock(app_state):
+        if app_state.active_queries:
+            raise HTTPException(status_code=409, detail="Finish or stop the current answer before connecting.")
+        await asyncio.to_thread(models.load_llm, app_state, req.model)
+        backend = await asyncio.to_thread(models.llama_backend_info, app_state, probe=True)
     return {
         "status": "loaded",
         "active_model": getattr(app_state, "active_model_name", None),
@@ -303,8 +307,34 @@ def load_model(request: Request, req: LoadModelRequest):
         "active_model_context_tokens": getattr(app_state, "active_model_context_tokens", None),
         "last_model_load_error": getattr(app_state, "last_model_load_error", None),
         "last_model_error": getattr(app_state, "last_model_error", None),
-        "llama_backend": models.llama_backend_info(app_state, probe=True),
+        "llama_backend": backend,
     }
+
+
+def _chat_lock(app_state) -> asyncio.Lock:
+    # Serialize configuration changes with the gap between probing a server and
+    # registering an answer. The generation lock is held by worker threads only.
+    if not hasattr(app_state, "chat_lock"):
+        app_state.chat_lock = asyncio.Lock()
+    return app_state.chat_lock
+
+
+@router.post("/models/unload")
+async def unload_model(request: Request):
+    app_state = state(request)
+
+    def stop():
+        with app_state.model_runtime.exclusive():
+            managed_chat.stop(app_state)
+            models.reset_connection(app_state)
+
+    async with _chat_lock(app_state):
+        if not app_state.llama_server_settings.managed:
+            raise HTTPException(status_code=409, detail="Cephalon can only stop its own local model.")
+        if app_state.active_queries:
+            raise HTTPException(status_code=409, detail="Finish or stop the current answer before unloading Qwen.")
+        await asyncio.to_thread(stop)
+    return {"status": "stopped"}
 
 
 @router.get("/models/server")
@@ -315,17 +345,24 @@ def get_llama_server_settings(request: Request):
 @router.put("/models/server")
 async def put_llama_server_settings(request: Request, server_settings: LlamaServerSettings):
     app_state = state(request)
+    if server_settings.managed:
+        server_settings = managed_chat.defaults(app_state.settings)
     if not server_settings.local and not server_settings.allow_remote:
         raise HTTPException(status_code=422, detail="Approve sending prompts and documents to this remote server first.")
-    if app_state.active_queries:
-        raise HTTPException(status_code=409, detail="Finish or stop the current answer before changing servers.")
-    saved = storage.save_llama_server_settings(app_state.sqlite, server_settings)
-    app_state.llama_server_settings = saved
-    app_state.active_model_name = None
-    app_state.active_context_tokens = None
-    app_state.active_model_context_tokens = None
-    app_state.last_model_load_error = None
-    app_state.last_model_error = None
+
+    def switch():
+        with app_state.model_runtime.exclusive():
+            saved = storage.save_llama_server_settings(app_state.sqlite, server_settings)
+            if not saved.managed:
+                managed_chat.stop(app_state)
+            app_state.llama_server_settings = saved
+            models.reset_connection(app_state)
+            return saved
+
+    async with _chat_lock(app_state):
+        if app_state.active_queries:
+            raise HTTPException(status_code=409, detail="Finish or stop the current answer before changing servers.")
+        saved = await asyncio.to_thread(switch)
     await app_state.event_bus.publish("llama_server", saved.model_dump())
     return saved
 
@@ -520,7 +557,7 @@ async def chat_and_remember(request: Request, req: QueryRequest):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt is required.")
     if not req.model.strip():
-        raise HTTPException(status_code=400, detail="Connect to the configured external llama.cpp server before querying.")
+        raise HTTPException(status_code=400, detail="Start Qwen or connect a chat server before querying.")
 
     if req.private and (req.conversation_id or req.regenerate_message_id):
         raise HTTPException(status_code=400, detail="A private session cannot modify a saved conversation.")
@@ -550,17 +587,15 @@ async def chat_and_remember(request: Request, req: QueryRequest):
         raise HTTPException(status_code=503, detail=app_state.retrieval_error)
     if retrieval_route["retrieve"] and _retrieval_index_unavailable(app_state, req.document_ids):
         raise HTTPException(status_code=409, detail="The embedding index has no current documents. Reindex documents before querying retrieval.")
-    destination = getattr(app_state, "llama_server_settings", None)
-    await asyncio.to_thread(_ensure_query_model_loaded, app_state, req.model)
-    if destination is not getattr(app_state, "llama_server_settings", None):
-        raise HTTPException(status_code=409, detail="Chat server changed. Connect and retry.")
     cancellation = generation.CompletionCancellation()
-    if not hasattr(app_state, "active_queries"):
-        app_state.active_queries = {}
     request_id = req.request_id or str(uuid.uuid4())
-    if request_id in app_state.active_queries:
-        raise HTTPException(status_code=409, detail="Query request ID is already active.")
-    app_state.active_queries[request_id] = cancellation
+    async with _chat_lock(app_state):
+        if not hasattr(app_state, "active_queries"):
+            app_state.active_queries = {}
+        if request_id in app_state.active_queries:
+            raise HTTPException(status_code=409, detail="Query request ID is already active.")
+        await asyncio.to_thread(_ensure_query_model_loaded, app_state, req.model)
+        app_state.active_queries[request_id] = cancellation
 
     async def response_stream():
         answer_parts: list[str] = []
@@ -774,11 +809,15 @@ async def _cancel_on_disconnect(
                 pending = asyncio.create_task(asyncio.to_thread(_next_event, events))
             while True:
                 done, _ = await asyncio.wait({pending}, timeout=0.1)
+                # A stopped socket can finish this read with an exception or
+                # buffered text. Neither belongs to the cancelled answer.
+                if cancellation is not None and cancellation.is_cancelled():
+                    return
                 if done:
                     event = pending.result()
                     pending = None
                     break
-                if (cancellation is not None and cancellation.is_cancelled()) or await request.is_disconnected():
+                if await request.is_disconnected():
                     return
             if event is _END_OF_EVENTS:
                 completed = True

@@ -218,12 +218,7 @@ impl NativeApp {
             .flex_col()
             .gap_2()
             .flex_1()
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(muted())
-                    .child("External llama.cpp"),
-            )
+            .child(self.render_chat_settings(cx))
             .child(detail_line("HTTP API", self.api.base_url(), faint()))
             .child(
                 div()
@@ -265,58 +260,6 @@ impl NativeApp {
                     .on_click(cx.listener(|app,_,_,cx|app.update_text_size(1.,cx)))))
             .child(div().text_color(muted()).text_size(px(12.)).child("Ctrl + K  Search   ·   Ctrl + L  Composer\nCtrl + N  New chat   ·   Ctrl + .  Stop\nAlt + ← / →  Browse evidence   ·   Esc  Close"))
             .child(self.storage_summary(cx))
-            .child(Input::new(&self.inputs.get(InputTarget::ServerUrl)).id("server-url"))
-            .child(Input::new(&self.inputs.get(InputTarget::ModelName)).id("model-name"))
-            .child(div().id("server-context").child(NumberInput::new(
-                &self.inputs.get(InputTarget::ContextTokens),
-            )))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        Button::new("save-server")
-                            .label("Save endpoint")
-                            .secondary()
-                            .on_click(cx.listener(|this, _, window, cx| this.save_server_settings(window,cx))),
-                    )
-                    .child(
-                        Button::new("load-model")
-                            .label("Connect model")
-                            .primary()
-                            .on_click(cx.listener(|this, _, _, cx| this.connect_model(cx))),
-                    ),
-            )
-            .child(if self.data.models.models.is_empty() {
-                div()
-                    .text_size(px(11.))
-                    .text_color(faint())
-                    .child("No models reported by llama.cpp.")
-            } else {
-                div().text_size(px(11.)).text_color(muted()).child(format!(
-                    "Available models: {}",
-                    self.data.models.models.join(", ")
-                ))
-            })
-            .child(detail_line(
-                "Active context",
-                &self
-                    .data
-                    .models
-                    .active_context_tokens
-                    .map(|tokens| format!("{tokens} tokens"))
-                    .unwrap_or_else(|| "unknown".into()),
-                muted(),
-            ))
-            .child(if let Some(llama) = &self.data.models.llama_backend {
-                detail_line(
-                    "llama.cpp",
-                    llama.backend_label.as_deref().unwrap_or("external"),
-                    muted(),
-                )
-            } else {
-                div()
-            })
             .child(
                 div()
                     .text_size(px(12.))

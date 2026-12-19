@@ -191,7 +191,6 @@ impl NativeApp {
                     .child(self.render_right_panel(right_width, cx)),
             );
         }
-        let connected = self.model_status == ModelStatus::Connected;
         let model_name = self
             .data
             .models
@@ -199,7 +198,11 @@ impl NativeApp {
             .as_deref()
             .or_else(|| self.data.server.as_ref().map(|s| s.model_name.as_str()))
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or("Chat model");
+            .unwrap_or(if self.managed_chat() {
+                chat_model::QWEN_NAME
+            } else {
+                "Chat model"
+            });
         let remote = self
             .data
             .server
@@ -303,20 +306,11 @@ impl NativeApp {
             )
             .child(
                 Button::new("connect-model")
-                    .label(if connected { "Model" } else { "Connect" })
+                    .label(self.model_action_label())
+                    .disabled(self.chat_model.busy() || self.is_typing)
                     .secondary()
-                    .tooltip(if connected {
-                        "Review chat endpoint"
-                    } else {
-                        "Connect to the saved chat endpoint"
-                    })
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if connected {
-                            app.choose_panel(Panel::Settings, cx)
-                        } else {
-                            app.connect_model(cx)
-                        }
-                    })),
+                    .tooltip(self.model_action_hint())
+                    .on_click(cx.listener(|app, _, _, cx| app.connect_model(cx))),
             )
             .child(
                 Button::new("toggle-details")

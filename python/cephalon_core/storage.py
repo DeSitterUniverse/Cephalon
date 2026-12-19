@@ -757,9 +757,14 @@ def ensure_default_settings(conn: sqlite3.Connection, settings: Settings) -> Non
 
 
 def get_llama_server_settings(conn: sqlite3.Connection, settings: Settings) -> LlamaServerSettings:
+    from .services import managed_chat
+
     row = fetchone(conn, "SELECT value FROM app_settings WHERE key = 'llama_server'")
-    if row:
-        return LlamaServerSettings(**json.loads(row["value"]))
+    stored = json.loads(row["value"]) if row else {}
+    if stored.get("managed") is False:
+        return LlamaServerSettings(**stored)
+    if stored.get("managed") or not settings.external_chat_configured:
+        return managed_chat.defaults(settings)
     return LlamaServerSettings(
         server_url=settings.llama_server_url,
         model_name=settings.llama_server_model,

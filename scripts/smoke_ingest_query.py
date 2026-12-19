@@ -7,7 +7,7 @@ import httpx
 
 
 BASE_URL = os.getenv("CEPHALON_TEST_BASE_URL", "http://127.0.0.1:8765")
-MODEL = os.getenv("CEPHALON_TEST_MODEL", "External llama.cpp server")
+MODEL = os.getenv("CEPHALON_TEST_MODEL", "Qwen3.5 4B Q5_K_M")
 
 
 def build_fixture_docs() -> tuple[str, tempfile.TemporaryDirectory[str] | None]:

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 mod app;
 mod chat;
+mod chat_model;
 mod diagnostics;
 mod document;
 mod history;
@@ -386,6 +387,7 @@ pub struct NativeApp {
     right_open: bool,
     event_status: EventStatus,
     model_status: ModelStatus,
+    chat_model: chat_model::ChatModel,
     status_filter: String,
     selected_document: Option<String>,
     selected_conversation: Option<String>,
@@ -493,6 +495,7 @@ impl NativeApp {
             right_open: layout != LayoutMode::Narrow,
             event_status: EventStatus::Connecting,
             model_status: ModelStatus::Connecting,
+            chat_model: Default::default(),
             status_filter: "all".into(),
             selected_document: None,
             selected_conversation: None,
@@ -826,7 +829,9 @@ impl NativeApp {
             async move |this: gpui_kit::WeakEntity<NativeApp>, cx: &mut gpui_kit::AsyncApp| {
                 let result = smol::unblock(move || api.health()).await;
                 let _ = this.update(&mut *cx, |this, cx| {
-                    if generation == this.health_refresh_generation {
+                    // A heartbeat can arrive while the runtime is shutting down.
+                    // The unload response schedules a fresh pair of status reads.
+                    if generation == this.health_refresh_generation && !this.chat_model.stopping() {
                         if let Ok(health) = result {
                             this.data.retrieval = health.retrieval_stack.clone();
                             this.data.models.active_model = health.active_model.clone();
@@ -924,18 +929,13 @@ impl NativeApp {
                 })
                 .await;
                 let _ = this.update(&mut *cx, |this, cx| {
-                    if generation == this.server_refresh_generation {
+                    if generation == this.server_refresh_generation && !this.chat_model.stopping() {
                         if let Ok((models, server)) = result {
                             this.data.models = models;
                             this.model_status = model_status_from_data(
                                 &this.data.models,
                                 this.data.health.as_ref(),
                             );
-                            this.event_status = if this.data.models.active_model.is_some() {
-                                EventStatus::Connected
-                            } else {
-                                EventStatus::Connecting
-                            };
                             if let Some(server) = server {
                                 this.data.server = Some(server.clone());
                                 this.set_unfocused_input_text(
@@ -1084,7 +1084,7 @@ impl NativeApp {
                                         &mut conversation.messages,
                                         current,
                                     );
-                                    conversation.next_before = current.next_before.clone();
+                                    conversation.next_before = current.next_before;
                                     conversation.has_more = current.has_more;
                                 }
                             }
@@ -1197,12 +1197,14 @@ impl NativeApp {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
-        if self.right_open && self.panel == Panel::Sources && modifiers.alt {
-            if matches!(key, "left" | "right") {
-                self.cycle_evidence(if key == "left" { -1 } else { 1 }, cx);
-                cx.stop_propagation();
-                return;
-            }
+        if self.right_open
+            && self.panel == Panel::Sources
+            && modifiers.alt
+            && matches!(key, "left" | "right")
+        {
+            self.cycle_evidence(if key == "left" { -1 } else { 1 }, cx);
+            cx.stop_propagation();
+            return;
         }
         if modifiers.control && !modifiers.alt {
             match key {
@@ -1846,109 +1848,6 @@ impl NativeApp {
                 .detach();
             }
         }
-    }
-
-    fn save_server_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut settings = LlamaServerSettings {
-            allow_remote: false,
-            server_url: self
-                .input_text(InputTarget::ServerUrl, cx)
-                .trim()
-                .to_string(),
-            model_name: self
-                .input_text(InputTarget::ModelName, cx)
-                .trim()
-                .to_string(),
-            context_tokens: self
-                .input_text(InputTarget::ContextTokens, cx)
-                .trim()
-                .parse()
-                .ok(),
-        };
-        match settings::remote_host(&settings.server_url) {
-            Err(message) => self.notify(message, yellow(), cx),
-            Ok(None) => self.commit_server_settings(settings, cx),
-            Ok(Some(host)) => {
-                settings.allow_remote = true;
-                self.open_confirmation(
-                    format!("Allow remote processing on {host}?"),
-                    format!("Cephalon will send prompts, chat history and retrieved document excerpts to {}. This also applies to private chats. Only continue if you trust this server.",settings.server_url),
-                    ConfirmationAction::Remote(settings),window,cx);
-            }
-        }
-    }
-
-    fn commit_server_settings(&mut self, settings: LlamaServerSettings, cx: &mut Context<Self>) {
-        let api = self.api.clone();
-        cx.spawn(
-            async move |this: gpui_kit::WeakEntity<NativeApp>, cx: &mut gpui_kit::AsyncApp| {
-                let result = smol::unblock(move || api.update_server_settings(&settings)).await;
-                let _ = this.update(&mut *cx, |this, cx| match result {
-                    Ok(settings) => {
-                        this.data.server = Some(settings);
-                        this.notify("Saved llama.cpp endpoint.", green(), cx);
-                        this.refresh_server_and_models(cx);
-                        this.refresh_health(cx);
-                    }
-                    Err(error) => this.notify(error.to_string(), red(), cx),
-                });
-            },
-        )
-        .detach();
-    }
-
-    fn connect_model(&mut self, cx: &mut Context<Self>) {
-        let api = self.api.clone();
-        self.data.models.active_model = None;
-        self.model_status = ModelStatus::Connecting;
-        self.notify("Connecting to external llama.cpp server…", yellow(), cx);
-        cx.notify();
-        cx.spawn(
-            async move |this: gpui_kit::WeakEntity<NativeApp>, cx: &mut gpui_kit::AsyncApp| {
-                let result = smol::unblock(move || api.load_model()).await;
-                let _ = this.update(&mut *cx, |this, cx| match result {
-                    Ok(response) => {
-                        this.data.models.active_model = response.active_model.clone();
-                        this.model_status = model_status_from_parts(
-                            response.active_model.as_deref(),
-                            response.llama_backend.as_ref(),
-                        );
-                        this.event_status = if this.data.models.active_model.is_some() {
-                            EventStatus::Connected
-                        } else {
-                            EventStatus::Connecting
-                        };
-                        let model = response
-                            .active_model
-                            .unwrap_or_else(|| "llama.cpp server".into());
-                        let backend = response
-                            .llama_backend
-                            .as_ref()
-                            .and_then(|status| status.backend_label.as_deref())
-                            .unwrap_or("external");
-                        let context = response
-                            .active_context_tokens
-                            .map(|tokens| format!(", {tokens} context tokens"))
-                            .unwrap_or_default();
-                        this.notify(
-                            format!("Connected to {model} via {backend}{context}."),
-                            green(),
-                            cx,
-                        );
-                        this.refresh_server_and_models(cx);
-                        this.refresh_health(cx);
-                    }
-                    Err(error) => {
-                        this.data.models.active_model = None;
-                        this.model_status = ModelStatus::Offline;
-                        this.notify(error.to_string(), red(), cx);
-                        this.refresh_server_and_models(cx);
-                        this.refresh_health(cx);
-                    }
-                });
-            },
-        )
-        .detach();
     }
 
     fn reindex_document(&mut self, id: String, cx: &mut Context<Self>) {
@@ -2807,6 +2706,13 @@ fn model_status_from_parts(
     active_model: Option<&str>,
     backend: Option<&LlamaBackendStatus>,
 ) -> ModelStatus {
+    if let Some(status) = backend.filter(|status| status.managed == Some(true)) {
+        match status.server_status.as_deref() {
+            Some("missing" | "stopped" | "error") => return ModelStatus::Offline,
+            Some("starting") => return ModelStatus::Connecting,
+            _ => {}
+        }
+    }
     match backend
         .and_then(|status| status.connection_status.as_deref())
         .map(str::to_ascii_lowercase)

@@ -1,12 +1,12 @@
 # Cephalon
 
-Cephalon is a local-first desktop workbench for asking grounded questions about your own documents. Import a library, connect the local chat model you already use, and get answers with stable citations such as `[[src:S1]]`.
+Cephalon is a local-first desktop workbench for asking grounded questions about your own documents. Import a library, start Qwen3.5 4B, and get answers with stable citations such as `[[src:S1]]`.
 
 It is designed for private research, technical documentation, notes, PDFs, and specialised collections where source traceability matters.
 
 Cephalon is particularly useful with models fine-tuned for specialised knowledge domains, tasks, writing styles, programming conventions, academic subjects, specialised knowledge bases, or creative work.
 
-- **Local-first operation:** Files in the Library are local. You choose the chat model, which runs through an external llama.cpp server. Cephalon runs EmbeddingGemma 2 Text 270M and Jina Reranker v3.5 locally for document retrieval.
+- **Local-first operation:** Qwen3.5 4B runs on this device when you start it. EmbeddingGemma 2 Text 270M and Jina Reranker v3.5 retrieve and rank passages locally. You can also connect your own llama.cpp server.
 
 I built this originally for running LLM inference on a large corpus of scientific and technical papers. I improved the architecture by incorporating the following RAG techniques:
 
@@ -16,7 +16,7 @@ I built this originally for running LLM inference on a large corpus of scientifi
 - **Layout-aware PDF evidence:** Text can be expanded to related headings, captions, tables, figures, and cross-page continuations. This avoids treating every block as unrelated. Based on: [LAD-RAG: Layout-Aware Dynamic RAG framework](https://arxiv.org/abs/2510.07233).
 - **Coverage-aware evidence control:** Cephalon breaks a question into concrete evidence needs and selects sources that cover them. When Thorough mode is selected, it can run one targeted follow-up search for missing evidence. Source: [S2G-RAG](https://arxiv.org/abs/2604.23783).
 - **Verified answers:** Cited claims are checked for missing support, contradictions, negation errors, and incorrect numbers or units. Thorough mode can audit the draft and repair it once. Source: [OpenScholar](https://arxiv.org/abs/2411.14199) and [RAGChecker](https://arxiv.org/abs/2408.08067).
-- **Structured table reasoning:** PDF, CSV, and XLSX tables retain row, column, cell, and location data. Cephalon can run bounded lookups, filters, comparisons, and arithmetic, then cite and recheck the exact cells used. Source: [T-RAG](https://arxiv.org/abs/2203.16714) and [TÂ²-RAGBench](https://arxiv.org/abs/2506.12071).
+- **Structured table reasoning:** PDF, CSV, and XLSX tables retain row, column, cell, and location data. Cephalon can run bounded lookups, filters, comparisons, and arithmetic, then cite and recheck the exact cells used. Source: [T-RAG](https://arxiv.org/abs/2203.16714) and [T²-RAGBench](https://arxiv.org/abs/2506.12071).
 - **Exact provenance and retrieval traces:** Citations point to stable source chunks with page, layout, bounding-box, table-cell, and asset details when available. The Sources and Trace views show what was retrieved, reranked, selected, and verified.
 
 ![Cephalon's chat workspace with a connected local model](docs/screenshots/rag-cited-answer.png)
@@ -32,12 +32,11 @@ I built this originally for running LLM inference on a large corpus of scientifi
 - Keeps chat generation separate from document retrieval, so you stay in control of the chat GGUF and llama.cpp server.
 - Provides a focused desktop workflow: library, chat, sources, trace, health, evaluations, settings, and local model management.
 
-## The retrieval stack
-
-Cephalon uses one local retrieval stack:
+## Local models
 
 | Role | Model | Runtime |
 | --- | --- | --- |
+| Chat | [Qwen3.5 4B Q5_K_M](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/tree/e87f176479d0855a907a41277aca2f8ee7a09523) | on-demand llama.cpp Vulkan server, 8,192 tokens, reasoning disabled |
 | Embedder | EmbeddingGemma 2 Text 270M Q8_0 | managed llama.cpp Vulkan server, mean pooling, L2-normalized 768-dimensional vectors |
 | Reranker | Jina Reranker v3.5 | Q8_0 GGUF through pinned llama.cpp PR #26286, Vulkan, listwise cosine scores |
 
@@ -53,7 +52,7 @@ Review each model repository's license before distributing its files.
 
 The desktop app supports Windows and Linux. You can open the workspace and inspect saved material before installing models. The commands use PowerShell. See [retrieval operations](docs/rag/operations.md) for the current model setup.
 
-1. Install Rust via rustup, Python 3.14 and a recent llama.cpp build with `llama-server`. The workspace pins Rust 1.100.1.
+1. Install Rust via rustup and Python 3.14. The workspace pins Rust 1.100.1.
 
 2. Install Cephalon dependencies:
 
@@ -62,24 +61,18 @@ The desktop app supports Windows and Linux. You can open the workspace and inspe
    .\.venv\Scripts\python.exe scripts\setup_python.py
    ```
 
-3. Start the chat server with the GGUF you want to use. Cephalon does not choose or load this model for you:
+3. Install the pinned chat model and runtime, then follow [retrieval setup](docs/rag/operations.md#retrieval-setup) for EmbeddingGemma and Jina.
 
    ```powershell
-   & "C:\AI\llama.cpp\build\bin\Release\llama-server.exe" `
-     -m "C:\AI\models\your-chat-model.gguf" `
-     --device Vulkan0 --gpu-layers 999 `
-     --ctx-size 8192 --host 127.0.0.1 --port 8080 --no-webui
+   .\.venv\Scripts\python.exe scripts\setup_retrieval_models.py qwen
+   .\.venv\Scripts\python.exe scripts\setup_retrieval_models.py llama
    ```
 
-4. Start the desktop app:
+4. Run `cargo run` from the repository root. Choose **Start Qwen** in the workspace. Use **Settings → Chat model → Stop Qwen** to release its memory while keeping your library open.
 
-   ```powershell
-   cargo run
-   ```
+5. Import [the example support policy](docs/demo-files/support-policy.md) and ask “What is the target for P2 when a model fails to load?” The answer should cite the row containing **1 business day**. Open **Sources** to check the excerpt. If upgrading, choose **Reindex stale** to rebuild older chunks with intact Markdown rows.
 
-5. Follow [retrieval setup](docs/rag/operations.md) to install the pinned EmbeddingGemma 2 Q8_0 GGUF, its separate llama.cpp b11456 Vulkan runtime, and Jina v3.5's Q8 artifacts, isolated NumPy/tokenizers environment, and PR #26286 Vulkan runtime. Restart Cephalon, then run **Reindex all documents**.
-
-6. Press **Connect** for the chat server, import a few documents, and ask a question. Open **Sources** or **Trace** whenever you want to inspect the supporting evidence.
+For a repeatable check with installed models and an isolated temporary database, run `.\.venv\Scripts\python.exe scripts\smoke_qwen.py`.
 
 ## Everyday use
 
@@ -95,11 +88,9 @@ Saved conversations remain on your computer and are used only as searchable chat
 
 ## Runtime separation
 
-Cephalon manages the fixed embedding and reranking processes after explicit setup. Chat generation remains user-controlled and runs through an external llama.cpp server, so you can choose any compatible GGUF without changing the retrieval index or coupling the chat server to the retrieval stack.
+Chat and embedding use separate llama.cpp processes. They share the pinned executable. Qwen starts only when requested and uses a per-launch credential. To use a different model, select **Settings → Chat model → External server**, save the endpoint and connect. Check the address before enabling remote inference. The server receives prompts and selected evidence. Changing chat models leaves the retrieval index usable.
 
-Chat generation uses the external llama.cpp server. Embeddings run in a separate managed llama.cpp process; reranking uses Jina v3.5's isolated NumPy/tokenizers worker and GGUF helper. The embedder needs no Transformers or PyTorch environment. Cephalon starts the embedding server after explicit model and runtime setup.
-
-The embedding server defaults to Vulkan GPU offload. To select CPU inference:
+EmbeddingGemma starts after explicit installation. Jina uses an isolated NumPy and tokenizers worker with a dedicated GGUF helper. The embedding server defaults to Vulkan GPU offload. To select CPU inference:
 
 ```powershell
 $env:CEPHALON_EMBEDDER_GPU_LAYERS="0"
@@ -114,10 +105,13 @@ Cephalon stores its database, retrieval index, extracted document assets, and mo
 C:\Users\<you>\cephalon-data
 ```
 
-The retrieval models are stored under:
+The default model folder contains the following installations.
 
 ```text
 ~/cephalon-data/models/
+  qwen3.5-4b-q5_k_m/
+    Qwen3.5-4B-Q5_K_M.gguf
+    cephalon-model-manifest.json
   embeddinggemma-2-text-270m-q8_0/
     embeddinggemma-2-Q8_0.gguf
     cephalon-model-manifest.json
@@ -130,19 +124,20 @@ The retrieval models are stored under:
     ...
 ```
 
-The Settings page can verify, open, and remove these model installations. Model acquisition is an explicit setup step; the application never downloads weights at runtime. Both model snapshots are checked against their pinned manifests.
+Install models explicitly. The startup checks use local files, and Qwen’s SHA-256 digest is verified before launch.
 
 Common configuration overrides:
 
 | Variable                               | Purpose                                         | Default                   |
 | -------------------------------------- | ----------------------------------------------- | ------------------------- |
 | `CEPHALON_DATA_DIR`                    | Database, indexes, assets, and application data | `~/cephalon-data`         |
-| `CEPHALON_MODEL_DIR`                   | Retrieval-model directory                       | `<data directory>/models` |
-| `CEPHALON_LLAMA_SERVER_URL`            | Chat-generation server                          | `http://127.0.0.1:8080`   |
+| `CEPHALON_MODEL_DIR`                   | Model directory                       | `<data directory>/models` |
+| `CEPHALON_CHAT_PORT` | Managed Qwen port | `8080` |
+| `CEPHALON_LLAMA_SERVER_URL` | Opt into an external chat server on first launch | Unset |
 | `CEPHALON_LLAMA_SERVER_CONTEXT_TOKENS` | Chat model context limit override               | Detected when available   |
 | `CEPHALON_EMBEDDER_DEVICE`             | llama.cpp device selection, e.g. `Vulkan0`     | Auto-selected GPU         |
 | `CEPHALON_EMBEDDER_GPU_LAYERS`         | Embedding layers offloaded to GPU; 0 for CPU  | `99`                      |
-| `CEPHALON_EMBEDDER_LLAMA_SERVER_BIN`   | Dedicated pinned embedding server executable  | data/runtimes/llama-b11456-vulkan/llama-server |
+| `CEPHALON_EMBEDDER_LLAMA_SERVER_BIN`   | Shared Qwen and embedding executable  | data/runtimes/llama-b11456-vulkan/llama-server |
 | `CEPHALON_RERANKER_PYTHON_BIN`         | Isolated Jina NumPy/tokenizers executable       | `runtimes/jina35-python`         |
 | `CEPHALON_RERANKER_LLAMA_EMBEDDING_BIN` | Pinned PR #26286 Vulkan helper | Versioned Jina runtime |
 | `CEPHALON_RERANKER_DEVICE` | Vulkan device for Jina | `Vulkan0` |
@@ -165,7 +160,7 @@ cargo run
 | Managed embedding server   | 8090 |
 | Managed Jina v3.5 worker        | 8091 |
 
-See [retrieval operations](docs/rag/operations.md) for current embedding settings and troubleshooting. [LOCAL_STARTUP_NOTES.md](LOCAL_STARTUP_NOTES.md) contains historical startup notes.
+See [retrieval operations](docs/rag/operations.md) for current embedding settings and troubleshooting. [LOCAL_STARTUP_NOTES.md](LOCAL_STARTUP_NOTES.md) covers first launch.
 
 ## Development and packaging
 
@@ -181,7 +176,7 @@ See [native-frontend.md](docs/native-frontend.md) for the dependency and packagi
 | Build the native release                | `cargo build --release`                             |
 | Build the packaged desktop directory    | `py -3.14 scripts\build_release.py`                |
 
-The packaged application includes Cephalonâ€™s Python backend. It does not include llama.cpp, a chat GGUF, the retrieval-model weights, or Jina v3.5's isolated Python environment. Install those with the explicit setup procedure before using retrieval.
+The packaged application includes the Python backend and setup tools. Follow the [first launch instructions](LOCAL_STARTUP_NOTES.md) to install model weights, llama.cpp and the isolated Jina environment.
 
 ## Diagnostics and local API
 
@@ -230,4 +225,4 @@ cargo test
 
 ## License
 
-Cephalonâ€™s source code is available under the [MIT License](LICENSE). Retrieval-model files remain subject to their respective licenses described above.
+Cephalon’s source code is available under the [MIT License](LICENSE). Retrieval-model files remain subject to their respective licenses described above.

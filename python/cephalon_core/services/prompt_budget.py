@@ -53,9 +53,10 @@ class RenderedTokenCounter:
     model to the conservative byte count, so a missing endpoint costs one try.
     """
 
-    def __init__(self, endpoint: str, model: str):
+    def __init__(self, endpoint: str, model: str, headers: dict | None = None):
         self.endpoint = endpoint
         self.model = model
+        self._headers = headers or {}
         self._cache: OrderedDict[bytes, tuple[float, int]] = OrderedDict()
         self._retry_after = 0.0
         self._lock = threading.Lock()
@@ -64,7 +65,7 @@ class RenderedTokenCounter:
         request = Request(
             self.endpoint + path,
             data=json.dumps({"model": self.model, **body}, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"}, method="POST",
+            headers={"Content-Type": "application/json", **self._headers}, method="POST",
         )
         with urlopen(request, timeout=TOKENIZER_TIMEOUT_SECONDS) as response:
             payload = json.loads(response.read())
@@ -111,16 +112,17 @@ def counter_for(app_state) -> RenderedTokenCounter:
     model = getattr(app_state, "active_model_name", None)
     if not model:
         return RenderedTokenCounter("", "")
-    endpoint = models.server_settings(app_state).server_url
+    server = models.server_settings(app_state)
+    endpoint = server.server_url
     # Feature detection should never send extra copies of a local library to
     # an arbitrary remote OpenAI-compatible endpoint.
     if urlsplit(endpoint).hostname not in {"127.0.0.1", "::1", "localhost"}:
         return RenderedTokenCounter("", model)
     if chat_privacy.private():
-        return RenderedTokenCounter(endpoint, model)
+        return RenderedTokenCounter(endpoint, model, models.server_headers(app_state, server))
     counter = getattr(app_state, "_prompt_token_counter", None)
     if not counter or (counter.endpoint, counter.model) != (endpoint, model):
-        counter = RenderedTokenCounter(endpoint, model)
+        counter = RenderedTokenCounter(endpoint, model, models.server_headers(app_state, server))
         app_state._prompt_token_counter = counter
     return counter
 

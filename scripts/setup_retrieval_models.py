@@ -1,4 +1,4 @@
-"""Explicit, pinned retrieval model setup. Never called during app startup."""
+"""Install Cephalon's pinned local chat and retrieval models on request."""
 
 from __future__ import annotations
 
@@ -16,17 +16,16 @@ import zipfile
 from pathlib import Path
 from urllib.request import urlopen
 
-from huggingface_hub import hf_hub_download
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 from cephalon_core.config import (  # noqa: E402
+    CHAT_GGUF_BYTES, CHAT_GGUF_REPO, CHAT_GGUF_REVISION, CHAT_GGUF_SHA256, CHAT_MODEL_FILE, CHAT_MODEL_NAME,
     EMBEDDER_MODEL_FILE, EMBEDDING_GGUF_REPO, EMBEDDING_GGUF_REVISION,
     EMBEDDING_GGUF_SHA256, EMBEDDING_LLAMA_RELEASE, EMBEDDING_MODEL_ID,
     EMBEDDING_MODEL_REVISION, RERANKER_FILE_SHA256, RERANKER_LLAMA_CPP_REVISION,
     RERANKER_MODEL_ID, RERANKER_PACKAGES, RERANKER_PRECISION, RERANKER_REPO,
     RERANKER_REVISION, RERANKER_WORKER_SHA256,
-    embedding_vector_space,
+    embedding_vector_space, settings,
 )
 
 MANIFEST_FILE = "cephalon-model-manifest.json"
@@ -42,6 +41,74 @@ def digest(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             value.update(block)
     return value.hexdigest()
+
+
+def hf_hub_download(*args, **kwargs):
+    # A verified local GGUF can be installed on an entirely offline machine.
+    try:
+        from huggingface_hub import hf_hub_download as download
+    except ImportError as exc:
+        raise RuntimeError("Install the Hub client with python -m pip install -r requirements-setup.txt") from exc
+    return download(*args, **kwargs)
+
+
+def _stage_qwen(path: Path, from_file: Path | None, required: int) -> None:
+    source = from_file.expanduser().resolve() if from_file else None
+    if source is not None and (not source.is_file() or source.stat().st_size != CHAT_GGUF_BYTES):
+        raise RuntimeError(f"Expected a local {CHAT_MODEL_FILE} of {CHAT_GGUF_BYTES:,} bytes.")
+    free = shutil.disk_usage(path.parent).free
+    if free < required:
+        raise RuntimeError(f"Insufficient free space at {path.parent.parent}. Need {required:,} bytes, found {free:,}.")
+    if source is None:
+        source = Path(hf_hub_download(
+            CHAT_GGUF_REPO, CHAT_MODEL_FILE, revision=CHAT_GGUF_REVISION, local_dir=str(path.parent),
+        ))
+    if source != path:
+        shutil.copyfile(source, path)
+    if path.is_symlink() or path.stat().st_size != CHAT_GGUF_BYTES:
+        raise RuntimeError(f"Unexpected size or link for {CHAT_MODEL_FILE}.")
+    if digest(path) != CHAT_GGUF_SHA256:
+        raise RuntimeError(f"SHA-256 mismatch for {CHAT_MODEL_FILE}. Check the pinned model revision.")
+
+
+def setup_qwen(args) -> None:
+    destination = args.model_dir.expanduser().resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    target = destination / CHAT_MODEL_FILE
+    manifest = destination / MANIFEST_FILE
+    if target.is_symlink() or manifest.is_symlink():
+        raise RuntimeError("Choose a model directory without redirected model or manifest files.")
+    metadata = {
+        "model_id": CHAT_MODEL_NAME, "repo": CHAT_GGUF_REPO, "revision": CHAT_GGUF_REVISION,
+        "gguf_repo": CHAT_GGUF_REPO, "gguf_revision": CHAT_GGUF_REVISION,
+        "files": {CHAT_MODEL_FILE: CHAT_GGUF_SHA256}, "size_bytes": CHAT_GGUF_BYTES,
+    }
+    manifest_bytes = json.dumps(metadata, indent=2, sort_keys=True).encode("utf-8")
+    previous = {}
+    if manifest.exists():
+        try:
+            previous = json.loads(manifest.read_bytes())
+        except ValueError:
+            pass  # The manifest can be reconstructed from verified model bytes.
+        if not isinstance(previous, dict) or previous.get("model_id", CHAT_MODEL_NAME) != CHAT_MODEL_NAME:
+            raise RuntimeError("This directory already contains a different model. Choose a dedicated --model-dir.")
+    installed = target.is_file() and target.stat().st_size == CHAT_GGUF_BYTES and digest(target) == CHAT_GGUF_SHA256
+    if not installed or previous != metadata:
+        # The staged artifact lives on the destination volume. A failed
+        # download, copy or verification leaves the previous installation intact.
+        with tempfile.TemporaryDirectory(prefix=".cephalon-qwen-", dir=destination) as scratch:
+            staged_model = Path(scratch) / CHAT_MODEL_FILE
+            staged_manifest = Path(scratch) / MANIFEST_FILE
+            if not installed:
+                _stage_qwen(staged_model, args.from_file, CHAT_GGUF_BYTES + len(manifest_bytes))
+            staged_manifest.write_bytes(manifest_bytes)
+            if not installed:
+                os.replace(staged_model, target)
+            os.replace(staged_manifest, manifest)
+    print(json.dumps({
+        "model_id": CHAT_MODEL_NAME, "model_file": str(target), "sha256": CHAT_GGUF_SHA256,
+        "revision": CHAT_GGUF_REVISION, "status": "verified" if installed else "installed",
+    }, indent=2))
 
 
 def setup_embeddinggemma(args) -> None:
@@ -64,7 +131,7 @@ def setup_llama(args) -> None:
         raise RuntimeError("Automatic Vulkan runtime setup supports Windows AMD64 and Linux x86_64; install the pinned llama.cpp build manually on other platforms.")
     asset, expected = LLAMA_ASSETS[key]
     destination = args.runtime_dir.resolve()
-    # A versioned, separate directory leaves the chat runtime untouched.
+    # Managed chat and embedding share this pinned executable, each in its own process.
     if destination.exists() and any(destination.iterdir()):
         manifest_path = destination / "cephalon-runtime-manifest.json"
         if manifest_path.is_file():
@@ -188,6 +255,10 @@ def setup_jina_llama(args) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
+    qwen = subcommands.add_parser("qwen", help=f"Install or verify {CHAT_MODEL_NAME} for local chat")
+    qwen.add_argument("--model-dir", type=Path, default=Path(settings.chat_model_dir),
+                      help="Dedicated installation directory (default: %(default)s)")
+    qwen.add_argument("--from-file", type=Path, help="Copy and verify a local GGUF instead of downloading it")
     embedder = subcommands.add_parser("embeddinggemma")
     embedder.add_argument("--model-dir", type=Path, required=True)
     jina = subcommands.add_parser("jina")
@@ -198,11 +269,15 @@ def main() -> None:
     jina_llama.add_argument("--source-dir", type=Path, required=True, help="Dedicated llama.cpp checkout outside Cephalon")
     jina_llama.add_argument("--runtime-dir", type=Path, required=True)
     jina_llama.add_argument("--jobs", type=int, default=8)
-    llama = subcommands.add_parser("llama")
-    llama.add_argument("--runtime-dir", type=Path, required=True)
+    llama = subcommands.add_parser("llama", help="Install the pinned runtime for local chat and embedding")
+    llama.add_argument("--runtime-dir", type=Path,
+                       default=Path(settings.data_dir) / "runtimes" / f"llama-{EMBEDDING_LLAMA_RELEASE}-vulkan",
+                       help="Versioned runtime directory (default: %(default)s)")
     llama.add_argument("--archive", type=Path, help="Reuse a local archive with the pinned release checksum")
     args = parser.parse_args()
-    if args.command == "embeddinggemma":
+    if args.command == "qwen":
+        setup_qwen(args)
+    elif args.command == "embeddinggemma":
         setup_embeddinggemma(args)
     elif args.command == "jina":
         setup_jina(args)
@@ -215,4 +290,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError) as exc:
+        raise SystemExit(f"Setup failed. {exc}") from None

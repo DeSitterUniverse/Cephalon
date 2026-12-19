@@ -7,6 +7,7 @@ from urllib.request import Request
 from fastapi import HTTPException
 
 from ..schemas import LlamaServerSettings
+from . import managed_chat
 from .inference_http import urlopen
 
 
@@ -34,9 +35,13 @@ def approved_server(app_state) -> LlamaServerSettings:
     return config
 
 
+def server_headers(app_state, config: LlamaServerSettings) -> dict[str, str]:
+    return managed_chat.headers(app_state) if config.managed else {}
+
+
 def _server_request(app_state, path: str, *, timeout: float = 2.0) -> dict:
     config = approved_server(app_state)
-    request = Request(f"{config.server_url}{path}", method="GET")
+    request = Request(f"{config.server_url}{path}", headers=server_headers(app_state, config), method="GET")
     try:
         with urlopen(request, timeout=timeout) as response:
             body = response.read().decode("utf-8", errors="replace")
@@ -57,23 +62,35 @@ def _server_request(app_state, path: str, *, timeout: float = 2.0) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _loaded_model_name(app_state) -> str:
+def _model_properties(app_state) -> tuple[str, int | None]:
     configured = server_settings(app_state).model_name
     try:
         props = _server_request(app_state, "/props")
     except RuntimeError:
-        return configured
+        return configured, None
+    defaults = props.get("default_generation_settings") or {}
+    window = defaults.get("n_ctx") or props.get("n_ctx")
+    if type(window) is not int or window < 1:
+        window = None
     for key in ("model_alias", "model_name", "model", "model_path"):
         value = props.get(key)
         if isinstance(value, str) and value.strip():
-            return Path(value).stem or value.strip()
-    return configured
+            return (Path(value).stem if key == "model_path" else value.strip()), window
+    return configured, window
 
 
 def _clear_active_model(app_state) -> None:
     app_state.active_model_name = None
     app_state.active_context_tokens = None
     app_state.active_model_context_tokens = None
+
+
+def reset_connection(app_state) -> None:
+    """Drop state tied to the previous process or destination."""
+    _clear_active_model(app_state)
+    app_state.last_model_load_error = None
+    app_state.last_model_error = None
+    app_state._prompt_token_counter = None
 
 
 def mark_model_error(app_state, message: str, *, disconnect: bool = False) -> None:
@@ -115,8 +132,9 @@ def _connection_status(
 def llama_backend_info(app_state, *, probe: bool = False) -> dict:
     config = server_settings(app_state)
     info = {
-        "provider": "external_llama_server",
-        "backend_label": "External llama.cpp server",
+        "provider": "managed_qwen" if config.managed else "external_llama_server",
+        "managed": config.managed,
+        "backend_label": "Local Qwen3.5 4B" if config.managed else "External llama.cpp server",
         "server_url": config.server_url,
         "model_name": config.model_name,
         "server_available": None,
@@ -127,12 +145,19 @@ def llama_backend_info(app_state, *, probe: bool = False) -> dict:
         "vulkan_required": False,
         "gpu_backend_available": None,
     }
+    if config.managed:
+        info.update(managed_chat.status(app_state))
+        if info["server_status"] != "ok":
+            info["server_available"] = False
+            info["connection_status"] = "connecting" if info["server_status"] == "starting" else "offline"
+            info["server_error"] = getattr(app_state, "last_model_load_error", None)
+            return info
     if probe:
         try:
             health = _server_request(app_state, "/health")
             info["server_available"] = True
             info["server_status"] = str(health.get("status") or "")
-            info["loaded_model_name"] = _loaded_model_name(app_state)
+            info["loaded_model_name"] = _model_properties(app_state)[0]
         except RuntimeError as exc:
             info["server_available"] = False
             info["server_error"] = str(exc)
@@ -164,27 +189,31 @@ def ensure_server_connected(app_state, requested_model: str = "") -> None:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     active = getattr(app_state, "active_model_name", None)
     if not active:
-        raise HTTPException(status_code=409, detail="Connect to the configured external llama.cpp server before querying.")
+        detail = "Start Qwen before querying." if config.managed else "Connect to the configured external llama.cpp server before querying."
+        raise HTTPException(status_code=409, detail=detail)
     # The server owns model loading. The client label is only a connection
     # target, so a model path reported by llama.cpp must not invalidate chat.
-    if config.context_tokens:
+    if config.context_tokens and not getattr(app_state, "active_context_tokens", None):
         app_state.active_context_tokens = config.context_tokens
-        app_state.active_model_context_tokens = config.context_tokens
 
 
 def load_llm(app_state, _model_name: str = "") -> None:
     runtime = getattr(app_state, "model_runtime", None)
     guard = runtime.exclusive() if runtime is not None else nullcontext()
     with guard:
+        config = server_settings(app_state)
         try:
+            if config.managed:
+                managed_chat.start(app_state)
             _server_request(app_state, "/health")
         except RuntimeError as exc:
             mark_model_error(app_state, str(exc), disconnect=True)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         app_state.llm = None
-        app_state.active_model_name = _loaded_model_name(app_state)
-        config = server_settings(app_state)
-        app_state.active_context_tokens = config.context_tokens
-        app_state.active_model_context_tokens = config.context_tokens
+        name, actual = _model_properties(app_state)
+        app_state.active_model_name = config.model_name if config.managed else name
+        limits = [limit for limit in (actual, config.context_tokens) if limit]
+        app_state.active_context_tokens = min(limits) if limits else None
+        app_state.active_model_context_tokens = actual or config.context_tokens
         app_state.last_model_load_error = None
         clear_model_error(app_state)

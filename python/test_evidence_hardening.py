@@ -1,12 +1,13 @@
 """Regression checks for grounded lookups, joint citations and SI symbols."""
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from cephalon_core.schemas import RagSettings, SourceChunk, TableCellCitation
-from cephalon_core.services import evaluation, generation, retrieval, retrieval_control, support
+from cephalon_core.services import evaluation, generation, ingestion, retrieval, retrieval_control, support
 
 
 POLICY = (Path(__file__).parents[1] / "docs/demo-files/support-policy.md").read_text(encoding="utf-8")
@@ -44,6 +45,24 @@ def test_quoted_or_unquoted_target_name_and_incidental_topic_words_are_not_fact_
     if "Antarctica" in question:
         query = retrieval_control._build_gap_query(question, [requirement])
         assert "antarctica" in query.casefold() and "support policy" in query.casefold()
+
+
+def test_indexed_markdown_keeps_table_rows_separate_from_headings_and_questions():
+    text = POLICY + '\n\nAsk: "What is the P4 response target for model loading?"'
+    [parent] = ingestion.build_parent_chunks(text)
+    [child] = asyncio.run(ingestion.build_semantic_child_chunks(None, parent))
+    question = "According to the support policy, what is the target for P2 when a model fails to load?"
+    assert not _pack(question, child)[2]["no_answer"]
+    assert _pack(question.replace("P2", "P4"), child)[2]["no_answer"]
+    assert "| P2 | Model fails to load | 1 business day |" in child.splitlines()
+
+
+def test_child_overlap_respects_the_chunk_limit_and_never_emits_a_duplicate_tail():
+    settings = RagSettings(child_target_tokens=32, child_max_tokens=32, child_overlap_tokens=20)
+    text = " ".join(f"word{i}" for i in range(64))
+    children = asyncio.run(ingestion.build_semantic_child_chunks(None, text, settings))
+    assert [len(child.split()) for child in children] == [32, 32]
+    assert " ".join(children) == text
 
 
 def test_explicit_document_lookup_accepts_a_short_fact():

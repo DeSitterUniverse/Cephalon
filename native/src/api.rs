@@ -124,6 +124,17 @@ impl ApiClient {
         self.request_json(Method::POST, "/models/load", Some(json!({"model": ""})))
     }
 
+    pub fn unload_model(&self) -> Result<(), ApiError> {
+        let response = self.request_value(Method::POST, "/models/unload", None)?;
+        if response["status"] != "stopped" {
+            return Err(ApiError {
+                status: None,
+                message: "The local service did not confirm that Qwen stopped.".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn server_settings(&self) -> Result<LlamaServerSettings, ApiError> {
         self.request_json(Method::GET, "/models/server", None)
     }
@@ -132,11 +143,7 @@ impl ApiClient {
         &self,
         settings: &LlamaServerSettings,
     ) -> Result<LlamaServerSettings, ApiError> {
-        self.request_json(
-            Method::PUT,
-            "/models/server",
-            Some(serde_json::to_value(settings).expect("server settings serialize")),
-        )
+        self.request_json(Method::PUT, "/models/server", Some(settings.update_body()))
     }
 
     pub fn fixed_retrieval_status(&self) -> Result<FixedRetrievalStatus, ApiError> {
@@ -855,6 +862,14 @@ pub struct HealthResponse {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LlamaBackendStatus {
     #[serde(default)]
+    pub managed: Option<bool>,
+    #[serde(default)]
+    pub model_installed: Option<bool>,
+    #[serde(default)]
+    pub runtime_installed: Option<bool>,
+    #[serde(default)]
+    pub server_status: Option<String>,
+    #[serde(default)]
     pub server_url: Option<String>,
     #[serde(default)]
     pub server_available: Option<bool>,
@@ -882,6 +897,9 @@ pub struct ModelsResponse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlamaServerSettings {
+    // Legacy backends without this field only support external endpoints.
+    #[serde(default)]
+    pub managed: bool,
     #[serde(default)]
     pub allow_remote: bool,
     #[serde(default)]
@@ -890,6 +908,17 @@ pub struct LlamaServerSettings {
     pub model_name: String,
     #[serde(default)]
     pub context_tokens: Option<i64>,
+}
+
+impl LlamaServerSettings {
+    fn update_body(&self) -> Value {
+        if self.managed {
+            // The backend owns the pinned local endpoint, model and context.
+            json!({"managed":true})
+        } else {
+            serde_json::to_value(self).expect("server settings serialize")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1125,6 +1154,23 @@ struct EvalRunsResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restoring_managed_qwen_does_not_resubmit_the_old_remote_endpoint() {
+        let mut settings = super::LlamaServerSettings {
+            managed: true,
+            server_url: "https://external.example".into(),
+            allow_remote: true,
+            model_name: "previous".into(),
+            context_tokens: Some(65536),
+        };
+        assert_eq!(settings.update_body(), serde_json::json!({"managed":true}));
+        settings.managed = false;
+        assert_eq!(settings.update_body()["managed"], false);
+        assert_eq!(
+            settings.update_body()["server_url"],
+            "https://external.example"
+        );
+    }
     use serde_json::json;
 
     use super::{

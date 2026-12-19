@@ -17,6 +17,6 @@ Cephalon answers from the local document library. Treat retrieved evidence as au
 
 ## Runtime boundaries
 
-- Chat generation uses the user-operated external OpenAI-compatible llama.cpp server.
+- Chat defaults to Qwen3.5 4B Q5_K_M in a dedicated local llama.cpp process with an 8,192-token context. Settings can switch to a user-operated llama.cpp server.
 - Embeddings use a separate managed llama.cpp b11456 process with Q8_0 GGUF weights and Vulkan GPU offload. They require no Transformers/PyTorch embedding worker. Jina v3.5 needs only NumPy and tokenizers in its isolated worker environment; the GGUF trunk runs through Vulkan.
 - If the embedder is unavailable, retrieval is unavailable. If the reranker is unavailable, answer using dense and lexical retrieval with degraded-mode awareness.

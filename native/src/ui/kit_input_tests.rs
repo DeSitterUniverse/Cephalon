@@ -106,6 +106,293 @@ fn authenticated_offline_workspace(cx: &mut TestAppContext) {
             app.research.keyword.error
         );
     });
+    // A disposable profile may opt in to exercising a real preference change.
+    // The regular external-backend smoke check remains entirely read-only.
+    if std::env::var("CEPHALON_SMOKE_RESET_MODEL").as_deref() == Ok("1") {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!app.read(cx).managed_chat());
+            window.click("nav-settings", cx);
+            window.click("choose-qwen", cx);
+            window.click("restore-qwen", cx);
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.read_with(cx, |app, _| !app.qwen_missing())
+            && std::time::Instant::now() < deadline
+        {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let state = app.read(cx);
+            let server = state.api.server_settings().unwrap();
+            assert!(server.managed && !server.allow_remote);
+            assert_eq!(server.model_name, super::chat_model::QWEN_NAME);
+            assert_eq!(server.context_tokens, Some(8192));
+            assert!(state.qwen_missing());
+            assert!(state.data.models.active_model.is_none());
+            assert!(window.try_find("copy-qwen-command").is_some());
+            assert!(window.try_find("server-url").is_none());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn qwen_setup_is_explicit_and_external_servers_are_opt_in(cx: &mut TestAppContext) {
+    let (window, app) = workspace(cx, 1440., 900.);
+    app.update(cx,|app,cx|{
+        app.data.server=Some(serde_json::from_value(serde_json::json!({
+            "managed":true,"model_name":"Qwen3.5 4B Q5_K_M","server_url":"http://127.0.0.1:8080","context_tokens":8192
+        })).unwrap());
+        app.data.models.llama_backend=Some(serde_json::from_value(serde_json::json!({
+            "managed":true,"server_status":"missing","model_installed":false,"runtime_installed":false,
+        })).unwrap());
+        app.model_status=super::ModelStatus::Offline;
+        app.panel=super::Panel::Settings;
+        cx.notify();
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).model_action_label(), "Set up Qwen");
+        assert!(window.try_find("copy-qwen-command").is_some());
+        assert!(window.try_find("load-model").is_none());
+        assert!(window.try_find("stop-qwen").is_none());
+        assert!(window.try_find("server-url").is_none());
+        window.click("choose-external", cx);
+        assert!(window.try_find("server-url").is_some());
+        assert!(
+            app.read(cx).managed_chat(),
+            "editing an endpoint must not commit the choice"
+        );
+        window.click("choose-qwen", cx);
+        app.update(cx, |app, cx| {
+            let backend = app.data.models.llama_backend.as_mut().unwrap();
+            backend.model_installed = Some(true);
+            backend.runtime_installed = Some(true);
+            backend.server_status = Some("stopped".into());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).model_action_label(), "Start Qwen");
+        assert!(window.try_find("load-model").is_some());
+        assert!(window.try_find("stop-qwen").is_none());
+        assert!(window.try_find("copy-qwen-command").is_none());
+        assert!(app.read(cx).data.models.active_model.is_none());
+        app.update(cx, |app, cx| {
+            app.data.server.as_mut().unwrap().managed = false;
+            app.data.models.llama_backend = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).model_action_label(), "Connect");
+        assert!(window.try_find("restore-qwen").is_some());
+        assert!(!app.read(cx).managed_chat());
+        app.update(cx, |app, cx| {
+            app.data.models.active_model = Some("External".into());
+            app.data.models.llama_backend = Some(super::LlamaBackendStatus {
+                managed: Some(false),
+                server_status: Some("ok".into()),
+                ..Default::default()
+            });
+            app.model_status = super::ModelStatus::Connected;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("stop-qwen").is_none());
+        window.click("choose-external", cx);
+        assert!(window.try_find("stop-qwen").is_none());
+    })
+    .unwrap();
+}
+
+fn serve_model_requests(
+    cx: &mut TestAppContext,
+    server: &std::net::TcpListener,
+    replies: [(&str, &str, &serde_json::Value); 4],
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::{Duration, Instant};
+
+    let mut replies = std::collections::HashMap::from(
+        replies.map(|(route, status, value)| (route, (status, value))),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !replies.is_empty() {
+        cx.run_until_parked();
+        assert!(
+            Instant::now() < deadline,
+            "Missing requests: {:?}",
+            replies.keys()
+        );
+        let (mut stream, _) = match server.accept() {
+            Ok(connection) => connection,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let route = line
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut authorized = false;
+        let mut size = 0;
+        for header in reader.by_ref().lines() {
+            let header = header.unwrap().to_lowercase();
+            if header.is_empty() {
+                break;
+            }
+            authorized |= header.starts_with("authorization: bearer ");
+            if let Some(n) = header.strip_prefix("content-length:") {
+                size = n.trim().parse().unwrap();
+            }
+        }
+        assert!(authorized);
+        assert!(size < 4096);
+        reader.read_exact(&mut vec![0; size]).unwrap();
+        if route == "POST /models/unload" {
+            assert_eq!(size, 0);
+        }
+        let (status, body) = replies
+            .remove(route.as_str())
+            .unwrap_or_else(|| panic!("Unexpected {route}"));
+        let body = body.to_string();
+        write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn local_qwen_stop_waits_for_confirmation_and_allows_restart(cx: &mut TestAppContext) {
+    use serde_json::json;
+    use std::net::TcpListener;
+
+    // Serve each request from this thread so we can assert on the pending UI
+    // before the API responds. This never launches a model or a real window.
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    let (window, app) = workspace(cx, 760., 540.);
+    let running = serde_json::json!({
+        "active_model": super::chat_model::QWEN_NAME, "active_context_tokens": 8192,
+        "llama_backend": {"managed": true, "server_status": "ok", "connection_status": "connected"}
+    });
+    let stopped = serde_json::json!({
+        "llama_backend": {"managed": true, "server_status": "stopped", "connection_status": "offline"}
+    });
+    app.update(cx, |app, cx| {
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.data.models = serde_json::from_value(running.clone()).unwrap();
+        app.data.health = Some(serde_json::from_value(running.clone()).unwrap());
+        app.data.server = Some(super::LlamaServerSettings {
+            managed: true,
+            ..Default::default()
+        });
+        app.model_status = super::ModelStatus::Connected;
+        app.panel = super::Panel::Settings;
+        app.right_open = true;
+        app.is_typing = true;
+        cx.notify();
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("stop-qwen").disabled(), Some(true));
+        app.update(cx, |app, cx| {
+            app.is_typing = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("choose-external", cx);
+        assert!(window.try_find("stop-qwen").is_none());
+        window.click("choose-qwen", cx);
+    })
+    .unwrap();
+
+    let server_settings = json!({"managed":true});
+    let unload = "POST /models/unload";
+    for (action, route, status, response, expected) in [
+        (
+            "stop-qwen",
+            unload,
+            "409 Conflict",
+            &json!({"detail":"Busy"}),
+            &running,
+        ),
+        (
+            "stop-qwen",
+            unload,
+            "200 OK",
+            &json!({"status":"unexpected"}),
+            &running,
+        ),
+        (
+            "stop-qwen",
+            unload,
+            "200 OK",
+            &json!({"status":"stopped"}),
+            &stopped,
+        ),
+        (
+            "load-model",
+            "POST /models/load",
+            "200 OK",
+            &running,
+            &running,
+        ),
+    ] {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(action, cx);
+            assert!(app.read(cx).chat_model.busy());
+            assert_eq!(window.find("choose-external").disabled(), Some(true));
+            if action == "stop-qwen" {
+                assert_eq!(window.find("stop-qwen").disabled(), Some(true));
+                assert_eq!(app.read(cx).model_status, super::ModelStatus::Connected);
+                assert!(app.read(cx).data.models.active_model.is_some());
+                assert_eq!(app.read(cx).model_action_label(), "Stopping…");
+            }
+        })
+        .unwrap();
+
+        serve_model_requests(
+            cx,
+            &server,
+            [
+                (route, status, response),
+                ("GET /health", "200 OK", expected),
+                ("GET /models", "200 OK", expected),
+                ("GET /models/server", "200 OK", &server_settings),
+            ],
+        );
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let state = app.read(cx);
+            assert!(!state.chat_model.busy());
+            if expected == &stopped {
+                assert_eq!(state.model_action_label(), "Start Qwen");
+                assert!(state.data.models.active_model.is_none());
+                assert!(state.data.health.as_ref().unwrap().active_model.is_none());
+                assert!(state.data.models.active_context_tokens.is_none());
+                assert!(window.try_find("stop-qwen").is_none());
+            } else {
+                assert_eq!(state.model_status, super::ModelStatus::Connected);
+                assert!(state.data.models.active_model.is_some());
+                assert!(!window.find("stop-qwen").disabled().unwrap_or_default());
+            }
+        })
+        .unwrap();
+    }
 }
 
 #[gpui_kit::test]

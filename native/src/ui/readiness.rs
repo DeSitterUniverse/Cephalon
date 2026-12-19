@@ -129,8 +129,18 @@ impl NativeApp {
         if self.data.settings.is_none() {
             return Some("Settings unavailable. Check the local service.");
         }
+        if self.chat_model.busy() {
+            return Some("Waiting for the chat model…");
+        }
+        if self.qwen_missing() {
+            return Some("Set up Qwen in Settings to start chatting.");
+        }
         if self.model_status != ModelStatus::Connected || self.data.models.active_model.is_none() {
-            return Some("Connect a chat model to send a question.");
+            return Some(if self.managed_chat() {
+                "Start Qwen to send a question."
+            } else {
+                "Connect a chat model to send a question."
+            });
         }
         if self.data.server.as_ref().is_some_and(|s| {
             !s.allow_remote && matches!(settings::remote_host(&s.server_url), Ok(Some(_)))
@@ -184,6 +194,11 @@ impl NativeApp {
                 Button::new("first-use-import").label("Choose a document")
                     .on_click(cx.listener(|this, _, _, cx| this.select_and_ingest(false, false, cx))),
             )
+        } else if self.model_status != ModelStatus::Connected && self.managed_chat() {
+            (if self.qwen_missing() {"Set up local Qwen"} else {"Start your local chat model"},
+             "Qwen3.5 4B Q5_K_M runs on this device when you start it. You can browse the library and search document text while it is offline.",
+             Button::new("first-use-connect").label(self.model_action_label()).disabled(self.chat_model.busy())
+                .on_click(cx.listener(|app,_,_,cx|app.connect_model(cx))))
         } else if self.model_status != ModelStatus::Connected {
             (
                 "Connect a chat model",

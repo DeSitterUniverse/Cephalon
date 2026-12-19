@@ -1,12 +1,51 @@
 # RAG operations
 
-Cephalon uses three local services: a user-operated llama.cpp chat server (default port 8080), a managed EmbeddingGemma 2 Q8_0 GGUF embedding server (8090), and a managed Jina v3.5 listwise GGUF worker (8091). The backend defaults to 8765. Retrieval processes bind to loopback and use installed files offline.
+Cephalon runs local Qwen chat on demand at `127.0.0.1:8080`, EmbeddingGemma 2 Q8_0 on port 8090 and Jina v3.5 on port 8091. The backend defaults to port 8765. The managed services use installed files offline. Opening Cephalon does not download models or start Qwen.
+
+## Install local Qwen
+
+Run the installer from the checkout or extracted release folder with Python 3.14. For an online install, use these commands. The last command installs the shared [llama.cpp b11456 Vulkan runtime](https://github.com/ggml-org/llama.cpp/releases/tag/b11456) on Windows AMD64 or Linux x86_64. If the runtime is already installed for EmbeddingGemma, the same command verifies it.
+
+```sh
+python -m pip install -r requirements-setup.txt
+python scripts/setup_retrieval_models.py qwen
+python scripts/setup_retrieval_models.py llama
+```
+
+The default chat model is [Unsloth's Qwen3.5 4B Q5_K_M GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q5_K_M.gguf).
+
+| Pin | Value |
+| --- | --- |
+| File | `Qwen3.5-4B-Q5_K_M.gguf` |
+| Revision | `e87f176479d0855a907a41277aca2f8ee7a09523` |
+| Size | 3,143,656,608 bytes |
+| SHA-256 | `8814232b85594dcd46c50e5b8b29324a7efe9e746edbe8a3d1df3d3fce7aad39` |
+| Default location | `~/cephalon-data/models/qwen3.5-4b-q5_k_m/` |
+
+For an offline install, supply the exact GGUF and your platform's pinned Vulkan archive. These commands need only Python's standard library. On Linux, substitute `llama-b11456-bin-ubuntu-vulkan-x64.tar.gz` for the Windows archive.
+
+```sh
+python scripts/setup_retrieval_models.py qwen --from-file "/path/to/Qwen3.5-4B-Q5_K_M.gguf"
+python scripts/setup_retrieval_models.py llama --archive "/path/to/llama-b11456-bin-win-vulkan-x64.zip"
+```
+
+The installer checks space on the destination volume, stages a copy there and verifies its size and SHA-256 before replacing the GGUF. It publishes `cephalon-model-manifest.json` last. Rerun `qwen` to verify an existing copy or recover a missing manifest without fetching the model again. A failed copy or checksum check leaves the previous files in place.
+
+For a custom model root, set `CEPHALON_MODEL_DIR` for both the installer and the app. Qwen uses the `qwen3.5-4b-q5_k_m` subfolder. The installer also accepts `qwen --model-dir PATH` for staging directly into that dedicated folder. This flag does not change the app's configured model root. The runtime lives under `CEPHALON_DATA_DIR` in `runtimes/llama-b11456-vulkan`.
+
+In **Settings → Chat model → Local Qwen**, choose **Check installation** if shown, then **Start Qwen**. Cephalon verifies the GGUF and starts a dedicated llama.cpp process with a single 8,192-token context, reasoning disabled and an ephemeral API key. The context budget includes evidence, history and the answer. Qwen and EmbeddingGemma share an executable but use separate model files, processes and ports.
+
+If port 8080 is occupied, set `CEPHALON_CHAT_PORT` to an available local port before launching Cephalon. To use an existing llama.cpp service, choose **External server**, enter its URL and context limit, save the endpoint and select **Connect**. Confirm the destination before sending evidence to a remote service. Select **Local Qwen → Reset to recommended Qwen** to return to the managed model.
+
+Choose **Stop Qwen** to release chat memory without closing the library. Active answers must finish or be cancelled first. The local model stays selected for the next start. Cephalon cannot stop an external server.
+
+After installing all three models, run `python scripts/smoke_qwen.py` from a development checkout. This uses a temporary index and separate loopback ports. It checks the managed process, authentication, Balanced and Thorough answers to a Markdown table question, a missing fact, a saved citation, cancellation, private chat and restart.
 
 ## Retrieval setup
 
 The embedder uses `embeddinggemma-2-Q8_0.gguf` from [Unsloth's EmbeddingGemma 2 conversion](https://huggingface.co/unsloth/embeddinggemma-2-GGUF), pinned to commit `ba3888272494be64ed88c9eb536ddc61a1be73d5` and SHA-256 `6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc`. It is the 270M text model, with 768 output dimensions and an 8192-token input limit. The source Google model revision is `914f7f89142e33e77833254d9c9b90c3cef7303b`. No multimodal projector or Transformers embedding environment is required.
 
-Install the GGUF and a separate [llama.cpp b11456 Vulkan runtime](https://github.com/ggml-org/llama.cpp/releases/tag/b11456):
+Install the GGUF and, if needed, the same llama.cpp b11456 Vulkan runtime used by local Qwen.
 
 ```powershell
 py -3.14 scripts\setup_retrieval_models.py embeddinggemma `
@@ -18,7 +57,7 @@ py -3.14 scripts\setup_retrieval_models.py llama `
 
 The installer verifies the pinned model and runtime archive checksums. Automatic runtime setup supports Windows AMD64 and Linux x86_64. On Linux, use `python3` and the corresponding `~/cephalon-data` paths; install the system Vulkan loader and the GPU driver. Linux inference has not been validated in this change. On other platforms, install the same build manually and set `CEPHALON_EMBEDDER_LLAMA_SERVER_BIN`. The runtime installer requires an empty versioned directory or an unchanged installation whose manifest verifies; it does not replace another runtime. The application never downloads weights or binaries at startup.
 
-The default embedding executable is `data/runtimes/llama-b11456-vulkan/llama-server.exe` on Windows and `llama-server` on Linux. `CEPHALON_EMBEDDER_LLAMA_SERVER_BIN` overrides it; the backend rejects a different build number. Chat-server settings and `LLAMA_ARG_*` environment overrides are kept independent from the managed embedder.
+The default executable is `~/cephalon-data/runtimes/llama-b11456-vulkan/llama-server.exe` on Windows and `llama-server` on Linux. `CEPHALON_EMBEDDER_LLAMA_SERVER_BIN` overrides this path for both managed processes. The embedding server requires the pinned build. Cephalon isolates chat-server settings and `LLAMA_ARG_*` overrides from the managed embedder.
 
 The server uses mean pooling including prompt tokens, full 768-dimensional output, and L2 normalization. Queries use `task: search result | query: `; documents use `title: none | text: `. The backend tokenizes with the GGUF tokenizer, treats special-token spellings in document text as ordinary text, truncates at 8192 tokens, and sends token arrays without re-tokenization. Embedding cache keys include the role and the complete vector-space fingerprint.
 
@@ -54,7 +93,7 @@ The backend checks the local GGUF checksum and manifest before starting the embe
 
 After setup, restart Cephalon and run **Reindex all documents**. The new LanceDB table is `vectors_embeddinggemma2_text_270m_q8_0_768`; earlier BF16 and other model vectors remain in separate tables and are never mixed into it. The vector-space fingerprint records Q8_0, the GGUF hash/revision, runtime build, prompts, pooling, and normalization. Migration 025 marks incompatible documents stale and removes incompatible conversation retrieval memories while preserving saved messages and conversations. Reindex preserves the old document on a failed replacement. Check `/reindex/progress`, `/observability/index-health`, and `/models/status` before treating the index as current.
 
-Switching only the reranker does not require reindexing an existing EmbeddingGemma 2 Q8 index. If Jina is unavailable, dense plus FTS5 retrieval continues with explicit degraded status and no reranker score. If EmbeddingGemma 2 is unavailable, document retrieval is disabled. The user-operated chat server remains independent. Q8 performance and retrieval quality have not been benchmarked.
+Changing the chat model or reranker leaves an existing EmbeddingGemma 2 Q8 index usable without reindexing. If Jina is unavailable, dense plus FTS5 retrieval continues with explicit degraded status and no reranker score. If EmbeddingGemma 2 is unavailable, keyword search over the existing index still works. Chat generation can run independently.
 
 ## Feature controls
 

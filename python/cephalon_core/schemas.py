@@ -128,6 +128,7 @@ class LoadModelRequest(BaseModel):
 
 
 class LlamaServerSettings(BaseModel):
+    managed: bool = False
     server_url: str = "http://127.0.0.1:8080"
     allow_remote: bool = False
     model_name: str = "External llama.cpp server"

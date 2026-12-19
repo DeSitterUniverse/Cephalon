@@ -119,7 +119,8 @@ def _server_completion(
     request = Request(
         f"{server.server_url}/v1/chat/completions",
         data=payload,
-        headers={"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"},
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json",
+                 **models.server_headers(app_state, server)},
         method="POST",
     )
     try:
@@ -259,6 +260,8 @@ def _read_completion_stream(app_state, response, cancellation: CompletionCancell
     if tail:
         saw_visible = True
         yield tail
+    if cancellation is not None and cancellation.is_cancelled():
+        return
     if not saw_done:
         message = "llama.cpp streaming output ended before the completion terminator."
         models.mark_model_error(app_state, message)

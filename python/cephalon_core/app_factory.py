@@ -12,7 +12,7 @@ from .local_api import LocalAuthorization, validated_token
 from .runtime import ModelRuntime
 from .routes import router
 from .services.jobs import JobManager
-from .services import embedding_runtime, index_publication, ingestion, reranker_runtime, retrieval
+from .services import embedding_runtime, index_publication, ingestion, managed_chat, reranker_runtime, retrieval
 from .services.memory_jobs import MemoryJobManager
 from .services.collection_review import ReviewManager
 
@@ -74,6 +74,7 @@ def create_app(app_settings: Settings | None = None, *, api_token: str | None = 
             await app.state.review_manager.stop()
             await app.state.memory_jobs.stop()
             await app.state.job_manager.stop()
+            managed_chat.stop(app.state)
             reranker_runtime.stop(app.state)
             embedding_runtime.stop(app.state)
             app.state.sqlite.close()

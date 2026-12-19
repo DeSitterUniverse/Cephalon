@@ -125,7 +125,14 @@ impl NativeApp {
                 panel = panel
                     .child(detail_line(
                         "llama.cpp",
-                        llama.backend_label.as_deref().unwrap_or("external"),
+                        llama
+                            .backend_label
+                            .as_deref()
+                            .unwrap_or(if self.managed_chat() {
+                                "Local Qwen"
+                            } else {
+                                "External server"
+                            }),
                         muted(),
                     ))
                     .child(detail_line(

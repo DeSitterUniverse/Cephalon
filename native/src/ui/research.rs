@@ -411,14 +411,16 @@ mod tests {
     #[test]
     fn removing_the_last_selected_document_never_silently_broadens_scope() {
         let mut research = Research::default();
-        let mut data = WorkspaceData::default();
-        data.documents = vec![Document {
-            id: "a".into(),
-            status: "ready".into(),
-            chunks: 1,
-            tags: vec!["methods".into()],
+        let mut data = WorkspaceData {
+            documents: vec![Document {
+                id: "a".into(),
+                status: "ready".into(),
+                chunks: 1,
+                tags: vec!["methods".into()],
+                ..Default::default()
+            }],
             ..Default::default()
-        }];
+        };
         assert_eq!(research.document_ids(&data), Ok(None));
         research.toggle("a".into());
         assert_eq!(research.document_ids(&data), Ok(Some(vec!["a".into()])));

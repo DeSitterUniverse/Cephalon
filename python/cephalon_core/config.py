@@ -5,6 +5,15 @@ import re
 from dataclasses import dataclass
 
 
+CHAT_MODEL_NAME = "Qwen3.5 4B Q5_K_M"
+CHAT_MODEL_FILE = "Qwen3.5-4B-Q5_K_M.gguf"
+CHAT_GGUF_REPO = "unsloth/Qwen3.5-4B-GGUF"
+CHAT_GGUF_REVISION = "e87f176479d0855a907a41277aca2f8ee7a09523"
+CHAT_GGUF_SHA256 = "8814232b85594dcd46c50e5b8b29324a7efe9e746edbe8a3d1df3d3fce7aad39"
+CHAT_GGUF_BYTES = 3143656608
+CHAT_CONTEXT_TOKENS = 8192
+
+
 SUPPORTED_EXTENSIONS = {
     ".pdf", ".docx", ".pptx", ".xlsx", ".csv",
     ".txt", ".md", ".json", ".canvas", ".py", ".js", ".ts", ".html",
@@ -104,6 +113,7 @@ class Settings:
     def __init__(self) -> None:
         self.data_dir = os.path.abspath(os.path.expanduser(os.getenv("CEPHALON_DATA_DIR", "~/cephalon-data")))
         self.model_dir = os.path.abspath(os.path.expanduser(os.getenv("CEPHALON_MODEL_DIR", os.path.join(self.data_dir, "models"))))
+        self.chat_model_dir = os.path.join(self.model_dir, "qwen3.5-4b-q5_k_m")
         self.embedder_model_dir = os.path.join(self.model_dir, "embeddinggemma-2-text-270m-q8_0")
         self.reranker_model_dir = os.path.join(self.model_dir, "jina-reranker-v3.5-gguf-q8_0")
         self.embedder_server_url = os.getenv("CEPHALON_EMBEDDER_SERVER_URL", "http://127.0.0.1:8090").rstrip("/")
@@ -139,6 +149,10 @@ class Settings:
         ))
         self.host = os.getenv("CEPHALON_HOST", "127.0.0.1")
         self.port = int(os.getenv("CEPHALON_PORT", "8765"))
+        self.chat_port = int(os.getenv("CEPHALON_CHAT_PORT", "8080"))
+        if not 1 <= self.chat_port <= 65535:
+            raise ValueError("CEPHALON_CHAT_PORT must be a valid port.")
+        self.external_chat_configured = bool(os.getenv("CEPHALON_LLAMA_SERVER_URL") or os.getenv("CEPHALON_LLAMA_SERVER_MODEL"))
         self.llama_server_url = os.getenv("CEPHALON_LLAMA_SERVER_URL", "http://127.0.0.1:8080").rstrip("/")
         self.llama_server_model = os.getenv("CEPHALON_LLAMA_SERVER_MODEL", "External llama.cpp server").strip() or "External llama.cpp server"
         raw_server_context = os.getenv("CEPHALON_LLAMA_SERVER_CONTEXT_TOKENS", "").strip()

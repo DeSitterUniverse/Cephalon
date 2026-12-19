@@ -1485,6 +1485,24 @@ def test_completed_generation_stream_keeps_cancellation_clear():
     assert cancellation.is_cancelled() is False
 
 
+def test_explicit_stop_suppresses_socket_errors_from_an_interrupted_read():
+    cancellation = generation.CompletionCancellation()
+
+    class Request:
+        async def is_disconnected(self):
+            return False
+
+    def events():
+        yield "phase", "generating"
+        cancellation.abort()
+        raise RuntimeError("Generation cancelled.")
+
+    async def collect():
+        return [event async for event in routes._cancel_on_disconnect(Request(), events(), cancellation)]
+
+    assert asyncio.run(collect()) == [("phase", "generating")]
+
+
 def test_cancel_endpoint_marks_the_matching_query_only():
     active = generation.CompletionCancellation()
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(active_queries={"query-1": active})))

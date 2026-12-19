@@ -24,7 +24,7 @@ PARENT_MAX_TOKENS = 650
 CHILD_TARGET_TOKENS = 110
 CHILD_MAX_TOKENS = 150
 PARSER_VERSION = "cephalon-basic-2026-05"
-CHUNKING_PROFILE = "semantic_parent_child_v2"
+CHUNKING_PROFILE = "semantic_parent_child_v3"
 SUMMARY_PROFILE = "deterministic_parent_summary_v2"
 SUMMARY_MAX_CHARACTERS = 700
 SUMMARY_MAX_CONTENT_UNITS = 5
@@ -913,21 +913,22 @@ async def build_semantic_child_chunks(app_state, parent_text: str, settings: Rag
     current_tokens = 0
     for unit in units:
         unit_tokens = estimate_tokens(unit)
-        should_break = current and current_tokens + unit_tokens > maximum
-        if should_break:
-            chunks.append(" ".join(current).strip())
-            overlap_words = " ".join(current).split()[-overlap:] if overlap else []
-            current = [" ".join(overlap_words)] if overlap_words else []
-            current_tokens = len(overlap_words)
+        if current and (current_tokens >= target or current_tokens + unit_tokens > maximum):
+            # Preserve Markdown rows and question boundaries for evidence checks.
+            # Only carry overlap when there is a new unit and room for both.
+            chunks.append("\n".join(current))
+            carry = min(overlap, maximum - unit_tokens, current_tokens)
+            if carry:
+                start = list(re.finditer(r"\S+", chunks[-1]))[-carry].start()
+                current = [chunks[-1][start:]]
+                current_tokens = carry
+            else:
+                current = []
+                current_tokens = 0
         current.append(unit)
         current_tokens += unit_tokens
-        if current_tokens >= target:
-            chunks.append(" ".join(current).strip())
-            overlap_words = " ".join(current).split()[-overlap:] if overlap else []
-            current = [" ".join(overlap_words)] if overlap_words else []
-            current_tokens = len(overlap_words)
     if current:
-        chunks.append(" ".join(current).strip())
+        chunks.append("\n".join(current))
     return chunks
 
 
