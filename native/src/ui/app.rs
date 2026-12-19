@@ -131,6 +131,7 @@ impl NativeApp {
     ) -> gpui_kit::Div {
         let viewport_width = window.viewport_size().width;
         let mode = layout_mode(viewport_width);
+        self.layout = mode;
         let compact = compact_navigation(viewport_width);
         let show_library_docked = self.left_open && mode == LayoutMode::Wide;
         let show_right_panel_docked = self.right_open && mode != LayoutMode::Narrow;

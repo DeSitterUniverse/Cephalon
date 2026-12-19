@@ -747,28 +747,6 @@ impl NativeApp {
         }
     }
 
-    fn regenerate_message(
-        &mut self,
-        message_index: usize,
-        _message: &ChatMessage,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_typing {
-            return;
-        }
-        let Some(prompt) = self.messages[..message_index]
-            .iter()
-            .rev()
-            .find(|message| message.role == "user")
-            .map(|message| message.raw_content.clone())
-        else {
-            return;
-        };
-        self.messages.truncate(message_index);
-        self.regenerate_without_user = true;
-        self.send_prompt(prompt, cx);
-    }
-
     pub(super) fn render_chat(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let title = self
             .data
@@ -780,23 +758,9 @@ impl NativeApp {
             .map(|conversation| conversation.title.clone())
             .unwrap_or_else(|| "New conversation".into());
         let mut messages = div().flex().flex_col().gap_3().p_5();
+        let blocker = self.send_blocker();
         if self.messages.is_empty() {
-            messages = messages.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .p_6()
-                    .text_color(muted())
-                    .child("Ask a question about your library")
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(faint())
-                            .child("Sources and retrieval traces will appear here."),
-                    ),
-            );
+            messages = messages.child(self.render_welcome(cx));
         }
         for index in 0..self.messages.len() {
             let message = self.messages[index].clone();
@@ -834,6 +798,11 @@ impl NativeApp {
                             self.render_answer_content(index, &message, cx)
                         }),
                 );
+            if message.reranker_degraded {
+                card = card.child(div().mt_2().text_size(px(12.)).text_color(yellow()).child(
+                    "Reranking was unavailable. This answer used keyword and vector search.",
+                ));
+            }
             if message.streaming {
                 card = card.child(
                     div()
@@ -876,8 +845,8 @@ impl NativeApp {
                 );
             }
             if !user && !message.streaming {
-                let copy_message = message.clone();
-                let regenerate_message = message.clone();
+                let copy_text = message.content.clone();
+                let regenerate_id = message.id.clone();
                 card = card.child(
                     div()
                         .flex()
@@ -888,7 +857,7 @@ impl NativeApp {
                                 .secondary()
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                        visible_answer(&copy_message.raw_content),
+                                        visible_answer(&copy_text),
                                     ));
                                 })),
                         )
@@ -896,8 +865,13 @@ impl NativeApp {
                             Button::new(format!("message-regenerate-{index}"))
                                 .label("Regenerate")
                                 .secondary()
+                                .disabled(
+                                    self.is_typing || blocker.is_some() || regenerate_id.is_none(),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.regenerate_message(index, &regenerate_message, cx)
+                                    if let Some(id) = &regenerate_id {
+                                        this.regenerate_message(id, cx)
+                                    }
                                 })),
                         ),
                 );
@@ -944,7 +918,11 @@ impl NativeApp {
                             .child(if self.is_typing {
                                 self.response_phase.clone()
                             } else {
-                                "Ready".into()
+                                if self.retrieval_scope == "off" {
+                                    "Chat only".into()
+                                } else {
+                                    self.data.capabilities().retrieval_label().into()
+                                }
                             }),
                     ),
             )
@@ -967,6 +945,29 @@ impl NativeApp {
                     .gap_2()
                     .border_t_1()
                     .border_color(line())
+                    .when_some(blocker.filter(|_| !self.is_typing), |footer, reason| {
+                        footer.child(div().text_size(px(12.)).text_color(yellow()).child(reason))
+                    })
+                    .when(self.recover_draft.is_some(), |footer| {
+                        footer.child(
+                            Button::new("recover-draft")
+                                .label("Restore previous draft")
+                                .secondary()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(previous) = this.recover_draft.take() {
+                                        let current =
+                                            this.input_text(super::InputTarget::Composer, cx);
+                                        this.recover_draft =
+                                            (!current.is_empty()).then_some(current);
+                                        this.set_input_text(
+                                            super::InputTarget::Composer,
+                                            previous,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                    })
                     .child(composer)
                     .child(
                         div()
@@ -1003,10 +1004,7 @@ impl NativeApp {
                                 Button::new("send-query")
                                     .label("Send")
                                     .primary()
-                                    .disabled(
-                                        self.data.models.active_model.is_none()
-                                            || self.data.settings.is_none(),
-                                    )
+                                    .disabled(blocker.is_some())
                                     .on_click(cx.listener(|this, _, _, cx| this.send_message(cx)))
                             }),
                     ),

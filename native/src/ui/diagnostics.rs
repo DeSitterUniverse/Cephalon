@@ -78,7 +78,7 @@ impl NativeApp {
                     if health.engines_ready {
                         "ready"
                     } else {
-                        "starting"
+                        "unavailable"
                     },
                     if health.engines_ready {
                         green()
@@ -165,21 +165,7 @@ impl NativeApp {
                     );
                 }
             }
-            if let Some(retrieval) = &health.retrieval_stack {
-                panel = panel.child(detail_line(
-                    "Retrieval stack",
-                    if retrieval.reindex_required {
-                        "reindex required"
-                    } else {
-                        "ready"
-                    },
-                    if retrieval.reindex_required {
-                        yellow()
-                    } else {
-                        green()
-                    },
-                ));
-            }
+            panel = panel.child(self.data.capabilities().summary());
         }
         if let Some(index) = &self.data.index_health {
             panel = panel

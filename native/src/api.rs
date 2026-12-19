@@ -368,7 +368,7 @@ impl ApiClient {
                 data_lines.push(value.to_string());
             }
         }
-        if !data_lines.is_empty() {
+        if !terminal_event && !stop.load(Ordering::Relaxed) && !data_lines.is_empty() {
             if let Some(event) = decode_query_event(&event_name, &data_lines.join("\n")) {
                 terminal_event |= matches!(event, QueryEvent::Done | QueryEvent::Error(_));
                 on_event(event);
@@ -517,6 +517,10 @@ fn decode_query_event(event_name: &str, data: &str) -> Option<QueryEvent> {
                 .unwrap_or_default()
                 .to_string(),
         )),
+        "message" => value
+            .get("assistant_message_id")
+            .and_then(Value::as_str)
+            .map(|id| QueryEvent::Persisted(id.to_owned())),
         "answer_meta" => Some(QueryEvent::AnswerMeta(value)),
         "error" => Some(QueryEvent::Error(
             value
@@ -559,6 +563,7 @@ pub enum QueryEvent {
     Token(String),
     Source(Box<SourceChunk>),
     Conversation(String),
+    Persisted(String),
     AnswerMeta(Value),
     Error(String),
     Done,
@@ -602,6 +607,8 @@ impl EventStreamEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regenerate_message_id: Option<String>,
     pub prompt: String,
     pub request_id: Option<String>,
     pub model: String,
@@ -786,30 +793,28 @@ pub struct Conversation {
 
 /// Merge an older conversation page into the currently visible messages.
 ///
-/// The service returns each page in display order, so the result is rebuilt by
-/// message id and then sorted chronologically. This keeps a retry or overlapping
-/// page from duplicating messages already on screen.
+/// Preserve server ordering while deduplicating an overlapping page by message ID.
 pub fn merge_conversation_messages(existing: &mut Vec<StoredMessage>, page: &Conversation) {
-    let mut by_id = std::collections::HashMap::with_capacity(existing.len() + page.messages.len());
-    for message in existing.drain(..) {
-        by_id.insert(message.id.clone(), message);
-    }
-    for message in &page.messages {
-        by_id
-            .entry(message.id.clone())
-            .or_insert_with(|| message.clone());
-    }
-    let mut merged: Vec<_> = by_id.into_values().collect();
-    merged.sort_by(|left, right| {
-        left.created_at
-            .cmp(&right.created_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    // Display order comes from the backend. UUID order is unrelated to turn
+    // order, especially when the user and assistant share a timestamp.
+    let mut seen: std::collections::HashSet<_> =
+        existing.iter().map(|message| message.id.clone()).collect();
+    let mut merged: Vec<_> = page
+        .messages
+        .iter()
+        .filter(|message| seen.insert(message.id.clone()))
+        .cloned()
+        .collect();
+    merged.append(existing);
     *existing = merged;
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HealthResponse {
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub api_version: u32,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -943,6 +948,8 @@ pub struct FixedRetrievalStatus {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FixedModelInfo {
     #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub name: String,
@@ -966,6 +973,8 @@ pub struct FixedModelInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FixedRuntimeInfo {
+    #[serde(default)]
+    pub pid: Option<u32>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -1112,6 +1121,10 @@ mod tests {
     #[test]
     fn query_sse_packets_keep_typed_events() {
         assert!(matches!(
+            decode_query_event("message", r#"{"assistant_message_id":"turn-2"}"#),
+            Some(QueryEvent::Persisted(id)) if id == "turn-2"
+        ));
+        assert!(matches!(
             decode_query_event("token", r#"{"text":"hello"}"#),
             Some(QueryEvent::Token(text)) if text == "hello"
         ));
@@ -1144,6 +1157,25 @@ mod tests {
             decode_event_stream_event("other", r#"{"ok":true}"#),
             Some(EventStreamEvent::Other { name, .. }) if name == "other"
         ));
+    }
+
+    #[test]
+    fn overlapping_pages_preserve_display_order_when_times_tie() {
+        let message = |id: &str| StoredMessage {
+            id: id.into(),
+            created_at: 12,
+            ..Default::default()
+        };
+        let mut messages = vec![message("z1"), message("a1")];
+        let page = Conversation {
+            messages: vec![message("z0"), message("a0"), message("z1")],
+            ..Default::default()
+        };
+        merge_conversation_messages(&mut messages, &page);
+        assert_eq!(
+            messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["z0", "a0", "z1", "a1"]
+        );
     }
 
     #[test]

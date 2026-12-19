@@ -12,7 +12,7 @@ use gpui_kit::component::{
     dialog::DialogButtonProps,
     notification::{Notification, NotificationType},
     switch::Switch,
-    Disableable, Root, WindowExt,
+    Disableable, WindowExt,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -35,6 +35,9 @@ mod kit_input_tests;
 mod layout;
 mod library;
 mod markdown;
+mod readiness;
+use readiness::{workspace_ready, RuntimeState};
+mod session;
 mod settings;
 mod sources;
 mod theme;
@@ -49,7 +52,7 @@ actions!([FocusNext, FocusPrevious, Submit]);
 
 pub(crate) fn bind_form_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("secondary-enter", Submit, Some("Input")),
+        KeyBinding::new("ctrl-enter", Submit, Some("Input")),
         // Kit's editor still binds Tab for indentation in ordinary fields.
         KeyBinding::new("tab", FocusNext, Some("Input")),
         KeyBinding::new("shift-tab", FocusPrevious, Some("Input")),
@@ -250,6 +253,7 @@ struct ChatMessage {
     raw_content: String,
     sources: Vec<SourceChunk>,
     support: Option<Value>,
+    reranker_degraded: bool,
     streaming: bool,
     error: bool,
     error_detail: Option<String>,
@@ -263,6 +267,11 @@ impl From<&crate::api::StoredMessage> for ChatMessage {
             content: visible_answer(&message.content),
             raw_content: message.content.clone(),
             sources: message.sources.clone(),
+            reranker_degraded: message
+                .meta
+                .as_ref()
+                .and_then(|meta| meta["reranker_degraded"].as_bool())
+                .unwrap_or(false),
             support: message
                 .meta
                 .as_ref()
@@ -343,6 +352,7 @@ pub struct NativeApp {
     boot_error: Option<String>,
     data: WorkspaceData,
     panel: Panel,
+    layout: LayoutMode,
     left_open: bool,
     right_open: bool,
     event_status: EventStatus,
@@ -361,7 +371,8 @@ pub struct NativeApp {
     query_request_id: Option<String>,
     chat_scroll: ScrollHandle,
     chat_following: bool,
-    regenerate_without_user: bool,
+    pending_turn: Option<session::PendingTurn>,
+    recover_draft: Option<String>,
     inputs: InputEntities,
     _search_subscription: Subscription,
     documents_refresh_generation: u64,
@@ -405,6 +416,19 @@ impl NativeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut app = Self::workspace(api, backend, stop, window, cx);
+        app.start_boot(cx);
+        app.start_event_stream(cx);
+        app
+    }
+
+    fn workspace(
+        api: ApiClient,
+        backend: Arc<BackendService>,
+        stop: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let window_handle = window.window_handle();
         let focus = cx.focus_handle();
         let inputs = InputEntities::new(window, cx);
@@ -417,7 +441,8 @@ impl NativeApp {
                 }
             },
         );
-        let mut app = Self {
+        let layout = layout_mode(window.viewport_size().width);
+        Self {
             window_handle,
             api,
             backend,
@@ -428,8 +453,9 @@ impl NativeApp {
             boot_error: None,
             data: WorkspaceData::default(),
             panel: Panel::History,
-            left_open: true,
-            right_open: true,
+            layout,
+            left_open: layout == LayoutMode::Wide,
+            right_open: layout != LayoutMode::Narrow,
             event_status: EventStatus::Connecting,
             model_status: ModelStatus::Connecting,
             status_filter: "all".into(),
@@ -446,7 +472,8 @@ impl NativeApp {
             query_request_id: None,
             chat_scroll: ScrollHandle::new(),
             chat_following: true,
-            regenerate_without_user: false,
+            pending_turn: None,
+            recover_draft: None,
             inputs,
             _search_subscription: search_subscription,
             documents_refresh_generation: 0,
@@ -460,10 +487,7 @@ impl NativeApp {
             conversation_request_generation: 0,
             trace_request_generation: 0,
             query_generation: 0,
-        };
-        app.start_boot(cx);
-        app.start_event_stream(cx);
-        app
+        }
     }
 
     fn input_text(&self, target: InputTarget, cx: &App) -> String {
@@ -558,9 +582,9 @@ impl NativeApp {
                     let started = Instant::now();
                     loop {
                         let status = match api.health() {
-                            Ok(health) if health.status == "ok" || health.status == "ready" => {
+                            Ok(health) if workspace_ready(&health) => {
                                 let snapshot =
-                                    load_snapshot(&api, selected_conversation.as_deref())?;
+                                    load_snapshot(&api, health, selected_conversation.as_deref())?;
                                 return Ok(snapshot);
                             }
                             Ok(health) => health
@@ -619,12 +643,10 @@ impl NativeApp {
                     let _ = this.update(&mut *cx, |this, cx| {
                         match event {
                             EventStreamEvent::Connected | EventStreamEvent::Heartbeat => {
-                                this.event_status = if this.data.models.active_model.is_some() {
-                                    EventStatus::Connected
-                                } else {
-                                    EventStatus::Connecting
-                                };
-                                this.refresh_server_and_models(cx);
+                                this.event_status = EventStatus::Connected;
+                                if this.boot == BootState::Ready {
+                                    this.refresh_health(cx);
+                                }
                             }
                             EventStreamEvent::Error(message) => {
                                 this.event_status = EventStatus::Reconnecting;
@@ -763,12 +785,17 @@ impl NativeApp {
                 let _ = this.update(&mut *cx, |this, cx| {
                     if generation == this.health_refresh_generation {
                         if let Ok(health) = result {
-                            this.data.health = Some(health);
-                            this.model_status = model_status_from_data(
-                                &this.data.models,
-                                this.data.health.as_ref(),
+                            this.data.retrieval = health.retrieval_stack.clone();
+                            this.data.models.active_model = health.active_model.clone();
+                            this.data.models.active_context_tokens = health.active_context_tokens;
+                            this.data.models.llama_backend = health.llama_backend.clone();
+                            this.model_status = model_status_from_parts(
+                                health.active_model.as_deref(),
+                                health.llama_backend.as_ref(),
                             );
+                            this.data.health = Some(health);
                         } else {
+                            this.data.retrieval = None;
                             this.data.models.active_model = None;
                             this.model_status = ModelStatus::Offline;
                         }
@@ -1026,6 +1053,9 @@ impl NativeApp {
     }
 
     fn load_older_messages(&mut self, cx: &mut Context<Self>) {
+        if self.is_typing {
+            return;
+        }
         let Some(conversation) = self.data.conversation.as_ref() else {
             return;
         };
@@ -1126,6 +1156,8 @@ impl NativeApp {
             .unwrap_or_default();
         self.set_input_text(InputTarget::Rename, title, cx);
         self.selected_conversation = Some(id);
+        self.data.conversation = None;
+        self.messages.clear();
         self.selected_answer_id = None;
         self.panel = Panel::History;
         self.right_open = true;
@@ -1143,9 +1175,7 @@ impl NativeApp {
             .unwrap_or_default();
         self.set_input_text(InputTarget::Rename, name, cx);
         self.selected_document = Some(id);
-        self.panel = Panel::Document;
-        self.right_open = true;
-        cx.notify();
+        self.choose_panel(Panel::Document, cx);
     }
 
     fn open_document_path(&mut self, path: String, reveal: bool, cx: &mut Context<Self>) {
@@ -1184,16 +1214,34 @@ impl NativeApp {
     fn choose_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.panel = panel;
         self.right_open = true;
-        self.left_open = false;
+        if self.layout != LayoutMode::Wide {
+            self.left_open = false;
+        }
+        match panel {
+            Panel::Settings => self.refresh_retrieval_status(cx),
+            Panel::Health => {
+                self.refresh_health(cx);
+                self.refresh_index_health(cx);
+            }
+            Panel::Evaluation => self.refresh_eval_runs(cx),
+            Panel::Trace => self.refresh_traces(cx),
+            _ => {}
+        }
         cx.notify();
     }
 
     fn new_conversation(&mut self, cx: &mut Context<Self>) {
+        if self.is_typing {
+            self.stop_query(cx);
+        }
+        self.conversation_request_generation = self.conversation_request_generation.wrapping_add(1);
+        let generation = self.conversation_request_generation;
         let api = self.api.clone();
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<NativeApp>, cx: &mut gpui_kit::AsyncApp| {
                 let result = smol::unblock(move || api.create_conversation()).await;
                 let _ = this.update(&mut *cx, |this, cx| match result {
+                    Ok(_) if this.conversation_request_generation != generation => (),
                     Ok(conversation) => {
                         this.selected_conversation = Some(conversation.id.clone());
                         this.messages.clear();
@@ -1210,55 +1258,34 @@ impl NativeApp {
     }
 
     fn send_message(&mut self, cx: &mut Context<Self>) {
-        let prompt = self
-            .input_text(InputTarget::Composer, cx)
-            .trim()
-            .to_string();
-        self.send_prompt(prompt, cx);
+        let draft = self.input_text(InputTarget::Composer, cx);
+        let prompt = draft.trim().to_owned();
+        self.send_turn(session::PendingTurn::new(prompt, draft), cx);
     }
 
-    fn send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if self.model_status != ModelStatus::Connected {
-            self.notify(
-                format!(
-                    "The model is {}. Connect to the configured external llama.cpp server first.",
-                    self.model_status.label()
-                ),
-                if self.model_status == ModelStatus::Offline {
-                    red()
-                } else {
-                    yellow()
-                },
-                cx,
-            );
+    fn send_turn(&mut self, mut turn: session::PendingTurn, cx: &mut Context<Self>) {
+        if self.is_typing || turn.prompt.is_empty() {
+            return;
+        }
+        if let Some(reason) = self.send_blocker() {
+            self.notify(reason, yellow(), cx);
             return;
         }
         let Some(model) = self.data.models.active_model.clone() else {
-            self.notify(
-                "Connect to the configured external llama.cpp server first.",
-                yellow(),
-                cx,
-            );
             return;
         };
-        if self.is_typing || prompt.is_empty() || self.data.settings.is_none() {
-            return;
-        }
+        let prompt = turn.prompt.clone();
+        let history = turn.history(&self.messages);
+        let regenerate_message_id = turn.regenerate_message_id.clone();
+        let regenerate = regenerate_message_id.is_some();
+        // A history read started before Send cannot replace this turn.
+        self.conversation_request_generation = self.conversation_request_generation.wrapping_add(1);
+        turn.remember_selection(self.selected_answer_id.clone());
+        self.pending_turn = Some(turn);
         self.selected_answer_id = None;
         self.query_generation = self.query_generation.wrapping_add(1);
         let request_generation = self.query_generation;
-        let regenerate = self.regenerate_without_user;
-        self.regenerate_without_user = false;
         self.update_chat_following();
-        let history: Vec<Message> = self
-            .messages
-            .iter()
-            .filter(|message| !message.streaming)
-            .map(|message| Message {
-                role: message.role.clone(),
-                content: message.content.clone(),
-            })
-            .collect();
         let assistant_id = format!("draft-{request_generation}");
         if !regenerate {
             self.messages.push(ChatMessage {
@@ -1268,6 +1295,7 @@ impl NativeApp {
                 raw_content: prompt.clone(),
                 sources: Vec::new(),
                 support: None,
+                reranker_degraded: false,
                 streaming: false,
                 error: false,
                 error_detail: None,
@@ -1280,11 +1308,14 @@ impl NativeApp {
             raw_content: String::new(),
             sources: Vec::new(),
             support: None,
+            reranker_degraded: false,
             streaming: true,
             error: false,
             error_detail: None,
         });
-        self.set_input_text(InputTarget::Composer, "", cx);
+        if !regenerate {
+            self.set_input_text(InputTarget::Composer, "", cx);
+        }
         self.is_typing = true;
         self.response_phase = "Connecting…".into();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1294,6 +1325,7 @@ impl NativeApp {
         let (tx, rx): (Sender<QueryEvent>, Receiver<QueryEvent>) = async_channel::bounded(256);
         let api = self.api.clone();
         let request = QueryRequest {
+            regenerate_message_id,
             prompt,
             request_id: Some(request_id),
             model,
@@ -1317,7 +1349,7 @@ impl NativeApp {
         .detach();
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<NativeApp>, cx: &mut gpui_kit::AsyncApp| {
-                let mut failed = false;
+                let mut failed = true;
                 let mut pending = None;
                 let mut first_token = true;
                 loop {
@@ -1337,7 +1369,7 @@ impl NativeApp {
                         pending = drain_query_tokens(&rx, text);
                     }
                     let terminal = matches!(event, QueryEvent::Done | QueryEvent::Error(_));
-                    failed = matches!(event, QueryEvent::Error(_));
+                    failed = !matches!(event, QueryEvent::Done);
                     let _ = this.update(&mut *cx, |this, cx| {
                         if request_generation == this.query_generation {
                             this.apply_query_event(event, cx);
@@ -1349,15 +1381,14 @@ impl NativeApp {
                 }
                 let _ = this.update(&mut *cx, |this, cx| {
                     if request_generation == this.query_generation {
+                        let failed = failed || this.messages.last().is_none_or(|m| m.error);
+                        this.finish_turn(failed, cx);
                         this.is_typing = false;
                         this.query_stop = None;
                         this.query_request_id = None;
                         this.response_phase.clear();
                         this.refresh_conversations(cx);
-                        // Keep a transport/retrieval error visible in the current
-                        // draft instead of immediately replacing it with the last
-                        // persisted conversation. Successful streams are persisted
-                        // by the backend and can safely reload their conversation.
+                        // Keep local history intact on failed or cancelled retries.
                         if !failed {
                             this.load_selected_conversation(cx);
                         }
@@ -1393,8 +1424,19 @@ impl NativeApp {
             QueryEvent::Conversation(id) => {
                 self.selected_conversation = Some(id);
             }
+            QueryEvent::Persisted(id) => {
+                if self.selected_answer_id.is_some() && self.selected_answer_id == last.id {
+                    self.selected_answer_id = Some(id.clone());
+                }
+                last.id = Some(id);
+            }
             QueryEvent::AnswerMeta(meta) => {
-                last.support = meta.get("support").cloned();
+                if let Some(support) = meta.get("support") {
+                    last.support = Some(support.clone());
+                }
+                if let Some(degraded) = meta["reranker_degraded"].as_bool() {
+                    last.reranker_degraded = degraded;
+                }
             }
             QueryEvent::Error(message) => {
                 model_unavailable = model_transport_error(&message);
@@ -1436,10 +1478,9 @@ impl NativeApp {
             })
             .detach();
         }
+        self.finish_turn(true, cx);
         self.is_typing = false;
-        if let Some(last) = self.messages.last_mut() {
-            last.streaming = false;
-        }
+        self.query_stop = None;
         self.response_phase.clear();
         cx.notify();
     }
@@ -2079,10 +2120,20 @@ impl NativeApp {
             async move |this: gpui_kit::WeakEntity<NativeApp>, cx: &mut gpui_kit::AsyncApp| {
                 let result = smol::unblock(move || api.verify_fixed_model(&kind)).await;
                 let _ = this.update(cx, |this, cx| match result {
-                    Ok(model) if model.verified => {
-                        this.notify("Model integrity verified.", green(), cx)
+                    Ok(model) => {
+                        this.refresh_retrieval_status(cx);
+                        if model.verified {
+                            this.notify("Model integrity verified.", green(), cx)
+                        } else {
+                            this.notify(
+                                model
+                                    .error
+                                    .unwrap_or_else(|| "Model integrity check failed.".into()),
+                                red(),
+                                cx,
+                            )
+                        }
                     }
-                    Ok(_) => this.notify("Model integrity check failed.", red(), cx),
                     Err(error) => this.notify(error.to_string(), red(), cx),
                 });
             },
@@ -2509,15 +2560,12 @@ fn open_path_on_disk(path: &str, reveal: bool) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let mut command = if reveal {
-            let mut command = std::process::Command::new("explorer.exe");
+        let mut command = std::process::Command::new("explorer.exe");
+        if reveal {
             command.arg(format!("/select,{}", path.display()));
-            command
         } else {
-            let mut command = std::process::Command::new("cmd.exe");
-            command.args(["/C", "start", "", &path.to_string_lossy()]);
-            command
-        };
+            command.arg(path);
+        }
         command
             .spawn()
             .map(|_| ())
@@ -2552,19 +2600,23 @@ fn open_path_on_disk(path: &str, reveal: bool) -> Result<(), String> {
 
 fn load_snapshot(
     api: &ApiClient,
+    health: HealthResponse,
     selected_conversation: Option<&str>,
 ) -> Result<Snapshot, ApiError> {
-    let health = api.health()?;
     let models = api.models().unwrap_or_default();
     let documents = api.documents().unwrap_or_default();
     let conversations = api.conversations().unwrap_or_default();
     let settings = api.settings().ok();
     let server = api.server_settings().ok();
-    let retrieval = api.fixed_retrieval_status().ok();
+    let retrieval = health
+        .retrieval_stack
+        .clone()
+        .or_else(|| api.fixed_retrieval_status().ok());
     let reindex_progress = api.reindex_progress().ok();
     let index_health = api.index_health().ok();
-    let traces = api.retrieval_traces().unwrap_or_default();
-    let eval_runs = api.eval_runs().unwrap_or_default();
+    // Load secondary diagnostics only when the reader opens that panel.
+    let traces = Vec::new();
+    let eval_runs = Vec::new();
     let selected = selected_conversation
         .and_then(|id| api.conversation(id).ok())
         .or_else(|| {
@@ -2663,7 +2715,17 @@ impl Render for NativeApp {
         };
         root = root
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Submit, _, cx| this.send_message(cx)))
+            .on_action(cx.listener(|this, _: &Submit, window, cx| {
+                if this
+                    .inputs
+                    .composer
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    this.send_message(cx);
+                }
+            }))
             .on_action(cx.listener(Self::focus_next))
             .on_action(cx.listener(Self::focus_previous))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -2672,9 +2734,8 @@ impl Render for NativeApp {
             .on_drop::<ExternalPaths>(
                 cx.listener(|this, paths, _, cx| this.ingest_dropped(paths, cx)),
             );
-        root.children(Root::render_notification_layer(window, cx))
-            .children(Root::render_sheet_layer(window, cx))
-            .children(Root::render_dialog_layer(window, cx))
+        // GPUI Kit 1 mounts notifications, sheets and dialogs once on Root.
+        root
     }
 }
 
@@ -2697,6 +2758,7 @@ mod tests {
             raw_content: id.into(),
             sources: Vec::new(),
             support: None,
+            reranker_degraded: false,
             streaming: false,
             error: false,
             error_detail: None,

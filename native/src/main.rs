@@ -44,6 +44,7 @@ fn main() {
                         cx.new(|cx| Root::new(view, window, cx))
                     },
                 )
+                .await
                 .expect("failed to open Cephalon window");
             })
             .detach();

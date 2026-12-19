@@ -16,21 +16,9 @@ impl NativeApp {
                 status.reranker.clone()
             }
         });
-        let state = match info.as_ref() {
-            Some(model)
-                if model
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.status == "running")
-                    && model.verified =>
-            {
-                "running · verified"
-            }
-            Some(model) if model.installed && model.verified => "installed · verified · offline",
-            Some(model) if model.installed => "installed · needs verification",
-            _ => "not installed",
-        };
-        let state_color = if state == "running · verified" {
+        let runtime = RuntimeState::of(info.as_ref());
+        let state = runtime.label();
+        let state_color = if runtime == RuntimeState::Ready {
             green()
         } else {
             yellow()
@@ -71,7 +59,7 @@ impl NativeApp {
                         }
                     ))
                     .child(format!(
-                        "backend: {}",
+                        "Backend · {}",
                         model.selected_backend.as_deref().unwrap_or("not selected")
                     ))
                     .child(if kind == "embedder" {
@@ -98,6 +86,10 @@ impl NativeApp {
                                 .unwrap_or("device unavailable")
                         )
                     })
+                    .when_some(
+                        model.runtime.as_ref().and_then(|runtime| runtime.pid),
+                        |row, pid| row.child(format!("Process {pid}")),
+                    )
                     .child(
                         model
                             .runtime
@@ -108,6 +100,7 @@ impl NativeApp {
                                     .as_ref()
                                     .or(runtime.last_failure.as_ref())
                             })
+                            .or(model.error.as_ref())
                             .cloned()
                             .unwrap_or_default(),
                     )
@@ -120,13 +113,8 @@ impl NativeApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(muted())
-                            .child("Install with scripts/setup_retrieval_models.py"),
-                    )
                     .child(
                         Button::new(format!("verify-{kind}"))
                             .label("Verify")
@@ -312,6 +300,10 @@ impl NativeApp {
                     .text_color(muted())
                     .child("Retrieval models"),
             )
+            .child(div().text_size(px(12.)).text_color(muted()).child(
+                "Install models explicitly using the guide in docs/rag/operations.md. Restart after setup, then reindex stale documents."))
+            .child(Button::new("refresh-runtimes").label("Check live status").secondary()
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_health(cx))))
             .child(self.render_fixed_model("embedder", "Embedder", cx))
             .child(self.render_fixed_model("reranker", "Reranker", cx))
             .child(
@@ -429,20 +421,7 @@ impl NativeApp {
                             .on_click(cx.listener(|this, _, _, cx| this.run_reindex(false, cx))),
                     ),
             )
-            .child(
-                if self
-                    .data
-                    .retrieval
-                    .as_ref()
-                    .is_some_and(|status| status.reindex_required)
-                {
-                    div()
-                        .text_color(yellow())
-                        .child("Retrieval stack requires reindexing.")
-                } else {
-                    div().text_color(green()).child("Retrieval stack is ready.")
-                },
-            )
+            .child(self.data.capabilities().summary())
             .child(if let Some(progress) = &self.data.reindex_progress {
                 let total = progress.total.max(1);
                 let run = progress
