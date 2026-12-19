@@ -258,7 +258,7 @@ def resolve_named_document(conn, prompt: str):
     documents = storage.fetchall(
         conn,
         f"""
-        SELECT id, display_name, path, content_hash
+        SELECT id, display_name, path, content_hash, active_generation
         FROM documents
         WHERE {current}
         ORDER BY id

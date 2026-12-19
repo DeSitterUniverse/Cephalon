@@ -11,7 +11,7 @@ from .events import EventBus
 from .runtime import ModelRuntime
 from .routes import router
 from .services.jobs import JobManager
-from .services import embedding_runtime, ingestion, reranker_runtime, retrieval
+from .services import embedding_runtime, index_publication, ingestion, reranker_runtime, retrieval
 from .services.memory_jobs import MemoryJobManager
 
 
@@ -48,6 +48,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         app.state.sqlite = storage.connect_sqlite(active_settings)
         app.state.llama_server_settings = storage.get_llama_server_settings(app.state.sqlite, active_settings)
         app.state.lance = storage.connect_lance(active_settings)
+        app.state.publication_recovery = index_publication.recover(app.state)
         app.state.startup_error = None
         embedding_runtime.start(app.state)
         reranker_runtime.start(app.state)

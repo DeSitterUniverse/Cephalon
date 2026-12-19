@@ -11,6 +11,7 @@ from .. import storage
 from ..schemas import RagSettings
 from . import documents
 from . import document_assets
+from . import index_publication
 from . import observability
 from .retrieval import ensure_vector_table, get_document_embedding, get_document_embeddings, vector_table_name
 from ..config import embedding_config_hash as current_embedding_config_hash, embedding_vector_space
@@ -123,6 +124,7 @@ async def process_single_file(
     force_text: bool = False,
     existing_doc_id: str | None = None,
     progress: ProgressCallback | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict:
     doc_id = existing_doc_id or str(uuid.uuid4())
     if not os.path.isfile(file_path):
@@ -132,7 +134,7 @@ async def process_single_file(
         _restore_reindex_document_status(app_state, existing_doc_id, "Unsupported file type.")
         return {"status": "failed", "path": file_path, "doc_id": doc_id, "error": "Unsupported file type."}
 
-    persistence_started = False
+    publication = None
     asset_transaction = None
     try:
         indexed_stat = documents.file_metadata(file_path)
@@ -140,6 +142,9 @@ async def process_single_file(
         existing = documents.find_existing_doc_by_hash(app_state.sqlite, content_hash)
         if existing and existing_doc_id != existing["id"]:
             return {"status": "skipped", "path": file_path, "doc_id": existing["id"], "reason": "duplicate"}
+        publication = await asyncio.to_thread(
+            index_publication.Publication.begin, app_state.sqlite, doc_id, existing_doc_id is not None,
+        )
 
         await _report_progress(progress, "extracting", 10)
         extracted = await asyncio.to_thread(documents.extract_document, file_path, force_text=force_text)
@@ -269,70 +274,57 @@ async def process_single_file(
             row["vector"] = vector
 
         await _report_progress(progress, "persisting", 90)
-        if os.path.splitext(file_path)[1].lower() == ".pdf":
+        if extracted.assets:
             asset_transaction = await asyncio.to_thread(
                 document_assets.AssetTransaction.prepare,
                 app_state.settings.data_dir,
                 doc_id,
                 extracted.assets,
+                generation=publication.generation,
             )
-        previous_vectors = None
-        if existing_doc_id:
-            previous_vectors = await asyncio.to_thread(_replace_document_vectors, app_state, doc_id, lance_data)
-        else:
-            await asyncio.to_thread(ensure_vector_table, app_state, lance_data)
-
-        persistence_started = True
-        try:
-            if documents.file_metadata(file_path) != indexed_stat:
-                raise ValueError("File changed while indexing. Retry after saving the file.")
-            _replace_document_rows(
-                app_state.sqlite,
-                doc_id,
-                parent_rows,
-                summary_rows,
-                chunk_rows,
-                fts_rows,
-                path=file_path,
-                indexed_stat=indexed_stat,
-                content_hash=content_hash,
-                extraction_mode=extraction_mode,
-                metadata=metadata,
-                text_hash=text_hash,
-                chunking_hash=chunking_hash,
-                embedding_config_hash=current_embedding_config_hash(),
-                parser_version=parser_version,
-                parse_warnings=parse_warnings,
-                asset_rows=asset_transaction.rows if asset_transaction else [],
-                typed_table_rows=typed_table_rows,
-                before_commit=asset_transaction.promote if asset_transaction else None,
-            )
-        except Exception:
-            if asset_transaction is not None:
-                asset_transaction.rollback()
-            if existing_doc_id:
-                await asyncio.to_thread(_restore_document_vectors, app_state, doc_id, previous_vectors or [])
-            else:
-                await asyncio.to_thread(delete_document_vectors, app_state, doc_id)
-            raise
-
-        if asset_transaction is not None:
-            asset_transaction.finalize()
-        await _report_progress(progress, "complete", 100)
-        return {"status": "ready", "path": file_path, "doc_id": doc_id, "chunks": child_count, "extraction_mode": extraction_mode}
+        await asyncio.to_thread(publication.stage_vectors, app_state, lance_data, ensure_vector_table)
+        await _report_progress(progress, "publishing", 97)
+        await asyncio.to_thread(
+            _replace_document_rows,
+            app_state.sqlite,
+            doc_id,
+            parent_rows,
+            summary_rows,
+            chunk_rows,
+            fts_rows,
+            publication=publication,
+            path=file_path,
+            indexed_stat=indexed_stat,
+            content_hash=content_hash,
+            extraction_mode=extraction_mode,
+            metadata=metadata,
+            text_hash=text_hash,
+            chunking_hash=chunking_hash,
+            embedding_config_hash=current_embedding_config_hash(),
+            parser_version=parser_version,
+            parse_warnings=parse_warnings,
+            asset_rows=asset_transaction.rows if asset_transaction else [],
+            typed_table_rows=typed_table_rows,
+            before_commit=asset_transaction.promote if asset_transaction else None,
+            cancelled=cancelled,
+        )
+    except asyncio.CancelledError:
+        # A to_thread operation may still own staging. Leave the journal for
+        # startup recovery instead of racing the worker to remove its files.
+        raise
     except Exception as exc:
-        if asset_transaction is not None:
-            asset_transaction.rollback()
+        if publication is not None:
+            await asyncio.to_thread(publication.abort, app_state)
         if existing_doc_id:
-            previous_count = storage.fetchone(app_state.sqlite, "SELECT COUNT(*) AS count FROM chunks WHERE doc_id = ?", (doc_id,))
             storage.execute(
                 app_state.sqlite,
-                "UPDATE documents SET status = 'ready', chunk_count = ?, last_error = ? WHERE id = ?",
-                (previous_count["count"] if previous_count else 0, str(exc), doc_id),
+                "UPDATE documents SET last_error = ? WHERE id = ? AND active_generation IS ?",
+                (str(exc), doc_id, publication.previous_generation if publication else None),
             )
-        elif persistence_started:
-            documents.mark_document_failed(app_state.sqlite, doc_id, str(exc))
         return {"status": "failed", "path": file_path, "doc_id": doc_id, "error": str(exc)}
+
+    await _report_progress(progress, "complete", 100)
+    return {"status": "ready", "path": file_path, "doc_id": doc_id, "chunks": child_count, "extraction_mode": extraction_mode}
 
 
 def _restore_reindex_document_status(app_state, doc_id: str | None, error: str) -> None:
@@ -355,6 +347,7 @@ def _replace_document_rows(
     chunk_rows: list[tuple],
     fts_rows: list[tuple],
     *,
+    publication: index_publication.Publication,
     path: str,
     indexed_stat: tuple[int, int],
     content_hash: str,
@@ -368,11 +361,13 @@ def _replace_document_rows(
     asset_rows: list[tuple],
     typed_table_rows: dict[str, list[tuple]],
     before_commit: Callable[[], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
-    with storage.SQLITE_LOCK:
+    with index_publication.WRITER_LOCK, storage.SQLITE_LOCK:
         cursor = sqlite_conn.cursor()
         try:
-            cursor.execute("BEGIN")
+            cursor.execute("BEGIN IMMEDIATE")
+            publication.check_base(sqlite_conn)
             # Publish the indexed fingerprint and data in one transaction.
             # A failed replacement must leave the previous version intact.
             documents.register_ingesting_document(
@@ -484,10 +479,15 @@ def _replace_document_rows(
                 ),
             )
             documents.mark_document_ready(sqlite_conn, doc_id, len(chunk_rows), commit=False)
+            publication.publish(sqlite_conn, chunks=len(chunk_rows), summaries=len(summary_rows))
             if before_commit is not None:
                 before_commit()
+            if documents.file_metadata(path) != indexed_stat:
+                raise ValueError("File changed while indexing. Retry after saving the file.")
+            if cancelled is not None and cancelled():
+                raise RuntimeError("Indexing was cancelled before publication.")
             sqlite_conn.commit()
-        except Exception:
+        except BaseException:
             sqlite_conn.rollback()
             raise
 
@@ -510,41 +510,6 @@ async def _embed_many(app_state, texts: list[str], *, progress: ProgressCallback
 async def _report_progress(progress: ProgressCallback | None, stage: str, percent: int) -> None:
     if progress is not None:
         await progress(stage, percent)
-
-
-def _replace_document_vectors(app_state, doc_id: str, rows: list[dict]) -> list[dict]:
-    table_name = vector_table_name(app_state)
-    if table_name not in app_state.lance.table_names():
-        ensure_vector_table(app_state, rows)
-        return []
-
-    table = app_state.lance.open_table(table_name)
-    previous_rows = _document_vector_rows(table, doc_id)
-    table.delete(f"doc_id = {quote_lance_string(doc_id)}")
-    try:
-        table.add(rows)
-    except Exception:
-        if previous_rows:
-            table.add(previous_rows)
-        raise
-    return previous_rows
-
-
-def _restore_document_vectors(app_state, doc_id: str, rows: list[dict]) -> None:
-    delete_document_vectors(app_state, doc_id)
-    if rows:
-        ensure_vector_table(app_state, rows)
-
-
-def _document_vector_rows(table, doc_id: str) -> list[dict]:
-    if hasattr(table, "rows"):
-        return [dict(row) for row in table.rows if row.get("doc_id") == doc_id]
-    return (
-        table.search()
-        .where(f"doc_id = {quote_lance_string(doc_id)}")
-        .limit(100_000)
-        .to_list()
-    )
 
 
 def estimate_tokens(text: str) -> int:
@@ -1187,6 +1152,10 @@ def contextualize_chunk(
         parts.append(f"Page: {page_label}")
     parts.append(f"Block type: {block_type}")
     return "\n".join(parts) + "\n\n" + chunk_text.strip()
+
+
+def delete_document(app_state, doc_id: str) -> bool:
+    return index_publication.delete_document(app_state, doc_id)
 
 
 def delete_document_vectors(app_state, doc_id: str) -> None:

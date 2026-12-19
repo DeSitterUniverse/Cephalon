@@ -112,14 +112,7 @@ def ensure_vector_table(app_state, rows: list[dict[str, Any]]):
     if table_name in app_state.lance.table_names():
         table = app_state.lance.open_table(table_name)
         if not _vector_table_has_current_schema(table):
-            app_state.lance.drop_table(table_name)
-            table = app_state.lance.create_table(
-                table_name,
-                data=rows,
-                schema=storage.vector_schema(getattr(app_state, "embedding_dim", EMBEDDING_DIMENSION)),
-            )
-            ensure_retrieval_index(app_state)
-            return table
+            raise RuntimeError("Incompatible vector table. Preserve this index and rebuild in a new data directory.")
         if rows:
             table.add(rows)
     else:
@@ -400,9 +393,9 @@ def hydrate_sources(app_state, results: list[dict], subquery_id: str | None = No
     results = [
         res for res in results
         if (res["doc_id"] == CORE_MEMORY_DOC_ID and not document_scope.is_restricted())
-        or (res["doc_id"] in current and (
-            "document_version" not in res or res["document_version"] == current[res["doc_id"]]["content_hash"]
-        ))
+        or (res["doc_id"] in current
+            and ("document_version" not in res or res["document_version"] == current[res["doc_id"]]["content_hash"])
+            and ("active_generation" not in res or res["active_generation"] == current[res["doc_id"]]["active_generation"]))
     ]
     doc_ids = list(current)
     chunk_ids = [res["id"] for res in results if res.get("doc_id") != "core_memory"]
@@ -478,6 +471,7 @@ def hydrate_sources(app_state, results: list[dict], subquery_id: str | None = No
                 "provenance": {
                     **source_provenance,
                     "document_path": document["path"],
+                    "index_generation": document["active_generation"],
                 },
             }
         source_asset_ids = provenance.get("provenance", {}).get("asset_ids", [])
@@ -739,6 +733,7 @@ def _lexical_search(app_state, prompt: str, limit: int, *, keyword: bool = False
             chunks.id,
             chunks.doc_id,
             documents.content_hash AS document_version,
+            documents.active_generation,
             chunks.chunk_index,
             chunks.text,
             chunks.parent_id,
@@ -1317,9 +1312,14 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
         context_started = time.perf_counter()
         # The library may have changed while waiting on the GPU. Discard
         # this pass before loading any new text at a reused chunk ordinal.
-        versions = [(row["doc_id"], row["document_version"]) for row in reranked if "document_version" in row]
-        current = document_scope.current_documents(app_state.sqlite, (doc_id for doc_id, _ in versions))
-        if any(doc_id not in current or current[doc_id]["content_hash"] != version for doc_id, version in versions):
+        versions = [row for row in reranked if "document_version" in row]
+        current = document_scope.current_documents(app_state.sqlite, (row["doc_id"] for row in versions))
+        if any(
+            row["doc_id"] not in current
+            or current[row["doc_id"]]["content_hash"] != row["document_version"]
+            or current[row["doc_id"]]["active_generation"] != row.get("active_generation")
+            for row in versions
+        ):
             raise _IndexChanged("The library changed while reranking. Retry the query.")
         assemblies = assemble_hierarchical_context(
             app_state.sqlite,
@@ -1568,7 +1568,7 @@ def _structured_numeric_analysis_for_query(app_state, prompt: str) -> tuple[list
         app_state.sqlite,
         f"""
         SELECT documents.id AS doc_id, documents.content_hash AS document_version,
-               documents.path, documents.display_name, chunks.id AS chunk_id, chunks.text
+               documents.active_generation, documents.path, documents.display_name, chunks.id AS chunk_id, chunks.text
         FROM documents
         JOIN chunks ON chunks.doc_id = documents.id
         WHERE {current}
@@ -1594,6 +1594,7 @@ def _structured_numeric_analysis_for_query(app_state, prompt: str) -> tuple[list
                     "metric": metric,
                     "doc_id": row["doc_id"],
                     "document_version": row["document_version"],
+                    "active_generation": row["active_generation"],
                     "doc_name": row["display_name"] or os.path.basename(row["path"]),
                     "chunk_id": row["chunk_id"],
                 }
@@ -1611,6 +1612,7 @@ def _structured_numeric_analysis_for_query(app_state, prompt: str) -> tuple[list
         source_id="S1",
         doc_id=best["doc_id"],
         document_version=best["document_version"],
+        provenance={"index_generation": best["active_generation"]},
         doc_name=best["doc_name"],
         chunk_id=best["chunk_id"],
         score=1.0,

@@ -138,6 +138,7 @@ def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], di
             "document_unit_scan": True,
             "requested_unit_candidates": values,
             "document_path": document["path"],
+            "index_generation": document["active_generation"],
         }
         evidence = (
             "Deterministic requested-unit matches in this named-document text "
@@ -220,7 +221,7 @@ def execute_exact_year_route(
     tables = storage.fetchall(
         app_state.sqlite,
         f"""
-        SELECT tables.*, documents.display_name, documents.path, documents.content_hash
+        SELECT tables.*, documents.display_name, documents.path, documents.content_hash, documents.active_generation
         FROM tables JOIN documents ON documents.id = tables.doc_id
         WHERE {current} AND tables.source_type = 'csv'
         ORDER BY documents.path, tables.table_index, tables.id
@@ -526,6 +527,7 @@ def _exact_year_source(conn, table, columns, result, years: list[int], intent: s
         ],
         provenance={
             "table_id": table["id"],
+            "index_generation": table["active_generation"],
             "cell_refs": refs,
             "operation": "exact_year_lookup",
             "years": years,
@@ -679,6 +681,7 @@ def execute_plan(conn, plan: TablePlan) -> TableExecution:
         "validated_plan": plan.trace_payload(),
         "selected_table_ids": list(plan.table_ids),
         "document_versions": {table_id: table["content_hash"] for table_id, table in tables.items()},
+        "index_generations": {table_id: table["active_generation"] for table_id, table in tables.items()},
         "selected_columns": sorted({
             item for item in (*plan.select_columns, plan.value_column, plan.group_column) if item is not None
         }),
@@ -702,7 +705,7 @@ def _load_tables(conn, table_ids: tuple[str, ...], deadline: float) -> dict[str,
     current, params = document_scope.current_filter()
     rows = conn.execute(
         f"""
-        SELECT tables.*, documents.display_name, documents.path, documents.content_hash
+        SELECT tables.*, documents.display_name, documents.path, documents.content_hash, documents.active_generation
         FROM tables JOIN documents ON documents.id = tables.doc_id
         WHERE tables.id IN ({placeholders}) AND {current} ORDER BY tables.id
         """,
@@ -1070,13 +1073,15 @@ def _sources_for_execution(conn, execution: TableExecution, plan: TablePlan) -> 
         table = storage.fetchone(
             conn,
             f"""
-            SELECT tables.*, documents.display_name, documents.path, documents.content_hash
+            SELECT tables.*, documents.display_name, documents.path, documents.content_hash, documents.active_generation
             FROM tables JOIN documents ON documents.id = tables.doc_id
             WHERE tables.id = ? AND {current}
             """,
             (table_id, *params),
         )
-        if table is None or execution.trace["document_versions"][table_id] != table["content_hash"]:
+        if (table is None
+                or execution.trace["document_versions"][table_id] != table["content_hash"]
+                or execution.trace["index_generations"][table_id] != table["active_generation"]):
             return []
         refs = sorted({ref for row in rows for ref in row.get("cell_refs", [])})
         verification_refs = sorted({
@@ -1129,6 +1134,7 @@ def _sources_for_execution(conn, execution: TableExecution, plan: TablePlan) -> 
             table_result=result_payload,
             provenance={
                 "table_id": table_id,
+                "index_generation": table["active_generation"],
                 "cell_refs": refs,
                 "operation": plan.operation,
                 "validated_plan": plan.trace_payload(),

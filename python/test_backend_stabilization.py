@@ -1365,6 +1365,7 @@ def test_process_single_file_reports_stage_progress(monkeypatch, tmp_path):
         ("chunking", 35),
         ("embedding", 65),
         ("persisting", 90),
+        ("publishing", 97),
         ("complete", 100),
     ]
 

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,9 +12,13 @@ from cephalon_core import storage
 from cephalon_core.config import EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID, Settings
 from cephalon_core.schemas import RagSettings
 from cephalon_core.services import (
+    document_assets,
     document_scope,
+    documents,
     embedding_runtime,
+    index_publication,
     ingestion,
+    pdf_parser,
     retrieval,
     retrieval_control,
     table_retrieval,
@@ -53,6 +58,117 @@ def index(library, path, text):
 
 def retrieve(library, prompt, **options):
     return asyncio.run(retrieval.retrieve_context(library, prompt, QUERY, RagSettings(**options)))
+
+
+def test_staged_and_superseded_generations_recover_after_restart(library, tmp_path, monkeypatch):
+    path = tmp_path / "scan.pdf"
+
+    def fake_pdf(path, **_kwargs):
+        data = Path(path).read_bytes()
+        asset = pdf_parser.PdfAsset("image", 1, None, data, extension=".png")
+        return documents.ExtractedDocument(text=data.decode(), extraction_mode="native", assets=[asset])
+
+    monkeypatch.setattr(documents, "extract_document", fake_pdf)
+    doc_id = index(library, path, "Original aurora findings.")
+    old = retrieve(library, "aurora")[1][0]
+    table = retrieval.vector_table_name(library)
+
+    def active_image():
+        row = storage.fetchone(library.sqlite, "SELECT filename FROM document_assets WHERE doc_id = ?", (doc_id,))
+        return Path(document_assets.asset_path(library.settings.data_dir, doc_id, row["filename"]))
+
+    def restart():
+        library.sqlite.close()
+        library.sqlite = storage.connect_sqlite(library.settings)
+        library.lance = storage.connect_lance(library.settings)
+        return index_publication.recover(library)
+
+    original_image = active_image()
+    path.write_text("New aurora findings.", encoding="utf-8")
+
+    async def interrupt(stage, _percent):
+        if stage == "publishing":
+            raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(ingestion.process_single_file(library, str(path), RagSettings(), existing_doc_id=doc_id, progress=interrupt))
+    assert storage.fetchone(library.sqlite, "SELECT state FROM index_publications")[0] == "staging"
+    assert library.lance.open_table(table).count_rows() == 4
+    assert retrieve(library, "aurora")[1][0].snippet == old.snippet
+    assert restart() == {"completed": 1, "pending": 0}
+    assert library.lance.open_table(table).count_rows() == 2
+    assert active_image() == original_image and original_image.read_bytes() == b"Original aurora findings."
+    assert not list((Path(library.settings.data_dir) / "document-assets" / ".staging").iterdir())
+
+    result = asyncio.run(ingestion.process_single_file(library, str(path), RagSettings(), existing_doc_id=doc_id))
+    assert result["status"] == "ready", result
+    assert storage.fetchone(library.sqlite, "SELECT state FROM index_publications")[0] == "published"
+    assert active_image() != original_image and original_image.exists()
+    assert library.lance.open_table(table).count_rows() == 4
+    current = retrieve(library, "aurora")[1][0]
+    assert current.chunk_id == old.chunk_id and current.document_version != old.document_version
+    assert current.snippet == "New aurora findings."
+    assert restart() == {"completed": 1, "pending": 0}
+    assert not original_image.exists() and active_image().read_bytes() == path.read_bytes()
+    assert library.lance.open_table(table).count_rows() == 2
+    assert retrieve(library, "aurora")[1][0].snippet == current.snippet
+    assert restart() == {"completed": 0, "pending": 0}
+
+
+def test_precommit_cancellation_rolls_back_and_concurrent_delete_wins(library, tmp_path):
+    path = tmp_path / "paper.md"
+    doc_id = index(library, path, "Original aurora findings.")
+    path.write_text("Revised aurora data.", encoding="utf-8")
+    result = asyncio.run(ingestion.process_single_file(
+        library, str(path), RagSettings(), existing_doc_id=doc_id, cancelled=lambda: True,
+    ))
+    assert result["status"] == "failed" and "cancelled" in result["error"]
+    assert "Original" in retrieve(library, "aurora")[0]
+    assert not storage.fetchall(library.sqlite, "SELECT * FROM index_publications")
+    table = retrieval.vector_table_name(library)
+    assert library.lance.open_table(table).count_rows() == 2
+
+    async def delete(stage, _percent):
+        if stage == "publishing":
+            assert ingestion.delete_document(library, doc_id)
+
+    result = asyncio.run(ingestion.process_single_file(
+        library, str(path), RagSettings(), existing_doc_id=doc_id, progress=delete,
+    ))
+    assert result["status"] == "failed" and "removed" in result["error"]
+    assert not retrieve(library, "aurora")[1]
+    assert not retrieval.keyword_search(library, "aurora")
+    assert library.lance.open_table(table).count_rows() == 0
+    assert not storage.fetchall(library.sqlite, "SELECT * FROM index_publications")
+    assert not ingestion.delete_document(library, doc_id)
+
+
+def test_cleanup_failure_cannot_republish_a_deleted_document(library, tmp_path, monkeypatch):
+    doc_id = index(library, tmp_path / "paper.md", "Original aurora findings.")
+
+    def fail(*_args):
+        raise OSError("Simulated locked asset")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(document_assets, "delete_document_assets", fail)
+        assert ingestion.delete_document(library, doc_id)
+        assert not retrieve(library, "aurora")[1]
+        assert index_publication.recover(library) == {"completed": 0, "pending": 1}
+    assert index_publication.recover(library) == {"completed": 1, "pending": 0}
+
+
+def test_reindex_same_bytes_invalidates_current_passages_even_if_public_ids_survive(library, tmp_path):
+    path = tmp_path / "point.md"
+    doc_id = index(library, path, "Aurora at the pole.")
+    before = retrieve(library, "aurora")[1]
+    assert document_scope.sources_current(library.sqlite, before)
+    result = asyncio.run(ingestion.process_single_file(library, str(path), RagSettings(), existing_doc_id=doc_id))
+    assert result["status"] == "ready", result
+    after = retrieve(library, "aurora")[1]
+    assert after[0].document_version == before[0].document_version
+    assert after[0].chunk_id == before[0].chunk_id
+    assert not document_scope.sources_current(library.sqlite, before)
+    assert document_scope.sources_current(library.sqlite, after)
 
 
 def test_edits_survive_polling_restart_and_failed_publication(library, tmp_path):

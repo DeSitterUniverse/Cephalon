@@ -1,3 +1,4 @@
+import asyncio
 import os
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -143,14 +144,7 @@ async def reindex_document(request: Request, doc_id: str):
 @router.delete("/documents/{doc_id}")
 async def delete_document(request: Request, doc_id: str):
     doc_id = validate_document_id(doc_id)
-    if not storage.fetchone(
-        request.app.state.sqlite,
-        "SELECT id FROM documents WHERE id = ? AND type = 'file'",
-        (doc_id,),
-    ):
+    if not await asyncio.to_thread(ingestion.delete_document, request.app.state, doc_id):
         raise HTTPException(status_code=404, detail="Document not found.")
-    ingestion.delete_document_vectors(request.app.state, doc_id)
-    ingestion.delete_document_rows(request.app.state, doc_id)
-    document_assets.delete_document_assets(request.app.state.settings.data_dir, doc_id)
     await request.app.state.event_bus.publish("document", {"id": doc_id, "status": "deleted"})
     return {"status": "success"}

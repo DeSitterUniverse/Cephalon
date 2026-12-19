@@ -60,7 +60,7 @@ def current_documents(conn, document_ids: Iterable[str]) -> dict[str, dict]:
     placeholders = ",".join("?" for _ in ids)
     rows = storage.fetchall(
         conn,
-        f"""SELECT id, path, display_name, content_hash FROM documents
+        f"""SELECT id, path, display_name, content_hash, active_generation FROM documents
             WHERE id IN ({placeholders}) AND {predicate}""",
         (*ids, *params),
     )
@@ -68,9 +68,16 @@ def current_documents(conn, document_ids: Iterable[str]) -> dict[str, dict]:
 
 
 def sources_current(conn, sources: Iterable[SourceChunk]) -> bool:
-    versions = [(source.doc_id, source.document_version) for source in sources if source.doc_id != "core_memory"]
-    documents = current_documents(conn, (doc_id for doc_id, _ in versions))
-    return all(doc_id in documents and documents[doc_id]["content_hash"] == version for doc_id, version in versions)
+    files = [source for source in sources if source.doc_id != "core_memory"]
+    documents = current_documents(conn, (source.doc_id for source in files))
+    # A parser or chunking change can move the cited passage without changing
+    # a single byte in the original file.
+    return all(
+        source.doc_id in documents
+        and documents[source.doc_id]["content_hash"] == source.document_version
+        and documents[source.doc_id]["active_generation"] == source.provenance.get("index_generation")
+        for source in files
+    )
 
 
 def vector_filter(kind: str) -> str:
@@ -99,16 +106,27 @@ def current_vectors(conn, rows: list[dict], kind: str) -> Iterator[dict]:
     table, column = {"child": ("chunks", "text"), "summary": ("summary_nodes", "summary")}[kind]
     predicate, params = current_filter()
     placeholders = ",".join("?" for _ in rows)
+    # Read existing unprefixed vectors as the legacy generation. Public
+    # citation IDs never contain the private generation token.
+    identities = [row["id"].partition(":") for row in rows]
+    public_ids = [suffix if separator else prefix for prefix, separator, suffix in identities]
     indexed = storage.fetchall(
         conn,
-        f"""SELECT item.id, item.doc_id, item.{column} AS text, item.parent_id, documents.content_hash
+        f"""SELECT item.id, item.doc_id, item.{column} AS text, item.parent_id,
+                   documents.content_hash, documents.active_generation
             FROM {table} AS item JOIN documents ON documents.id = item.doc_id
             WHERE item.id IN ({placeholders}) AND {predicate}""",
-        (*(row["id"] for row in rows), *params),
+        (*public_ids, *params),
     )
     by_id = {row["id"]: row for row in indexed}
-    for row in rows:
-        item = by_id.get(row["id"])
+    for row, identity, public_id in zip(rows, identities, public_ids, strict=True):
+        item = by_id.get(public_id)
         if item is None or item["doc_id"] != row.get("doc_id") or item["text"] != row.get("text"):
             continue
-        yield {**row, "document_version": item["content_hash"], "parent_id": item["parent_id"]}
+        generation = identity[0] if identity[1] else None
+        if item["active_generation"] != generation:
+            continue
+        yield {
+            **row, "id": public_id, "document_version": item["content_hash"],
+            "active_generation": generation, "parent_id": item["parent_id"],
+        }
