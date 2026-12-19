@@ -641,6 +641,24 @@ def run_migrations(conn: sqlite3.Connection, settings: Settings) -> None:
             add_column_if_missing(conn, "documents", column, definition)
         mark_migration(conn, "026_document_observations")
 
+    if not migration_applied(conn, "027_index_publications"):
+        add_column_if_missing(conn, "documents", "active_generation", "TEXT")
+        execute(conn, """
+            CREATE TABLE IF NOT EXISTS index_publications (
+                generation TEXT PRIMARY KEY,
+                doc_id TEXT NOT NULL,
+                previous_generation TEXT,
+                state TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+        """)
+        mark_migration(conn, "027_index_publications")
+
+    if not migration_applied(conn, "028_memory_cleanup"):
+        execute(conn, "CREATE TABLE IF NOT EXISTS memory_cleanup (id TEXT PRIMARY KEY)")
+        execute(conn, "CREATE INDEX IF NOT EXISTS idx_answer_message ON answer_records(message_id)")
+        mark_migration(conn, "028_memory_cleanup")
+
     execute(
         conn,
         "INSERT OR IGNORE INTO documents (id, path, display_name, content_hash, chunk_count, status, type) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -902,17 +920,17 @@ def create_conversation(conn: sqlite3.Connection, title: str | None = None) -> d
     return {"id": conversation_id, "title": clean_title, "created_at": now, "updated_at": now}
 
 
-def list_conversations(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+def list_conversations(conn: sqlite3.Connection, limit: int = 50, *, archived: bool = False) -> list[dict[str, Any]]:
     rows = fetchall(
         conn,
         """
         SELECT id, title, created_at, updated_at
         FROM conversations
-        WHERE archived = 0
+        WHERE archived = ?
         ORDER BY updated_at DESC
         LIMIT ?
         """,
-        (limit,),
+        (int(archived), limit),
     )
     return [row_to_dict(row) for row in rows]
 
@@ -1008,8 +1026,9 @@ def get_conversation(
         source_rows = fetchall(
             conn,
             f"""
-            SELECT message_id, source_json
-            FROM message_sources
+            SELECT message_id, source_json, d.content_hash, d.status, d.stale_embedding
+            FROM message_sources s
+            LEFT JOIN documents d ON d.id = json_extract(s.source_json, '$.doc_id')
             WHERE message_id IN ({placeholders})
             ORDER BY message_id, source_rank
             """,
@@ -1017,7 +1036,14 @@ def get_conversation(
         )
     sources_by_message: dict[str, list[dict[str, Any]]] = {}
     for source in source_rows:
-        sources_by_message.setdefault(source["message_id"], []).append(json.loads(source["source_json"]))
+        saved = json.loads(source["source_json"])
+        if saved.get("document_version"):
+            saved["version_status"] = (
+                "unavailable" if source["status"] != "ready"
+                else "changed" if source["stale_embedding"] or source["content_hash"] != saved["document_version"]
+                else "current"
+            )
+        sources_by_message.setdefault(source["message_id"], []).append(saved)
     messages = []
     for row in message_rows:
         messages.append({
@@ -1049,7 +1075,7 @@ def archive_conversation(conn: sqlite3.Connection, conversation_id: str) -> None
     execute(conn, "UPDATE conversations SET archived = 1, updated_at = ? WHERE id = ?", (int(time.time()), conversation_id))
 
 
-def save_retrieval_trace(conn: sqlite3.Connection, trace: dict[str, Any]) -> None:
+def save_retrieval_trace(conn: sqlite3.Connection, trace: dict[str, Any], *, commit: bool = True) -> None:
     query_id = trace["query_id"]
     no_answer = trace.get("no_answer") or {}
     subqueries = trace.get("subqueries") or []
@@ -1157,7 +1183,8 @@ def save_retrieval_trace(conn: sqlite3.Connection, trace: dict[str, Any]) -> Non
                 json.dumps(latency, ensure_ascii=False, separators=(",", ":")),
             ),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
 
 
 def list_retrieval_traces(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
@@ -1280,18 +1307,35 @@ def save_completed_answer(
     sources: list[dict[str, Any]],
     record: dict[str, Any],
     memory_prompt: str | None = None,
+    fork=None,
 ) -> dict[str, Any]:
     """Commit an assistant message and all of its evidence as one unit."""
+    from . import chat_store
+
     with SQLITE_LOCK:
         try:
+            if fork is not None:
+                chat_store.fork_history(conn, fork, conversation_id)
+            if not conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ? AND archived = 0", (conversation_id,),
+            ).fetchone():
+                raise ValueError("The conversation was closed while generating a response.")
+            if settings.get("trace_persistence") and meta.get("trace"):
+                save_retrieval_trace(conn, meta["trace"], commit=False)
+                conn.execute("""
+                    DELETE FROM retrieval_queries WHERE id IN (
+                        SELECT id FROM retrieval_queries ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 200
+                    )
+                """)
             message = append_message(
                 conn, conversation_id, "assistant", content,
-                model=model, settings=settings, meta=meta, commit=False,
+                model=model, settings=settings, meta=chat_store.compact_meta(meta), commit=False,
             )
             save_message_sources(conn, message["id"], sources, commit=False)
             save_answer_record(
                 conn,
-                {**record, "id": message["id"], "message_id": message["id"], "conversation_id": conversation_id},
+                {**record, "id": message["id"], "message_id": message["id"], "conversation_id": conversation_id,
+                 "meta": {"support_status": record.get("support_status")}},
                 commit=False,
             )
             if memory_prompt is not None:

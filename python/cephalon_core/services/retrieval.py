@@ -14,7 +14,7 @@ import numpy as np
 from .. import storage
 from ..config import EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID, EMBEDDING_MODEL_REVISION, RERANKER_LLAMA_CPP_REVISION, RERANKER_MODEL_ID, RERANKER_PRECISION, RERANKER_REVISION, RERANKER_SCORE_TYPE, RERANKER_WORKER_SHA256, embedding_config_hash
 from ..schemas import RagSettings, SourceChunk
-from . import document_scope, lexical, metrics
+from . import chat_privacy, conversation_memory, document_scope, lexical, metrics
 from . import observability
 from . import embedding_runtime, reranker_runtime
 from .context_assembly import assemble_hierarchical_context
@@ -155,7 +155,7 @@ def _get_embeddings_sync(app_state, role: str, texts: list[str]) -> list[list[fl
     if not texts:
         return []
 
-    cache: OrderedDict[str, list[float]] = getattr(app_state, "embedding_cache", None)
+    cache: OrderedDict[str, list[float]] = OrderedDict() if chat_privacy.private() else getattr(app_state, "embedding_cache", None)
     if cache is None:
         cache = OrderedDict()
         app_state.embedding_cache = cache
@@ -227,9 +227,11 @@ async def save_permanent_memory(app_state, conversation_id: str, message_id: str
     # Reasoning traces are neither user-facing answers nor useful semantic
     # memory. The shared sanitizer also handles an unclosed thought block.
     clean_answer = strip_hidden_reasoning(answer_text)
+    if not clean_answer.strip():
+        return
     memory_text = (
         f"[Past Conversation Context]\nUser: {user_prompt.strip()[:1600]}\n"
-        f"Assistant: {(clean_answer or answer_text.strip())[:3200]}"
+        f"Assistant: {clean_answer[:3200]}"
     )
     vector = await get_document_embedding(app_state, memory_text)
     lance_data = [{
@@ -243,43 +245,14 @@ async def save_permanent_memory(app_state, conversation_id: str, message_id: str
         **storage.active_embedding_metadata(app_state),
         "chunk_length": len(memory_text),
     }]
-    await asyncio.to_thread(_replace_memory_vector, app_state, memory_id, lance_data)
-    storage.execute(
-        app_state.sqlite,
-        "INSERT OR IGNORE INTO conversation_memory (id, conversation_id, message_id, created_at, text, embedding_config_hash) VALUES (?, ?, ?, ?, ?, ?)",
-        (memory_id, conversation_id, message_id, int(time.time()), memory_text, embedding_config_hash()),
-    )
-
-
-def _replace_memory_vector(app_state, memory_id: str, rows: list[dict[str, Any]]) -> None:
-    table_name = vector_table_name(app_state)
-    if table_name in app_state.lance.table_names():
-        app_state.lance.open_table(table_name).delete(f"id = {_quote_lance_string(memory_id)}")
-    ensure_vector_table(app_state, rows)
-
-
-def delete_conversation_memory(app_state, conversation_id: str) -> None:
-    rows = storage.fetchall(app_state.sqlite, "SELECT id FROM conversation_memory WHERE conversation_id = ?", (conversation_id,))
-    table_name = vector_table_name(app_state)
-    if rows and table_name in app_state.lance.table_names():
-        table = app_state.lance.open_table(table_name)
-        for row in rows:
-            try:
-                table.delete(f"id = {_quote_lance_string(row['id'])}")
-            except Exception:
-                continue
-    storage.execute(app_state.sqlite, "DELETE FROM conversation_memory WHERE conversation_id = ?", (conversation_id,))
-
-
-def _quote_lance_string(value: str) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
+    await asyncio.to_thread(conversation_memory.publish, app_state, conversation_id, message_id, lance_data[0])
 
 
 def rerank(app_state, prompt: str, results: list[dict]) -> list[dict]:
     if not results:
         return []
     cache_key = _rerank_cache_key(prompt, results, getattr(app_state, "settings", None))
-    cache: OrderedDict[str, list[dict]] = getattr(app_state, "rerank_cache", None)
+    cache: OrderedDict[str, list[dict]] = OrderedDict() if chat_privacy.private() else getattr(app_state, "rerank_cache", None)
     if cache is None:
         cache = OrderedDict()
         app_state.rerank_cache = cache
@@ -733,12 +706,11 @@ def _memory_dense_search(app_state, table_name: str, query_vector: list[float], 
         query = table.search(query_vector, vector_column_name="vector")
     except TypeError:
         query = table.search(query_vector)
-    try:
-        rows = query.where("source_kind = 'memory'").limit(limit).to_list()
-    except Exception:
-        rows = query.limit(max(limit * 10, 20)).to_list()
+    if hasattr(query, "where"):
+        query = query.where("source_kind = 'memory'")
+    rows = [row for row in query.limit(max(32, limit * 8)).to_list() if row.get("source_kind") == "memory"]
     results = []
-    for rank, row in enumerate((item for item in rows if item.get("source_kind") == "memory") , start=1):
+    for rank, row in enumerate(conversation_memory.visible(app_state.sqlite, rows), start=1):
         if rank > limit:
             break
         item = dict(row)
@@ -1504,7 +1476,8 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
         if settings.evidence_ledger
         else {"ledger_id": query_id, "state": "disabled", "retrieval_round": 0, "requirements": [], "evidence": [], "conflicts": [], "summary": {}}
     )
-    _mark_sources_retrieved(app_state, all_sources)
+    if not chat_privacy.private():
+        _mark_sources_retrieved(app_state, all_sources)
     confidence = confidence_from_sources(all_sources, settings, ledger=ledger)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     trace["retrieval_mode"] = "+".join(search_modes) if search_modes else "empty"
@@ -1516,8 +1489,7 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
     trace["no_answer"] = confidence
     trace["latency"]["total_ms"] = elapsed_ms
     try:
-        metrics_path = metrics.append_retrieval_event(app_state, {
-            "query_hash": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        metrics_path = None if chat_privacy.private() else metrics.append_retrieval_event(app_state, {
             "query_length": len(prompt),
             "subquery_count": len(subqueries),
             "retrieval_latency_ms": elapsed_ms,

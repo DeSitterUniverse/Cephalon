@@ -8,7 +8,8 @@ from collections.abc import Iterator
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from .. import storage
+from .. import chat_store, storage
+from ..services import chat_privacy
 from ..schemas import EvalRunRequest, IngestRequest, LlamaServerSettings, LoadModelRequest, QueryRequest, RagSettings
 from ..services import document_scope, embedding_runtime, evaluation, generation, ingestion, metrics, models, observability, reranker_runtime, retrieval, retrieval_control, support
 from ..services.claim_verification import strip_hidden_reasoning
@@ -563,6 +564,19 @@ async def chat_and_remember(request: Request, req: QueryRequest):
     if not req.model.strip():
         raise HTTPException(status_code=400, detail="Connect to the configured external llama.cpp server before querying.")
 
+    if req.private and (req.conversation_id or req.regenerate_message_id):
+        raise HTTPException(status_code=400, detail="A private session cannot modify a saved conversation.")
+    if req.conversation_id and not storage.fetchone(
+        app_state.sqlite, "SELECT 1 FROM conversations WHERE id = ? AND archived = 0", (req.conversation_id,),
+    ):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    fork = None
+    if req.regenerate_message_id:
+        fork = chat_store.plan_fork(
+            app_state.sqlite, req.conversation_id, req.regenerate_message_id, req.prompt,
+        )
+        if not fork:
+            raise HTTPException(status_code=409, detail="The question does not match the selected answer.")
     base_rag_settings = req.settings or storage.get_rag_settings(app_state.sqlite)
     retrieval_route = plan_retrieval_route(
         req.prompt,
@@ -572,6 +586,8 @@ async def chat_and_remember(request: Request, req: QueryRequest):
     rag_settings = _settings_for_retrieval_scope(base_rag_settings, retrieval_route["resolved"])
     if req.document_ids is not None:
         rag_settings = rag_settings.model_copy(update={"conversation_memory": False})
+    if req.private:
+        rag_settings = rag_settings.model_copy(update={"conversation_memory": False, "trace_persistence": False})
     if retrieval_route["retrieve"] and getattr(app_state, "retrieval_error", None):
         raise HTTPException(status_code=503, detail=app_state.retrieval_error)
     if retrieval_route["retrieve"] and _retrieval_index_unavailable(app_state, req.document_ids):
@@ -593,8 +609,8 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             yield _sse("phase", {"phase": "routing"})
             if retrieval_route["retrieve"]:
                 yield _sse("phase", {"phase": "retrieving"})
-                query_vector = await retrieval.get_query_embedding(app_state, req.prompt)
-                with document_scope.selected_documents(req.document_ids):
+                with chat_privacy.retention(req.private), document_scope.selected_documents(req.document_ids):
+                    query_vector = await retrieval.get_query_embedding(app_state, req.prompt)
                     context, sources, query_meta = await retrieval_control.retrieve_with_gap_control(
                         app_state,
                         req.prompt,
@@ -616,27 +632,35 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             query_meta["retrieval_scope"] = req.retrieval_scope
             query_meta["response_effort"] = req.response_effort
             query_meta["reranker_degraded"] = bool((query_meta.get("trace") or {}).get("reranker_degraded"))
-            if rag_settings.trace_persistence and query_meta.get("trace"):
-                storage.save_retrieval_trace(app_state.sqlite, query_meta["trace"])
             conversation_id = req.conversation_id
-            if conversation_id:
-                conversation = storage.get_conversation(app_state.sqlite, conversation_id)
-                if conversation and conversation.get("title") == "New chat":
-                    storage.rename_conversation(app_state.sqlite, conversation_id, _conversation_title(req.prompt))
+            if req.private:
+                conversation_id = str(uuid.uuid4())
+                user_message_id = str(uuid.uuid4())
+            elif fork:
+                conversation_id = str(uuid.uuid4())
+                user_message_id = fork.new_question_id
             else:
-                conversation_id = storage.create_conversation(app_state.sqlite, _conversation_title(req.prompt))["id"]
-            user_message = storage.append_message(
-                app_state.sqlite, conversation_id, "user", req.prompt, model=req.model,
-                settings={**rag_settings.model_dump(), "retrieval_scope": req.retrieval_scope, "response_effort": req.response_effort},
-            )
+                if conversation_id:
+                    storage.execute(
+                        app_state.sqlite,
+                        "UPDATE conversations SET title = ? WHERE id = ? AND title = 'New chat'",
+                        (_conversation_title(req.prompt), conversation_id),
+                    )
+                else:
+                    conversation_id = storage.create_conversation(app_state.sqlite, _conversation_title(req.prompt))["id"]
+                user_message_id = storage.append_message(
+                    app_state.sqlite, conversation_id, "user", req.prompt, model=req.model,
+                    settings={**rag_settings.model_dump(), "retrieval_scope": req.retrieval_scope,
+                              "response_effort": req.response_effort, "document_ids": req.document_ids},
+                )["id"]
             for subquery in query_meta["subqueries"]:
                 yield _sse("subquery", subquery)
-            yield _sse("conversation", {"conversation_id": conversation_id, "user_message_id": user_message["id"]})
+            yield _sse("conversation", {"conversation_id": conversation_id, "user_message_id": user_message_id})
             for source in sources:
                 yield _sse("source", source.model_dump())
             yield _sse("answer_meta", {key: value for key, value in query_meta.items() if key not in {"subqueries", "trace"}})
             generation_started = time.perf_counter()
-            if rag_settings.evidence_required and query_meta.get("no_answer"):
+            if (rag_settings.evidence_required or query_meta.get("grounding_required")) and query_meta.get("no_answer"):
                 answer = "I could not find sufficient supporting evidence in your local documents to answer that reliably."
                 answer_parts.append(answer)
                 yield _sse("phase", {"phase": "evidence_required"})
@@ -683,15 +707,11 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             query_meta.update(quality)
             query_meta["support"] = support_payload
             query_meta["generation_latency_ms"] = generation_ms
-            try:
-                metrics.append_retrieval_event(app_state, {
-                    "event_type": "answer_quality",
-                    "conversation_id": conversation_id,
-                    "model": req.model,
-                    **quality,
-                })
-            except OSError as error:
-                app_state.last_metrics_error = str(error)
+            if not req.private:
+                try:
+                    metrics.append_retrieval_event(app_state, {"event_type": "answer_quality", **quality})
+                except OSError as error:
+                    app_state.last_metrics_error = str(error)
             # Retrieval metadata is emitted before generation, but completion
             # counts and the Thorough audit do not exist until the generator
             # closes. Emit the late-bound fields again so the live UI and
@@ -714,6 +734,9 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                 "support": support_payload,
                 "generation_latency_ms": generation_ms,
             })
+            if req.private:
+                yield _sse("done", {"ok": True, "private": True})
+                return
             used_source_ids = set(support_payload["accounting"]["valid_source_ids"])
             assistant_message = storage.save_completed_answer(
                 app_state.sqlite,
@@ -724,6 +747,7 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                     **rag_settings.model_dump(),
                     "retrieval_scope": req.retrieval_scope,
                     "response_effort": req.response_effort,
+                    "document_ids": req.document_ids,
                 },
                 meta=query_meta,
                 sources=[
@@ -736,12 +760,12 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                     "answer_text": answer_text,
                     "confidence": query_meta.get("confidence"),
                     "support_status": support_payload["status"],
-                    "meta": {key: value for key, value in query_meta.items() if key != "trace"},
                     "citations": support_payload["citations"],
                 },
                 memory_prompt=req.prompt if rag_settings.conversation_memory and answer_text.strip() else None,
+                fork=fork,
             )
-            if rag_settings.conversation_memory and answer_text.strip():
+            if req.regenerate_message_id or (rag_settings.conversation_memory and answer_text.strip()):
                 memory_jobs = getattr(app_state, "memory_jobs", None)
                 if memory_jobs is not None:
                     memory_jobs.wake()

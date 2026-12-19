@@ -111,6 +111,8 @@ class IngestRequest(BaseModel):
 class QueryRequest(BaseModel):
     prompt: str
     document_ids: list[str] | None = Field(default=None, max_length=2000)
+    private: bool = False
+    regenerate_message_id: str | None = None
     request_id: str | None = None
     model: str = ""
     conversation_id: str | None = None
