@@ -42,6 +42,7 @@ impl Document {
 pub(super) struct DocumentIndex {
     positions: HashMap<String, usize>,
     current: usize,
+    pub(super) with_notes: usize,
     pub(super) stale: usize,
     pub(super) collections: BTreeMap<String, Collection>,
 }
@@ -65,6 +66,7 @@ impl WorkspaceData {
                 index.positions.insert(document.id.clone(), position);
                 let current = document.current();
                 index.current += usize::from(current);
+                index.with_notes += usize::from(document.note_count() > 0);
                 if document.stale_embedding {
                     index.stale += 1;
                 }

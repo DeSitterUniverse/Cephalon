@@ -3,12 +3,20 @@
 use super::*;
 
 impl NativeApp {
+    pub(super) fn reindex_button(&self, id: &str, cx: &mut Context<Self>) -> Button {
+        let id = id.to_owned();
+        Button::new("reindex-document")
+            .label("Reindex")
+            .secondary()
+            .compact()
+            .on_click(cx.listener(move |app, _, _, cx| app.reindex_document(id.clone(), cx)))
+    }
+
     pub(super) fn render_document(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let document = self
             .selected_document
             .as_ref()
-            .and_then(|id| self.data.document(id))
-            .cloned();
+            .and_then(|id| self.data.document(id));
         let Some(document) = document else {
             return div()
                 .p_3()
@@ -92,11 +100,12 @@ impl NativeApp {
                         cx.notify();
                     })))))
             .when(!duplicates.is_empty(),|panel|panel.child(div().text_color(yellow()).child(format!("Identical contents · {}",duplicates.join(", ")))))
+            .when(document.note_count() > 0, |panel| panel.child(self.extraction_notes(document, cx)))
             .when_some(document.content_hash.clone(),|panel,hash|panel.child(detail_line("Revision",&clamp_text(&hash,14),muted())))
             .child(detail_line(
                 "Status",
                 &document.status,
-                status_color(&document.status),
+                if document.current() && document.note_count() > 0 { yellow() } else { status_color(&document.status) },
             ))
             .child(detail_line("Path", &document.path, muted()))
             .child(detail_line(
@@ -131,7 +140,7 @@ impl NativeApp {
             ))
             .child(detail_line(
                 "Extraction",
-                document.extraction_mode.as_deref().unwrap_or("Unknown"),
+                &document.extraction_mode.as_deref().map(humanize_key).unwrap_or_else(|| "Unknown".into()),
                 muted(),
             ))
             .child(detail_line(
@@ -146,6 +155,8 @@ impl NativeApp {
                 div()
                     .text_color(yellow())
                     .child("The index is outdated. Reindex to include this document.")
+            } else if document.current() && document.note_count() > 0 {
+                div().text_color(yellow()).child("Only extracted text is searchable. Review the notes above.")
             } else if document.current() {
                 div().text_color(green()).child("Index is current.")
             } else {div().text_color(yellow()).child("Not available for retrieval yet.")
@@ -226,17 +237,7 @@ impl NativeApp {
                             .secondary()
                             .on_click(cx.listener(|this, _, _, cx| this.rename_document(cx))),
                     )
-                    .child(
-                        Button::new("reindex-document")
-                            .label("Reindex")
-                            .secondary()
-                            .on_click({
-                                let id = document_id.clone();
-                                cx.listener(move |this, _, _, cx| {
-                                    this.reindex_document(id.clone(), cx)
-                                })
-                            }),
-                    )
+                    .when(document.parse_warnings.is_empty(), |row| row.child(self.reindex_button(&document_id, cx)))
                     .child(
                         Button::new("delete-document")
                             .label("Delete")

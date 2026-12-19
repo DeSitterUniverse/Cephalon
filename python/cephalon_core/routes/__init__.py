@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from .. import chat_store, storage
-from ..services import chat_privacy, managed_chat
+from ..services import chat_privacy, managed_chat, page_ocr
 from ..schemas import EvalRunRequest, IngestRequest, LlamaServerSettings, LoadModelRequest, QueryRequest, RagSettings
 from ..services import document_scope, embedding_runtime, evaluation, generation, ingestion, metrics, models, observability, reranker_runtime, retrieval, retrieval_control, support
 from ..services.claim_verification import strip_hidden_reasoning
@@ -185,6 +185,7 @@ def health(request: Request):
             "table": retrieval.vector_table_name(app_state),
         },
         "retrieval_stack": reranker_runtime.model_status(app_state),
+        "ocr": page_ocr.status(),
     }
 
 

@@ -3,6 +3,13 @@
 use super::*;
 use crate::api::workbench::{ImportJob, JobFiles};
 
+#[derive(Clone)]
+struct FilePage {
+    job_id: String,
+    offset: usize,
+    failed_only: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ImportQueue {
     jobs: Vec<ImportJob>,
@@ -11,7 +18,7 @@ pub(super) struct ImportQueue {
     loading: bool,
     error: Option<String>,
     files: Option<JobFiles>,
-    failed_only: bool,
+    file_page: Option<FilePage>,
     file_generation: u64,
 }
 
@@ -30,12 +37,32 @@ impl ImportQueue {
 
 impl NativeApp {
     fn show_job_files(&mut self, id: String, offset: usize, failed: bool, cx: &mut Context<Self>) {
+        self.imports.file_page = Some(FilePage {
+            job_id: id,
+            offset,
+            failed_only: failed,
+        });
+        self.imports.files = None;
+        self.refresh_open_files(cx);
+        cx.notify();
+    }
+
+    fn refresh_open_files(&mut self, cx: &mut Context<Self>) {
+        if !self.right_open || self.panel != Panel::Imports {
+            return;
+        }
+        let Some(page) = self.imports.file_page.clone() else {
+            return;
+        };
         let api = self.api.clone();
         self.imports.file_generation = self.imports.file_generation.wrapping_add(1);
         let generation = self.imports.file_generation;
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
-                let result = smol::unblock(move || api.job_files(&id, offset, failed)).await;
+                let result = smol::unblock(move || {
+                    api.job_files(&page.job_id, page.offset, page.failed_only)
+                })
+                .await;
                 let _ = this.update(cx, |app, cx| {
                     if generation != app.imports.file_generation {
                         return;
@@ -43,10 +70,13 @@ impl NativeApp {
                     match result {
                         Ok(files) => {
                             app.imports.files = Some(files);
-                            app.imports.failed_only = failed;
                             cx.notify();
                         }
-                        Err(err) => app.notify(err.to_string(), red(), cx),
+                        Err(err) => {
+                            app.imports.file_page = None;
+                            app.imports.files = None;
+                            app.notify(err.to_string(), red(), cx);
+                        }
                     }
                 });
             },
@@ -59,7 +89,11 @@ impl NativeApp {
         let back = id.clone();
         let more = id.clone();
         let offset = files.offset;
-        let failed = self.imports.failed_only;
+        let failed = self
+            .imports
+            .file_page
+            .as_ref()
+            .is_some_and(|page| page.failed_only);
         let mut panel = div().flex().flex_col().gap_2().child(
             div()
                 .flex()
@@ -83,6 +117,7 @@ impl NativeApp {
                         .label("Hide")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.imports.files = None;
+                            app.imports.file_page = None;
                             app.imports.file_generation =
                                 app.imports.file_generation.wrapping_add(1);
                             cx.notify();
@@ -90,6 +125,12 @@ impl NativeApp {
                 ),
         );
         for (i, file) in files.files.iter().enumerate() {
+            let notes = file
+                .doc_id
+                .as_deref()
+                .and_then(|id| self.data.document(id))
+                .filter(|doc| doc.note_count() > 0)
+                .map(|doc| format!("Current index · {}", doc.note_summary()));
             let name = std::path::Path::new(&file.path)
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -111,10 +152,18 @@ impl NativeApp {
                     .when_some(file.error.clone(), |row, error| {
                         row.child(div().text_color(red()).child(error))
                     })
+                    .when_some(notes.clone(), |row, notes| {
+                        row.child(div().text_size(px(12.)).text_color(yellow()).child(notes))
+                    })
                     .when_some(file.doc_id.clone(), |row, id| {
+                        let label = match notes {
+                            Some(info) => format!("Inspect {name} · {info}"),
+                            None => format!("Inspect {name}"),
+                        };
                         row.child(
                             Button::new(format!("job-file-{i}"))
                                 .label("Inspect")
+                                .accessibility_label(label)
                                 .compact()
                                 .ghost()
                                 .tooltip(file.path.clone())
@@ -163,6 +212,17 @@ impl NativeApp {
             serde_json::from_value::<ImportJob>(value.get("payload").unwrap_or(value).clone())
         {
             let completed = !job.active();
+            // The files endpoint is a separate snapshot. Update only the
+            // inspected job at completion, never on each progress event.
+            if completed
+                && self
+                    .imports
+                    .file_page
+                    .as_ref()
+                    .is_some_and(|page| page.job_id == job.id)
+            {
+                self.refresh_open_files(cx);
+            }
             self.imports.update(job);
             if completed {
                 self.schedule_index_refresh(cx);
@@ -199,6 +259,7 @@ impl NativeApp {
         if self.imports.loading {
             return;
         }
+        self.refresh_open_files(cx);
         self.imports.loading = true;
         let generation = self.imports.generation;
         let api = self.api.clone();
@@ -249,6 +310,7 @@ impl NativeApp {
 
     pub(super) fn render_imports(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let queue = &self.imports;
+        let with_notes = self.data.index().with_notes;
         let mut panel = div()
             .flex()
             .flex_col()
@@ -268,9 +330,36 @@ impl NativeApp {
                             .label("Refresh")
                             .secondary()
                             .disabled(queue.loading)
-                            .on_click(cx.listener(|app, _, _, cx| app.refresh_jobs(cx))),
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.refresh_jobs(cx);
+                                app.refresh_health(cx);
+                                app.refresh_documents(cx);
+                            })),
                     ),
             )
+            .child(self.ocr_status(cx))
+            .when(with_notes > 0, |panel| {
+                let noun = if with_notes == 1 { "file" } else { "files" };
+                panel.child(
+                    Button::new("review-extraction-notes")
+                        .label(format!("Library · {with_notes} {noun} with notes"))
+                        .accessibility_label(format!(
+                            "Review all {with_notes} library {noun} with extraction notes"
+                        ))
+                        .tooltip("Show all files with extraction notes in the library")
+                        .compact()
+                        .secondary()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.set_input_text(InputTarget::Search, "", cx);
+                            app.status_filter = "notes".into();
+                            app.left_open = true;
+                            if app.layout != LayoutMode::Wide {
+                                app.right_open = false;
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .when_some(queue.error.clone(), |panel, err| {
                 panel.child(div().text_color(red()).child(err))
             });
@@ -285,6 +374,11 @@ impl NativeApp {
         jobs.sort_by_key(|job| !job.active());
         for job in jobs {
             let id = job.id.clone();
+            let loading_files = queue.files.is_none()
+                && queue
+                    .file_page
+                    .as_ref()
+                    .is_some_and(|page| page.job_id == id);
             let files_id = id.clone();
             let retry = job.retryable();
             let name = std::path::Path::new(&job.path)
@@ -334,7 +428,12 @@ impl NativeApp {
                 })
                 .child(
                     Button::new(format!("job-files-{files_id}"))
-                        .label("Inspect files")
+                        .label(if loading_files {
+                            "Loading files…"
+                        } else {
+                            "Inspect files"
+                        })
+                        .disabled(loading_files)
                         .ghost()
                         .compact()
                         .on_click(cx.listener(move |app, _, _, cx| {

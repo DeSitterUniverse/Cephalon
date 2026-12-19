@@ -165,6 +165,15 @@ Cephalon parses PDFs and Office documents in a separate process with a 180-secon
 The input limits are 128 MiB for PDF and Office files, 32 MiB for text, 2,000 PDF pages
 and 256 MiB of expanded Office archive data. The import queue shows file-level errors.
 
+Check **Imports** for the OCR configuration before adding a scanned PDF.
+**Configured** means Cephalon can find the executable. Use the diagnostic
+below to verify language data and recognition. A document with a mix of
+readable and scanned pages may be searchable even if some pages were skipped.
+Open **Notes** in the library to see files with extraction notes, then select
+a file to inspect affected pages. Details show up to 64 notes, prioritizing
+skipped pages and low-confidence readings. A failed replacement leaves the
+last successful index and its notes intact. Check the job for the new error.
+
 For scanned pages, install Tesseract locally and set `CEPHALON_OCR=1` before launch.
 Put `tesseract` on PATH or set `CEPHALON_TESSERACT_BIN` to its full executable path.
 Reindex stale files after enabling or disabling OCR. Pages with missing or visibly

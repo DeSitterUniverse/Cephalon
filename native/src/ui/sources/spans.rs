@@ -19,6 +19,7 @@ pub(super) struct Passage<'a> {
     pub region: Option<[f64; 4]>,
     pub origin: Origin,
     pub anchor: bool,
+    ocr: bool,
 }
 
 pub(super) struct Passages<'a> {
@@ -29,6 +30,27 @@ pub(super) struct Passages<'a> {
 impl<'a> Passages<'a> {
     pub fn selected(&self) -> Passage<'a> {
         self.items[self.current]
+    }
+
+    pub fn ocr_notice(&self, source: &SourceChunk, selected: bool) -> Option<&'static str> {
+        let shown = if selected {
+            std::slice::from_ref(&self.items[self.current])
+        } else {
+            &self.items
+        };
+        if !shown.iter().any(|item| item.ocr) {
+            return None;
+        }
+        // The saved regions describe only the retrieval hit. A sibling on
+        // the same page has independent recognition quality. Match the PDF
+        // parser's low-confidence threshold without scoring the quote itself.
+        let low =
+            shown.iter().any(|item| item.ocr && item.anchor) && source.has_low_confidence_ocr();
+        Some(if low {
+            "Some lines have low OCR confidence. Verify the text against the PDF."
+        } else {
+            "Includes OCR text. Check the PDF for recognition errors."
+        })
     }
 
     /// Keep pages in reading order. Two passages on one page can still have
@@ -52,6 +74,21 @@ fn valid_region(bounds: Option<&[f64]>) -> Option<[f64; 4]> {
 }
 
 impl SourceChunk {
+    fn has_low_confidence_ocr(&self) -> bool {
+        let Some(page) = self.page_number.filter(|&p| p > 0) else {
+            return false;
+        };
+        let Some(regions) = self.provenance["ocr_regions"].as_array() else {
+            return false;
+        };
+        regions.iter().any(|region| {
+            region["page_number"].as_i64() == Some(page)
+                && region["confidence"]
+                    .as_f64()
+                    .is_some_and(|c| (0.0..0.6).contains(&c))
+        })
+    }
+
     pub(super) fn page_region(&self) -> Option<[f64; 4]> {
         let table = self.table_id.is_some()
             || self.block_type.as_deref() == Some("table")
@@ -73,6 +110,7 @@ impl SourceChunk {
                 region: self.page_region(),
                 origin: Origin::Legacy,
                 anchor: true,
+                ocr: self.block_type.as_deref() == Some("ocr"),
             }],
             Some(spans) => self.read_spans(spans).unwrap_or_else(|| {
                 // The complete quote is still useful when the positions were
@@ -124,6 +162,7 @@ impl<'a> Passage<'a> {
             page: None,
             region: None,
             anchor: false,
+            ocr: false,
         }
     }
 
@@ -176,6 +215,7 @@ impl<'a> Passage<'a> {
             page,
             region,
             anchor,
+            ocr: origin == Origin::Exact && span["block_type"].as_str() == Some("ocr"),
         }
     }
 

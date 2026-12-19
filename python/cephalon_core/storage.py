@@ -10,6 +10,7 @@ import pyarrow as pa
 
 from .config import ACTIVE_VECTOR_TABLE, EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID, Settings, embedding_config_hash
 from .schemas import LlamaServerSettings, RagSettings
+from .services import import_warnings
 
 
 SQLITE_LOCK = threading.RLock()
@@ -828,8 +829,11 @@ def get_document_tags(conn: sqlite3.Connection, doc_id: str) -> list[str]:
     return [row["tag"] for row in rows]
 
 
-def document_payload(conn: sqlite3.Connection, row: sqlite3.Row, tags: list[str] | None = None) -> dict[str, Any]:
+def document_payload(
+    conn: sqlite3.Connection, row: sqlite3.Row, tags: list[str] | None = None, *, detail: bool = False,
+) -> dict[str, Any]:
     display_name = row["display_name"] or os.path.basename(row["path"])
+    warnings = import_warnings.from_record(row["parse_warnings"])
     return {
         "id": row["id"],
         "name": display_name if display_name != row["path"] else os.path.basename(row["path"]),
@@ -842,6 +846,8 @@ def document_payload(conn: sqlite3.Connection, row: sqlite3.Row, tags: list[str]
         "size_bytes": row["size_bytes"] or 0,
         "modified_at": row["modified_at"],
         "last_error": row["last_error"],
+        "parse_warning_count": len(warnings),
+        **({"parse_warnings": warnings[:import_warnings.PREVIEW_LIMIT]} if detail else {}),
         "last_indexed_at": row["last_indexed_at"],
         "embedding_model_id": row["embedding_model_id"] if "embedding_model_id" in row.keys() else None,
         "embedding_dim": row["embedding_dim"] if "embedding_dim" in row.keys() else None,
@@ -864,24 +870,26 @@ def list_document_payloads(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def get_document_payload(conn: sqlite3.Connection, doc_id: str, preview_limit: int = 20) -> dict[str, Any] | None:
-    row = fetchone(conn, "SELECT * FROM documents WHERE id = ? AND type = 'file'", (doc_id,))
-    if not row:
-        return None
-    tags = get_document_tags(conn, doc_id)
-    chunks = fetchall(
-        conn,
-        """
-        SELECT id, chunk_index, text, block_type, section_heading, heading_path,
-               page_number, page_end, block_index, bounding_box, token_count,
-               char_count, chunking_profile, embedding_status
-        FROM chunks
-        WHERE doc_id = ?
-        ORDER BY chunk_index
-        LIMIT ?
-        """,
-        (doc_id, preview_limit),
-    )
-    payload = document_payload(conn, row, tags)
+    # Read warnings and preview rows from the same published generation.
+    with SQLITE_LOCK:
+        row = fetchone(conn, "SELECT * FROM documents WHERE id = ? AND type = 'file'", (doc_id,))
+        if not row:
+            return None
+        tags = get_document_tags(conn, doc_id)
+        chunks = fetchall(
+            conn,
+            """
+            SELECT id, chunk_index, text, block_type, section_heading, heading_path,
+                   page_number, page_end, block_index, bounding_box, token_count,
+                   char_count, chunking_profile, embedding_status
+            FROM chunks
+            WHERE doc_id = ?
+            ORDER BY chunk_index
+            LIMIT ?
+            """,
+            (doc_id, preview_limit),
+        )
+    payload = document_payload(conn, row, tags, detail=True)
     payload["chunk_preview"] = [
         {
             "id": chunk["id"],

@@ -260,10 +260,10 @@ fn loopback_request(
     }
 }
 
-fn serve_model_requests(
+fn serve_json_requests<const N: usize>(
     cx: &mut TestAppContext,
     server: &std::net::TcpListener,
-    replies: [(&str, &str, &serde_json::Value); 4],
+    replies: [(&str, &str, &serde_json::Value); N],
 ) {
     use std::io::Write;
     let mut replies = std::collections::HashMap::from(
@@ -374,7 +374,7 @@ fn local_qwen_stop_waits_for_confirmation_and_allows_restart(cx: &mut TestAppCon
         })
         .unwrap();
 
-        serve_model_requests(
+        serve_json_requests(
             cx,
             &server,
             [
@@ -421,6 +421,174 @@ fn empty_install_shows_setup_and_keeps_grounded_send_disabled(cx: &mut TestAppCo
         window.render_frame(cx);
         assert!(!window.find("send-query").disabled().unwrap_or(false));
         assert!(app.read(cx).send_blocker().is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn import_queue_explains_local_ocr_without_claiming_it_works(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let (window, app) = workspace(cx, 760., 540.);
+    cx.update_window(window.into(), |_, window, cx| {
+        for (status, message, expected) in [
+            ("disabled", None, "CEPHALON_OCR=1"),
+            (
+                "unavailable",
+                Some("Set CEPHALON_TESSERACT_BIN."),
+                "CEPHALON_TESSERACT_BIN",
+            ),
+            ("configured", None, "64 pages"),
+        ] {
+            app.update(cx, |app, cx| {
+                app.panel = super::Panel::Imports;
+                app.right_open = true;
+                app.data.health = Some(
+                    serde_json::from_value(json!({
+                        "ocr":{"status":status, "message":message, "max_pages":64}
+                    }))
+                    .unwrap(),
+                );
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("ocr-help", cx);
+            window.click("copy-ocr-help", cx);
+            let help = cx.read_from_clipboard().unwrap().text().unwrap();
+            assert!(help.contains(expected), "{status} · {help}");
+            window.click("ocr-help", cx);
+            assert!(window.try_find("copy-ocr-help").is_none());
+        }
+        app.update(cx, |app, cx| {
+            app.data.health = Some(super::HealthResponse::default());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("ocr-help").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn refreshing_an_open_import_shows_the_published_files_extraction_notes(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    let (window, app) = workspace(cx, 1260., 800.);
+    let mut job = json!({"id":"scan","path":"Scan.pdf","status":"running","total_files":1});
+    app.update(cx, |app, cx| {
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.panel = super::Panel::Imports;
+        app.right_open = true;
+        app.receive_job(&job, cx);
+        cx.notify();
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("job-files-scan", cx);
+    })
+    .unwrap();
+    let files_route = "GET /jobs/scan/files?limit=15&offset=0";
+    let mut files = json!({"job_id":"scan","offset":0,"total":1,"files":[{"path":"Scan.pdf","status":"running"}]});
+    serve_json_requests(cx, &server, [(files_route, "200 OK", &files)]);
+    wait_for_button(cx, window, "close-files");
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(window.try_find("job-file-0").is_none());
+        window.click("refresh-jobs", cx);
+    })
+    .unwrap();
+    job["status"] = json!("succeeded");
+    files["files"][0] = json!({"path":"Scan.pdf","status":"ready","doc_id":"mixed"});
+    let docs = json!({"documents":[{"id":"mixed","name":"Scan.pdf","status":"ready","chunks":2,"parse_warning_count":1}]});
+    serve_json_requests(
+        cx,
+        &server,
+        [
+            ("GET /jobs", "200 OK", &json!({"jobs":[job]})),
+            (
+                "GET /health",
+                "200 OK",
+                &json!({"ocr":{"status":"disabled","max_pages":64}}),
+            ),
+            ("GET /documents", "200 OK", &docs),
+            (files_route, "200 OK", &files),
+        ],
+    );
+    wait_for_button(cx, window, "review-extraction-notes");
+    wait_for_button(cx, window, "job-file-0");
+    cx.update_window(window.into(), |_, window, _| {
+        let inspect = window.find("job-file-0");
+        assert!(inspect.label().unwrap().contains("1 extraction note"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn mixed_pdf_notes_are_reachable_from_imports_and_readable_pages_stay_searchable(
+    cx: &mut TestAppContext,
+) {
+    use serde_json::json;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    let (window, app) = workspace(cx, 760., 540.);
+    let mut mixed = json!({
+        "id":"mixed", "name":"Mixed.pdf", "path":"Mixed.pdf", "chunks":3,
+        "status":"ready", "parse_warning_count":72, "active_generation":"g1"
+    });
+    app.update(cx, |app, cx| {
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.panel = super::Panel::Imports;
+        app.right_open = true;
+        app.data.health = Some(
+            serde_json::from_value(json!({
+                "ocr":{"status":"disabled","max_pages":64}
+            }))
+            .unwrap(),
+        );
+        app.data.documents = serde_json::from_value(json!([
+            {"id":"other","name":"Clean.pdf","chunks":4,"status":"ready"}, mixed
+        ]))
+        .unwrap();
+        app.invalidate_document_views();
+        cx.notify();
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("review-extraction-notes", cx);
+        assert!(window.try_find("library-other").is_none());
+        assert!(window
+            .find("library-mixed")
+            .label()
+            .unwrap()
+            .contains("72 extraction notes"));
+        assert!(!window.find("select-mixed").disabled().unwrap_or_default());
+        window.click("library-mixed", cx);
+    })
+    .unwrap();
+    let notes = [
+        "Page 2: no native text was found. OCR is disabled.",
+        "Page 3: OCR found no readable text.",
+        "Page 4: OCR page limit reached.",
+    ];
+    mixed["parse_warnings"] = json!(notes);
+    serve_json_requests(cx, &server, [("GET /documents/mixed", "200 OK", &mixed)]);
+    wait_for_button(cx, window, "copy-document-notes");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("copy-document-notes", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            notes.join("\n")
+        );
+        assert!(window.find("reindex-document").visible());
+        assert!(window.try_find("ocr-help").is_some());
+        window.click("next-document-notes", cx);
+        assert_eq!(window.find("next-document-notes").disabled(), Some(true));
+        window.click("previous-document-notes", cx);
+        assert_eq!(
+            window.find("previous-document-notes").disabled(),
+            Some(true)
+        );
     })
     .unwrap();
 }
@@ -657,6 +825,78 @@ fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
         assert!(window.try_find("expand-page").is_none());
         assert!(window.try_find("preview-page").is_none());
         assert!(window.try_find("citation-copy").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ocr_follows_each_saved_excerpt_and_only_current_notes_link_to_the_library(
+    cx: &mut TestAppContext,
+) {
+    use serde_json::json;
+    let (window, app) = workspace(cx, 760., 540.);
+    app.update(cx, |app, cx| {
+        app.data.documents = serde_json::from_value(json!([{
+            "id":"paper","name":"Paper.pdf","content_hash":"v","active_generation":"g",
+            "parse_warning_count":1,"status":"ready","chunks":3
+        }])).unwrap();
+        app.invalidate_document_views();
+        let source = super::SourceChunk {
+            doc_id:"paper".into(), doc_name:"Paper.pdf".into(), document_version:Some("v".into()),
+            source_id:Some("S1".into()),chunk_id:"hit".into(),page_number:Some(2),
+            block_type:Some("ocr".into()), evidence_text:Some("scan\ntext\npeer\n???".into()),
+            provenance:json!({
+                "index_generation":"g",
+                "ocr_regions":[{"confidence":0.43,"page_number":2}],
+                "evidence_spans":[
+                    {"resolution":"exact","chunk_id":"hit","block_type":"ocr","page_number":2,"evidence_start":0,"evidence_end":4},
+                    {"resolution":"exact","chunk_id":"text","block_type":"paragraph","page_number":1,"evidence_start":5,"evidence_end":9},
+                    {"resolution":"exact","chunk_id":"peer","block_type":"ocr","page_number":2,"evidence_start":10,"evidence_end":14},
+                    {"resolution":"ambiguous","block_type":"ocr","page_number":2,"evidence_start":15,"evidence_end":18}
+                ]
+            }),..Default::default()
+        };
+        app.messages = vec![super::ChatMessage::from(&crate::api::StoredMessage {
+            id:"answer".into(), role:"assistant".into(), content:"Trial [[src:S1]]".into(),
+            sources:vec![source],..Default::default()
+        })];
+        app.show_evidence(Some("answer".into()), 0, cx);
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        app.read(cx).focus_handle(cx).focus(window, cx);
+        assert!(window
+            .find("citation-copy")
+            .label()
+            .unwrap()
+            .contains("low OCR confidence"));
+        assert!(window.try_find("citation-extraction-notes").is_some());
+        window.press("alt-down", cx);
+        assert_eq!(window.find("citation-copy").label(), Some("Copy quote"));
+        window.press("alt-down", cx);
+        let copy = window.find("citation-copy");
+        let label = copy.label().unwrap();
+        assert!(label.contains("OCR") && !label.contains("low"));
+        window.press("alt-c", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("peer")
+        );
+        window.press("alt-down", cx);
+        assert_eq!(window.find("citation-copy").label(), Some("Copy quote"));
+        app.update(cx, |app, cx| {
+            app.data.documents[0].active_generation = Some("new".into());
+            app.invalidate_document_views();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("alt-down", cx);
+        assert!(window.try_find("citation-extraction-notes").is_none());
+        assert!(window
+            .find("citation-copy")
+            .label()
+            .unwrap()
+            .contains("low OCR confidence"));
     })
     .unwrap();
 }

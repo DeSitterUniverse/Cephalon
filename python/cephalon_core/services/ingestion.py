@@ -11,6 +11,7 @@ from .. import storage
 from ..schemas import RagSettings
 from . import documents
 from . import document_assets
+from . import import_warnings
 from . import index_publication
 from . import observability
 from . import parser_limits
@@ -137,6 +138,7 @@ async def process_single_file(
 
     publication = None
     asset_transaction = None
+    parse_warnings = []
     try:
         parser_limits.check_source(file_path, force_text=force_text)
         indexed_stat = documents.file_metadata(file_path)
@@ -155,7 +157,8 @@ async def process_single_file(
         raw_text = extracted.text
         extraction_mode = extracted.extraction_mode
         parser_version = extracted.parser_version
-        parse_warnings = extracted.warnings
+        parse_warnings = import_warnings.clean(extracted.warnings)
+        warnings_by_page = import_warnings.by_page(parse_warnings)
         typed_table_rows = table_ingestion.persistence_rows(doc_id, extracted.tables) if getattr(app_state.settings, "typed_tables", True) else {
             "tables": [], "columns": [], "rows": [], "cells": []
         }
@@ -164,8 +167,6 @@ async def process_single_file(
         chunking_hash = observability.chunking_config_hash(CHUNKING_PROFILE, chunking_config)
         text_hash = observability.text_hash(raw_text)
         if not raw_text.strip():
-            if parse_warnings:
-                raise ValueError(f"No extractable text found. {parse_warnings[0]}")
             raise ValueError("No extractable text found.")
 
         await _report_progress(progress, "chunking", 35)
@@ -253,7 +254,7 @@ async def process_single_file(
                     parser_version,
                     now,
                     "embedded",
-                    json.dumps(parse_warnings, ensure_ascii=False) if parse_warnings else None,
+                    warnings_by_page.get(child.page_number),
                 ))
                 fts_rows.append((chunk_id, doc_id, child_text))
                 # Preserve raw text for FTS, source display, and parent context,
@@ -322,13 +323,14 @@ async def process_single_file(
     except Exception as exc:
         if publication is not None:
             await asyncio.to_thread(publication.abort, app_state)
+        error = import_warnings.failure(str(exc), parse_warnings)
         if existing_doc_id:
             storage.execute(
                 app_state.sqlite,
                 "UPDATE documents SET last_error = ? WHERE id = ? AND active_generation IS ?",
-                (str(exc), doc_id, publication.previous_generation if publication else None),
+                (error, doc_id, publication.previous_generation if publication else None),
             )
-        return {"status": "failed", "path": file_path, "doc_id": doc_id, "error": str(exc)}
+        return {"status": "failed", "path": file_path, "doc_id": doc_id, "error": error}
 
     await _report_progress(progress, "complete", 100)
     return {"status": "ready", "path": file_path, "doc_id": doc_id, "chunks": child_count, "extraction_mode": extraction_mode}

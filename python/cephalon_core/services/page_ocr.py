@@ -27,6 +27,20 @@ def _executable() -> str:
     return path
 
 
+def status() -> dict:
+    """Report configuration only. A health poll never starts an OCR process."""
+    state, message = "disabled", None
+    if enabled():
+        try:
+            available = os.access(_executable(), os.X_OK)
+        except (OSError, ValueError):
+            available = False
+        state = "configured" if available else "unavailable"
+        if not available:
+            message = "Set CEPHALON_TESSERACT_BIN to the full path of a local Tesseract executable."
+    return {"status": state, "message": message, "max_pages": MAX_PAGES}
+
+
 def _recognize_png(binary: str, png: bytes) -> str:
     try:
         result = subprocess.run(

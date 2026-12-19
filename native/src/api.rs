@@ -718,6 +718,10 @@ pub struct Document {
     #[serde(default)]
     pub extraction_mode: Option<String>,
     #[serde(default)]
+    pub parse_warning_count: usize,
+    #[serde(default)]
+    pub parse_warnings: Vec<String>,
+    #[serde(default)]
     pub last_retrieved_at: Option<i64>,
     #[serde(default)]
     pub retrieval_count: i64,
@@ -939,6 +943,16 @@ pub struct HealthResponse {
     pub retrieval_error: Option<String>,
     #[serde(default)]
     pub retrieval_stack: Option<FixedRetrievalStatus>,
+    #[serde(default)]
+    pub ocr: Option<OcrSettings>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OcrSettings {
+    #[serde(default)]
+    pub status: String,
+    pub message: Option<String>,
+    pub max_pages: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -80,23 +80,9 @@ impl SourceChunk {
     ) -> Option<PagePreviewRequest> {
         if self.doc_id != document.id
             || !document.current()
+            || !document.is_pdf()
             || self.version_state(Some(document)) != "current"
         {
-            return None;
-        }
-        let pdf = if document.path.is_empty() {
-            document.kind.as_deref().is_some_and(|kind| {
-                matches!(
-                    kind.to_ascii_lowercase().as_str(),
-                    "pdf" | ".pdf" | "application/pdf"
-                )
-            }) || document.name.to_ascii_lowercase().ends_with(".pdf")
-        } else {
-            std::path::Path::new(&document.path)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-        };
-        if !pdf {
             return None;
         }
         Some(PagePreviewRequest {

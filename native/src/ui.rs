@@ -30,6 +30,7 @@ mod chat;
 mod chat_model;
 mod diagnostics;
 mod document;
+mod extraction;
 mod history;
 mod jobs;
 mod research;
@@ -390,6 +391,7 @@ pub struct NativeApp {
     chat_model: chat_model::ChatModel,
     status_filter: String,
     selected_document: Option<String>,
+    extraction: extraction::ExtractionView,
     selected_conversation: Option<String>,
     selected_answer_id: Option<String>,
     evidence: sources::Evidence,
@@ -498,6 +500,7 @@ impl NativeApp {
             chat_model: Default::default(),
             status_filter: "all".into(),
             selected_document: None,
+            extraction: extraction::ExtractionView::default(),
             selected_conversation: None,
             selected_answer_id: None,
             evidence: sources::Evidence::default(),
@@ -750,6 +753,14 @@ impl NativeApp {
                 let _ = this.update(&mut *cx, |this, cx| {
                     if generation == this.documents_refresh_generation {
                         if let Ok((documents, selected)) = result {
+                            if let Some(doc) = &selected {
+                                if this.data.document(&doc.id).is_some_and(|old| {
+                                    old.active_generation != doc.active_generation
+                                        || old.content_hash != doc.content_hash
+                                }) {
+                                    this.extraction.note_page = 0;
+                                }
+                            }
                             this.data.documents = documents;
                             this.invalidate_document_views();
                             if let Some(selected) = selected {
@@ -844,6 +855,9 @@ impl NativeApp {
                             this.data.health = Some(health);
                         } else {
                             this.data.retrieval = None;
+                            if let Some(health) = &mut this.data.health {
+                                health.ocr = None;
+                            }
                             this.data.models.active_model = None;
                             this.model_status = ModelStatus::Offline;
                         }
@@ -1283,6 +1297,7 @@ impl NativeApp {
             .unwrap_or_default();
         self.set_input_text(InputTarget::RenameDocument, name, cx);
         self.selected_document = Some(id.clone());
+        self.extraction.note_page = 0;
         self.choose_panel(Panel::Document, cx);
         let api = self.api.clone();
         cx.spawn(

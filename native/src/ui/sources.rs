@@ -370,6 +370,9 @@ impl NativeApp {
         let text_to_copy = if selected { item.text } else { source.quote() }.to_owned();
         let full_quote = (selected && passages.items.len() > 1).then(|| source.quote().to_owned());
         let show_location = selected || passages.items.len() == 1;
+        let ocr = passages.ocr_notice(source, selected);
+        let notes =
+            document.filter(|doc| version == "current" && doc.current() && doc.note_count() > 0);
         let id = source.doc_id.clone();
         let mut card = div()
             .flex()
@@ -411,6 +414,9 @@ impl NativeApp {
             })
             .when_some(item.warning().filter(|_| show_location), |card, warning| {
                 card.child(div().text_color(yellow()).text_size(px(12.)).child(warning))
+            })
+            .when_some(ocr, |card, notice| {
+                card.child(div().text_color(yellow()).text_size(px(12.)).child(notice))
             })
             .child(
                 div()
@@ -483,6 +489,9 @@ impl NativeApp {
                 .child(
                     Button::new(format!("{key}-copy"))
                         .label("Copy quote")
+                        .when_some(ocr, |button, notice| {
+                            button.accessibility_label(format!("Copy quote · {notice}"))
+                        })
                         .tooltip(if selected {
                             "Copy this excerpt · Alt + C"
                         } else {
@@ -512,6 +521,22 @@ impl NativeApp {
                                     quote.clone(),
                                 ));
                                 app.notify("All excerpts copied.", green(), cx);
+                            })),
+                    )
+                })
+                .when_some(notes, |row, doc| {
+                    let target = doc.id.clone();
+                    row.child(
+                        Button::new(format!("{key}-extraction-notes"))
+                            .label(doc.note_summary())
+                            .accessibility_label(format!(
+                                "Review extraction notes for {}",
+                                doc.name
+                            ))
+                            .compact()
+                            .secondary()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.select_document(target.clone(), cx)
                             })),
                     )
                 })

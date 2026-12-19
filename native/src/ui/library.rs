@@ -31,6 +31,7 @@ impl LibraryRows {
                 let status = match filter {
                     "all" => true,
                     "ready" => doc.current(),
+                    "notes" => doc.note_count() > 0,
                     "stale" => doc.stale_embedding,
                     "error" => matches!(doc.status.as_str(), "failed" | "error"),
                     _ => false,
@@ -74,6 +75,11 @@ impl NativeApp {
             "Ready"
         } else {
             &doc.status
+        };
+        let status = if doc.note_count() > 0 {
+            format!("{status} · {}", doc.note_summary())
+        } else {
+            status.to_owned()
         };
         let mut subtitle = format!("{status} · {} chunks", doc.chunks);
         if let Some(tag) = doc.tags.first() {
@@ -136,7 +142,7 @@ impl NativeApp {
                                 .ghost()
                                 .accessibility_label(format!("Inspect {} · {status}", doc.name))
                                 .label(clamp_text(&doc.name, 24))
-                                .tooltip(format!("{}\n{}", doc.name, doc.path))
+                                .tooltip(format!("{}\n{}\n{status}", doc.name, doc.path))
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     app.select_document(id.clone(), cx)
                                 })),
@@ -147,13 +153,17 @@ impl NativeApp {
                                 .w_full()
                                 .truncate()
                                 .text_size(px(12.))
-                                .text_color(if doc.stale_embedding {
-                                    yellow()
-                                } else if doc.current() {
-                                    muted()
-                                } else {
-                                    status_color(&doc.status)
-                                })
+                                .text_color(
+                                    if doc.stale_embedding
+                                        || (doc.current() && doc.note_count() > 0)
+                                    {
+                                        yellow()
+                                    } else if doc.current() {
+                                        muted()
+                                    } else {
+                                        status_color(&doc.status)
+                                    },
+                                )
                                 .child(subtitle),
                         ),
                 ),
@@ -208,6 +218,8 @@ impl NativeApp {
         let list = if count == 0 {
             let message = if self.data.documents.is_empty() {
                 "Drop files here, or import a document or folder."
+            } else if self.status_filter == "notes" && !has_query {
+                "No files have extraction notes. Select All to see the library."
             } else {
                 "No matching titles or tags."
             };
@@ -275,7 +287,13 @@ impl NativeApp {
             })
             .child(
                 div().flex().flex_wrap().gap_1().children(
-                    ["all", "ready", "stale", "error"]
+                    ["all", "ready", "stale", "error", "notes"]
+                        .into_iter()
+                        .filter(|&filter| {
+                            filter != "notes"
+                                || self.data.index().with_notes > 0
+                                || self.status_filter == "notes"
+                        })
                         .map(|filter| status_filter_button(filter, &self.status_filter, cx)),
                 ),
             )
