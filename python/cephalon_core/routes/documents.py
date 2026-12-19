@@ -1,11 +1,11 @@
 import os
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from .. import storage
 from ..schemas import DocumentUpdateRequest, TagRequest
-from ..services import document_assets, ingestion
+from ..services import document_assets, document_scope, ingestion, retrieval
 from ..validators import validate_document_id, validate_tag
 
 
@@ -15,6 +15,21 @@ router = APIRouter()
 @router.get("/documents")
 def get_documents(request: Request):
     return {"documents": storage.list_document_payloads(request.app.state.sqlite)}
+
+
+@router.get("/documents/search")
+def search_documents(
+    request: Request,
+    q: str = Query(min_length=1, max_length=512),
+    limit: int = Query(default=20, ge=1, le=100),
+    document_ids: list[str] | None = Query(default=None, max_length=2000),
+):
+    """Local keyword search remains available while inference is offline."""
+    with document_scope.selected_documents(document_ids):
+        sources = retrieval.keyword_search(request.app.state, q, limit)
+        if not document_scope.sources_current(request.app.state.sqlite, sources):
+            raise HTTPException(status_code=409, detail="The library changed. Retry the search.")
+    return {"sources": sources}
 
 
 @router.get("/documents/{doc_id}")

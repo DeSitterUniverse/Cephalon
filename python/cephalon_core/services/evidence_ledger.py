@@ -1,9 +1,8 @@
 """Create a bounded request-scoped ledger from selected retrieval evidence.
 
-The ledger is the control-plane contract shared by context selection, gap
-retrieval, and answer verification.  This first implementation is deliberately
-observability-only: it reads deterministic subqueries and final sources but
-does not change ranking, context, prompts, or generation.
+Context selection, gap retrieval and answer verification share this ledger.
+Only substantive evidence can satisfy a requirement. The same assessment runs
+after prompt packing so an omitted span cannot continue to support a claim.
 
 At most eight requirements and twenty sources are examined. Requirement/source
 assignment is O(r*s), and potential-conflict comparison is hard-capped at 64
@@ -25,7 +24,7 @@ MAX_LEDGER_SOURCES = 20
 MAX_EVIDENCE_PER_REQUIREMENT = 4
 MAX_CONFLICT_COMPARISONS = 64
 MAX_EVIDENCE_CHARS = 500
-SUFFICIENT_TERM_COVERAGE = 0.34
+SUFFICIENT_TERM_COVERAGE = 0.50
 PARTIAL_TERM_COVERAGE = 0.12
 MIN_QUALIFYING_WORDS = 18
 
@@ -43,7 +42,7 @@ EVIDENCE_NEED_PATTERNS = {
     ),
     "result": re.compile(
         r"\b(?:result\w*|achiev\w*|improv\w*|outperform\w*|demonstrat\w*|"
-        r"show\w*|find\w*|measur\w*|evaluat\w*|performance|accuracy|"
+        r"show\w*|find\w*|measured|measurements?|evaluated|performance|accuracy|"
         r"recall|precision|report\w*|observ\w*|yield\w*|reduc\w*)\b",
         re.IGNORECASE,
     ),
@@ -62,8 +61,14 @@ EVIDENCE_NEED_PATTERNS = {
 LEDGER_STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for", "from", "how",
     "in", "is", "it", "of", "on", "or", "the", "to", "was", "were", "what", "when", "which", "who",
-    "with", "versus", "vs", "compare", "explain", "describe", "paper", "study",
+    "with", "versus", "vs", "compare", "explain", "describe", "paper", "study", "which", "according",
+    "document", "source", "report", "reported", "sources", "file", "please", "about", "your", "local",
+    "tell", "provide", "give", "would", "could", "can", "me", "this", "that", "say", "issue",
 }
+SCOPE_PREFIX = re.compile(r"^\s*according\s+to\s+[^,;?]+[,;]\s*", re.IGNORECASE)
+SCOPE_SUFFIX = re.compile(r"\s+according\s+to\s+[^?;]+[?]?\s*$", re.IGNORECASE)
+YEAR_OR_ID = re.compile(r"\b(?:(?:19|20)\d{2}|[A-Za-z]+-?\d+)\b")
+UNIT_REQUEST = re.compile(r"\b(?:expressed|measured|given|reported)\s+in\s+([A-Za-zµμ°]+|%)", re.IGNORECASE)
 NUMBER_WITH_UNIT_RE = re.compile(r"(?<!\w)(-?\d+(?:\.\d+)?)\s*(%|[a-zA-Zµμ°]+)?")
 NEGATION_RE = re.compile(r"\b(?:no|not|never|neither|without|failed to|did not|does not)\b", re.IGNORECASE)
 QUOTED_TARGET_RE = re.compile(
@@ -98,8 +103,8 @@ def build_evidence_ledger(
 ) -> dict[str, Any]:
     """Build and return a compact JSON-compatible evidence ledger.
 
-    A direct ``subquery_id`` match is treated as an intentional assignment;
-    otherwise material-term coverage supplies a deterministic fallback.
+    A matching subquery ID records where a candidate came from. It never
+    grants evidence credit. Named papers are assessed topic by topic.
     Conflict records are conservative diagnostics, not factual judgments: they
     require high lexical similarity plus either opposite negation or differing
     numeric values with the same explicit unit.
@@ -108,6 +113,7 @@ def build_evidence_ledger(
     requirements = plan_requirements(raw_query, subqueries)
     evidence: list[dict[str, Any]] = []
     assignments: dict[str, list[dict[str, Any]]] = {item["id"]: [] for item in requirements}
+    identities: dict[str, str] = {}
     for index, source in enumerate(sources[:MAX_LEDGER_SOURCES], start=1):
         evidence_id = f"E{index}"
         # ``None`` means no compression pass populated the field; an explicit
@@ -116,31 +122,40 @@ def build_evidence_ledger(
         # snippet in the latter state.
         text = (source.evidence_text if source.evidence_text is not None else source.snippet or "").strip()
         assigned_ids: list[str] = []
+        # A file whose name contains several aliases still represents a single
+        # study. Prefer the strongest matching title and bind it once.
+        if source.doc_id not in identities:
+            matches = [r for r in requirements if r.get("named_document") and document_identity_matches(r, source)]
+            if matches:
+                closest = max(matches, key=lambda r: len(_identifier_tokens(r["requested_title"]) & _identifier_tokens(source.doc_name)))
+                identities[source.doc_id] = closest["id"]
         for requirement in requirements:
-            coverage = _coverage(requirement, text)
-            direct = requirement["subquery_id"] in _source_subquery_ids(source)
-            document_match = (
-                document_identity_matches(requirement, source)
-                if requirement.get("named_document")
-                else True
-            )
-            qualifying = is_qualifying_evidence(text)
-            eligible = (
-                document_match and (qualifying or coverage >= PARTIAL_TERM_COVERAGE)
-                if requirement.get("named_document")
-                else direct or coverage >= PARTIAL_TERM_COVERAGE
-            )
-            if eligible:
-                # Keep the measured need coverage.  A substantive paragraph
-                # from the right document is still only partial when it
-                # describes a different aspect of that paper; the status gate
-                # below is intentionally not allowed to promote it.
-                score = max(coverage, 0.5 if direct and not requirement.get("named_document") else 0.0)
+            named = requirement.get("named_document")
+            if not text or (named and identities.get(source.doc_id) != requirement["id"]):
+                continue
+            structured = bool(source.table_id and source.table_operation and source.cells)
+            matched_needs = []
+            if named and not structured:
+                substantive = is_qualifying_evidence(text)
+                matched_needs = [
+                    need for need in requirement["evidence_need"]
+                    if substantive and EVIDENCE_NEED_PATTERNS[need].search(text)
+                ]
+                qualifying = bool(matched_needs)
+                score = evidence_need_coverage(requirement, text)
+            else:
+                score = _fact_coverage(raw_query if named else requirement["text"], text)
+                qualifying = score >= SUFFICIENT_TERM_COVERAGE or structured
+                if structured:
+                    score = 1.0
+            if qualifying or score >= PARTIAL_TERM_COVERAGE:
                 assignments[requirement["id"]].append({
                     "evidence_id": evidence_id,
+                    "source_id": source.source_id,
                     "score": round(score, 6),
                     "qualifying": qualifying,
-                    "document_match": document_match,
+                    "matched_needs": matched_needs,
+                    "structured": structured,
                 })
                 assigned_ids.append(requirement["id"])
         source.evidence_ids = [evidence_id]
@@ -150,6 +165,7 @@ def build_evidence_ledger(
             "source_id": source.source_id,
             "chunk_id": source.chunk_id,
             "doc_id": source.doc_id,
+            "document_version": source.document_version,
             "source_kind": source.source_kind or "text",
             "document_name": source.doc_name,
             "requirement_ids": assigned_ids,
@@ -172,15 +188,28 @@ def build_evidence_ledger(
         for requirement_id in conflict["requirement_ids"]
     }
     requirement_records: list[dict[str, Any]] = []
+    comparison_matrix = []
     for requirement in requirements:
-        ranked = sorted(assignments[requirement["id"]], key=lambda item: item["score"], reverse=True)[:MAX_EVIDENCE_PER_REQUIREMENT]
+        ranked = sorted(
+            assignments[requirement["id"]], key=lambda item: (item["qualifying"], item["score"]), reverse=True,
+        )[:MAX_EVIDENCE_PER_REQUIREMENT]
         best = ranked[0]["score"] if ranked else 0.0
         qualifying = [item for item in ranked if item.get("qualifying")]
+        needs = requirement.get("evidence_need") or []
+        matched = [need for need in needs if any(need in item["matched_needs"] for item in qualifying)]
+        if needs:
+            cells = {}
+            for need in needs:
+                supporting = [item for item in qualifying if need in item["matched_needs"]]
+                cells[need] = {
+                    "status": "sufficient" if supporting else "missing",
+                    "source_ids": [item["source_id"] for item in supporting],
+                    "evidence_ids": [item["evidence_id"] for item in supporting],
+                }
+            comparison_matrix.append({"title": requirement["requested_title"], "cells": cells})
         if requirement["id"] in conflicting_requirements:
             status = "conflicting"
-        elif requirement.get("named_document") and qualifying and max(item["score"] for item in qualifying) >= SUFFICIENT_TERM_COVERAGE:
-            status = "sufficient"
-        elif best >= SUFFICIENT_TERM_COVERAGE and not requirement.get("named_document"):
+        elif qualifying and (len(matched) == len(needs) or any(item["structured"] for item in qualifying)):
             status = "sufficient"
         elif ranked:
             status = "partial"
@@ -189,6 +218,8 @@ def build_evidence_ledger(
         requirement_records.append({
             **requirement,
             "status": status,
+            "matched_needs": matched,
+            "missing_needs": [need for need in needs if need not in matched],
             "evidence_ids": [item["evidence_id"] for item in ranked],
             "qualifying_evidence_ids": [item["evidence_id"] for item in qualifying],
             "best_coverage": round(best, 6),
@@ -210,6 +241,7 @@ def build_evidence_ledger(
         "state": "assessed",
         "retrieval_round": retrieval_round,
         "requirements": requirement_records,
+        "comparison_matrix": comparison_matrix,
         "evidence": evidence,
         "conflicts": conflicts,
         "summary": {**counts, "requirement_count": len(requirement_records), "evidence_count": len(evidence)},
@@ -311,10 +343,6 @@ def requested_evidence_needs(raw_query: str) -> list[str]:
     return needs or ["contribution", "result", "method", "limitation"]
 
 
-def _source_subquery_ids(source: SourceChunk) -> set[str]:
-    return {value.strip() for value in (source.subquery_id or "").split(",") if value.strip()}
-
-
 def document_aliases(title: str) -> list[str]:
     """Return conservative aliases for a requested document title."""
 
@@ -342,7 +370,7 @@ def document_identity_matches(requirement: dict[str, Any], candidate: SourceChun
     identity_tokens = set().union(*(_identifier_tokens(value) for value in identities)) if identities else set()
     for alias in aliases:
         normalized_alias = _normalized_identifier(alias)
-        if normalized_alias and any(normalized_alias in value for value in normalized_identities):
+        if normalized_alias and any(f" {normalized_alias} " in f" {value} " for value in normalized_identities):
             return True
         alias_tokens = _identifier_tokens(alias)
         shared = alias_tokens & identity_tokens
@@ -374,7 +402,8 @@ def _candidate_identity_strings(candidate: SourceChunk | dict[str, Any]) -> list
             value = provenance.get(key)
             if isinstance(value, str):
                 values.append(value)
-    return [value for value in values if value]
+    # A directory containing multiple studies does not name any one study.
+    return [re.split(r"[\\/]", value)[-1] for value in values if value]
 
 
 def _normalized_identifier(value: str) -> str:
@@ -448,14 +477,39 @@ def _terms(text: str) -> set[str]:
     }
 
 
-def _coverage(requirement: dict[str, Any] | str, evidence: str) -> float:
-    if isinstance(requirement, dict) and requirement.get("named_document"):
-        return evidence_need_coverage(requirement, evidence)
-    else:
-        required = _terms(str(requirement))
-    if not required:
+def _fact_terms(text: str) -> set[str]:
+    terms = set()
+    for term in re.findall(r"[\wµμ]+(?:[-.]\w+)*\+*", text.casefold()):
+        if term in LEDGER_STOPWORDS or (len(term) < 2 and not term.isdigit()):
+            continue
+        if len(term) > 4:
+            term = re.sub(r"(?:ings?|ed|s)$", "", term)
+        if term in {"embedding", "embedder", "embedd"}:
+            term = "embed"
+        if term in {"rerank", "ranking", "reranker"}:
+            term = "rank"
+        terms.add(term)
+    return terms
+
+
+def _fact_coverage(question: str, evidence: str) -> float:
+    """Conservative lexical check, excluding scope labels and question echoes."""
+    question = SCOPE_SUFFIX.sub("", SCOPE_PREFIX.sub("", question))
+    # A demo question or heading inside a document cannot answer itself.
+    lines = [line for line in evidence.splitlines() if not line.lstrip().startswith("#") and not line.rstrip(" \"'”").endswith("?")]
+    evidence = "\n".join(lines)
+    required = _fact_terms(question)
+    if not required or not evidence.strip():
         return 0.0
-    return len(required & _terms(evidence)) / len(required)
+    if not {s.casefold() for s in YEAR_OR_ID.findall(question)} <= {s.casefold() for s in YEAR_OR_ID.findall(evidence)}:
+        return 0.0
+    for unit in UNIT_REQUEST.findall(question):
+        if not re.search(rf"[\d.]\s*{re.escape(unit)}(?!\w)", evidence):
+            return 0.0
+    available = _fact_terms(evidence)
+    if not available.difference(required):
+        return 0.0
+    return len(required & available) / len(required)
 
 
 def _potential_conflicts(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:

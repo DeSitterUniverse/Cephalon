@@ -14,7 +14,7 @@ import numpy as np
 from .. import storage
 from ..config import EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID, EMBEDDING_MODEL_REVISION, RERANKER_LLAMA_CPP_REVISION, RERANKER_MODEL_ID, RERANKER_PRECISION, RERANKER_REVISION, RERANKER_SCORE_TYPE, RERANKER_WORKER_SHA256, embedding_config_hash
 from ..schemas import RagSettings, SourceChunk
-from . import document_scope, metrics
+from . import document_scope, lexical, metrics
 from . import observability
 from . import embedding_runtime, reranker_runtime
 from .context_assembly import assemble_hierarchical_context
@@ -165,15 +165,17 @@ def _get_embeddings_sync(app_state, role: str, texts: list[str]) -> list[list[fl
     dimension = getattr(app_state, "embedding_dim", EMBEDDING_DIMENSION)
     cache_keys = [hashlib.sha256(f"{model_id}\0{EMBEDDING_MODEL_REVISION}\0{embedding_config_hash()}\0{dimension}\0{role}\0{text}".encode("utf-8")).hexdigest() for text in normalized_texts]
     vectors: list[list[float] | None] = [None] * len(texts)
-    missing_indices: list[int] = []
+    missing_indices: dict[str, list[int]] = {}
     missing_texts: list[str] = []
     for index, cache_key in enumerate(cache_keys):
         if cache_key in cache:
             cache.move_to_end(cache_key)
             vectors[index] = list(cache[cache_key])
         else:
-            missing_indices.append(index)
-            missing_texts.append(normalized_texts[index])
+            if cache_key not in missing_indices:
+                missing_texts.append(normalized_texts[index])
+                missing_indices[cache_key] = []
+            missing_indices[cache_key].append(index)
 
     if missing_texts:
         configured_batch_size = getattr(app_state, "embedding_batch_size", EMBEDDING_INFERENCE_BATCH_SIZE)
@@ -190,11 +192,11 @@ def _get_embeddings_sync(app_state, role: str, texts: list[str]) -> list[list[fl
                 if len(batch) == 1:
                     raise
                 embedded.extend(_run_embedding_batch(app_state, role, [text])[0] for text in batch)
-        for index, vector in zip(missing_indices, embedded, strict=True):
-            cache_key = cache_keys[index]
+        for (cache_key, indices), vector in zip(missing_indices.items(), embedded, strict=True):
             cache[cache_key] = vector
             cache.move_to_end(cache_key)
-            vectors[index] = list(vector)
+            for index in indices:
+                vectors[index] = vector
         while len(cache) > EMBEDDING_CACHE_LIMIT:
             cache.popitem(last=False)
 
@@ -522,7 +524,7 @@ def hydrate_sources(app_state, results: list[dict], subquery_id: str | None = No
             source_kind=res.get("source_kind"),
             score=float(res.get("score", 0)),
             final_score=float(res["final_score"]) if res.get("final_score") is not None else float(res.get("score", 0)),
-            vector_score=float(res["_distance"]) if "_distance" in res and res["_distance"] is not None else None,
+            vector_score=res.get("vector_score") if res.get("vector_score") is not None else _distance_to_score(res.get("_distance")),
             rerank_score=float(res["rerank_score"]) if res.get("rerank_score") is not None else None,
             reranker_raw_score=float(res["reranker_raw_score"]) if res.get("reranker_raw_score") is not None else None,
             listwise_rank=int(res["listwise_rank"]) if res.get("listwise_rank") is not None else None,
@@ -620,22 +622,27 @@ def _merge_candidates(target: dict[str, dict], results: list[dict], subquery_id:
 
 async def _search_once(app_state, prompt: str, query_vector: list[float], settings: RagSettings) -> tuple[list[dict], str, dict[str, Any]]:
     table_name = vector_table_name(app_state)
-    index = ensure_retrieval_index(app_state)
+    index = getattr(app_state, "retrieval_index", None) or {}
     latency: dict[str, float] = {}
-    stage_started = time.perf_counter()
-    summary_results = _summary_dense_search(app_state, table_name, query_vector, max(4, settings.top_k // 3))
-    latency["summary_ms"] = round((time.perf_counter() - stage_started) * 1000, 2)
+
+    async def timed(stage, operation, *args):
+        started = time.perf_counter()
+        rows = await asyncio.to_thread(operation, app_state, *args)
+        latency[stage] = round((time.perf_counter() - started) * 1000, 2)
+        return rows
+
+    # Migrations and the startup probe own schema creation. These reads are
+    # independent and share the request's document selection via to_thread.
+    summary_results, dense_results, lexical_results = await asyncio.gather(
+        timed("summary_ms", _summary_dense_search, table_name, query_vector, max(4, settings.top_k // 3)),
+        timed("vector_ms", _dense_search, table_name, query_vector, settings.top_k),
+        timed("bm25_ms", _lexical_search, prompt, settings.top_k),
+    )
     summary_parent_rank = {
         result["parent_id"]: rank
         for rank, result in enumerate(summary_results, start=1)
         if result.get("parent_id")
     }
-    stage_started = time.perf_counter()
-    dense_results = _dense_search(app_state, table_name, query_vector, settings.top_k)
-    latency["vector_ms"] = round((time.perf_counter() - stage_started) * 1000, 2)
-    stage_started = time.perf_counter()
-    lexical_results = _lexical_search(app_state, prompt, settings.top_k)
-    latency["bm25_ms"] = round((time.perf_counter() - stage_started) * 1000, 2)
     _apply_summary_parent_boost(dense_results, summary_parent_rank)
     _apply_summary_parent_boost(lexical_results, summary_parent_rank)
     stage_started = time.perf_counter()
@@ -648,7 +655,7 @@ async def _search_once(app_state, prompt: str, query_vector: list[float], settin
         modes.append("dense")
     if lexical_results:
         modes.append("sqlite_fts5")
-    if not index.get("lexical_available"):
+    if not index.get("lexical_available", True):
         modes.append("lexical_unavailable")
     trace = {
         "summary_candidates": [_trace_candidate(row, rank) for rank, row in enumerate(summary_results, start=1)],
@@ -742,12 +749,20 @@ def _memory_dense_search(app_state, table_name: str, query_vector: list[float], 
     return results
 
 
-def _lexical_search(app_state, prompt: str, limit: int) -> list[dict]:
-    storage.ensure_chunks_fts(app_state.sqlite)
+def keyword_search(app_state, prompt: str, limit: int = 20) -> list[SourceChunk]:
+    """Search current local texts with no model or conversation memory access."""
+    rows = _lexical_search(app_state, prompt, max(0, min(limit, 100)), keyword=True)
+    return hydrate_sources(app_state, rows)
+
+
+def _lexical_search(app_state, prompt: str, limit: int, *, keyword: bool = False) -> list[dict]:
+    if limit <= 0 or not (getattr(app_state, "retrieval_index", None) or {}).get("lexical_available", True):
+        return []
+    query = lexical.compile_query(prompt, QUERY_STOPWORDS, keyword=keyword)
+    if query.expression == '""':
+        return []
     current, params = document_scope.current_filter()
-    rows = storage.fetchall(
-        app_state.sqlite,
-        f"""
+    sql = f"""
         SELECT
             chunks.id,
             chunks.doc_id,
@@ -763,34 +778,35 @@ def _lexical_search(app_state, prompt: str, limit: int) -> list[dict]:
         JOIN chunks ON chunks.id = chunks_fts.chunk_id
         JOIN documents ON documents.id = chunks.doc_id
         WHERE chunks_fts MATCH ? AND {current}
-        ORDER BY bm25_score
-        LIMIT ?
-        """,
-        (_fts_query(prompt), *params, limit),
-    )
+        ORDER BY bm25_score, chunks.id
+        """
+    # Match punctuation on the original text, then limit. FTS5 treats "C++"
+    # and "C#" identically and the first page can contain only wrong hits.
+    arguments = (query.expression, *params)
+    if not query.exact:
+        sql += " LIMIT ?"
+        arguments = (*arguments, limit)
     results = []
-    for rank, row in enumerate(rows, start=1):
-        item = {key: row[key] for key in row.keys()}
-        item["lexical_rank"] = rank
-        item["lexical_score"] = float(item["bm25_score"])
-        item["score"] = -float(item["bm25_score"])
-        results.append(item)
+    with storage.SQLITE_LOCK:
+        cursor = app_state.sqlite.execute(sql, arguments)
+        try:
+            for row in cursor:
+                if not query.matches(row["text"]):
+                    continue
+                item = dict(row)
+                item["lexical_rank"] = len(results) + 1
+                item["lexical_score"] = float(item["bm25_score"])
+                item["score"] = -float(item["bm25_score"])
+                results.append(item)
+                if len(results) == limit:
+                    break
+        finally:
+            cursor.close()
     return results
 
 
 def _fts_query(prompt: str) -> str:
-    raw_terms = [term.lower() for term in re.findall(r"[\w]+", prompt, flags=re.UNICODE)]
-    terms: list[str] = []
-    for term in raw_terms:
-        if len(term) < 3 or term in QUERY_STOPWORDS:
-            continue
-        terms.append(term)
-        if term.endswith("s") and len(term) > 4:
-            terms.append(term[:-1])
-    if not terms:
-        return '""'
-    unique_terms = list(dict.fromkeys(terms))
-    return " OR ".join(f"{term}*" for term in unique_terms[:24])
+    return lexical.compile_query(prompt, QUERY_STOPWORDS, keyword=False).expression
 
 
 def _fuse_rrf(dense_results: list[dict], lexical_results: list[dict], limit: int) -> list[dict]:
@@ -892,8 +908,8 @@ def compress_context(
     candidates: list[dict[str, Any]] = []
     for source in sources:
         for block_type, text in split_context_blocks(source.text):
-            relevance = _sentence_relevance(query_terms, text)
             block_terms = _term_set(text)
+            relevance = len(query_terms & block_terms) / max(1, len(query_terms | block_terms))
             requirement_coverage = {
                 requirement_id: len(terms & block_terms) / len(terms) if terms else 0.0
                 for requirement_id, terms in requirement_terms.items()
@@ -902,6 +918,7 @@ def compress_context(
             candidates.append({
                 "source_id": source.source_id,
                 "sentence": text,
+                "terms": block_terms,
                 "block_type": block_type,
                 "rank": source.rank,
                 "score": relevance + (source.score * 0.08) + (1.0 / max(source.rank, 1) * 0.04) + preservation_bonus,
@@ -941,7 +958,7 @@ def compress_context(
         reserved = max(matching, key=lambda item: item["score"])
         kept.append(reserved)
         remaining.remove(reserved)
-        terms = _term_set(reserved["sentence"])
+        terms = reserved["terms"]
         seen_terms.update(terms)
         represented_sources.add(reserved["source_id"])
         covered_requirements.add(requirement["id"])
@@ -951,7 +968,7 @@ def compress_context(
         best = None
         best_value = float("-inf")
         for candidate in remaining:
-            terms = _term_set(candidate["sentence"])
+            terms = candidate["terms"]
             overlap = len(terms & seen_terms) / max(len(terms), 1)
             new_requirement = max(
                 (
@@ -968,7 +985,7 @@ def compress_context(
         if best is None:
             break
         candidate = best
-        terms = _term_set(candidate["sentence"])
+        terms = candidate["terms"]
         overlap = len(terms & seen_terms) / max(len(terms), 1)
         covers_new = any(
             requirement_id not in covered_requirements
@@ -1092,7 +1109,9 @@ def _compress_context_legacy(
     }, {key: "\n".join(value) for key, value in evidence_by_source.items()}
 
 
-def confidence_from_sources(sources: list[SourceChunk], settings: RagSettings | None = None) -> dict[str, Any]:
+def confidence_from_sources(
+    sources: list[SourceChunk], settings: RagSettings | None = None, *, ledger: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     thresholds = None
     if settings is not None:
         thresholds = {
@@ -1101,7 +1120,7 @@ def confidence_from_sources(sources: list[SourceChunk], settings: RagSettings | 
             "min_vector_score": settings.no_answer_min_vector_score,
             "min_source_count": settings.no_answer_min_source_count,
         }
-    return observability.no_answer_diagnostics(sources, thresholds)
+    return observability.no_answer_diagnostics(sources, thresholds, ledger=ledger)
 
 
 async def retrieve_context(app_state, prompt: str, query_vector: list[float], settings: RagSettings) -> tuple[str, list[SourceChunk], dict[str, Any]]:
@@ -1120,6 +1139,7 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
     started = time.perf_counter()
     query_id = str(uuid.uuid4())
     context_chunks: list[str] = []
+    memory_context: list[str] = []
     all_sources: list[SourceChunk] = []
     compression_inputs: list[CompressionSource] = []
     search_modes: list[str] = []
@@ -1197,7 +1217,7 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
         # remembered conversations can consume a context slot for a document
         # question even when the caller explicitly turned memory off.
         use_memory = settings.conversation_memory and not document_scope.is_restricted()
-        memory_results = _memory_dense_search(app_state, table_name, query_vector) if use_memory else []
+        memory_results = await asyncio.to_thread(_memory_dense_search, app_state, table_name, query_vector) if use_memory else []
         if memory_results:
             _merge_candidates(merged_candidates, memory_results, "memory")
             trace["memory_candidates"] = [_trace_candidate(row, rank) for rank, row in enumerate(memory_results, start=1)]
@@ -1347,9 +1367,9 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
                     raise _IndexChanged("A selected passage is no longer indexed. Retry the query.")
                 continue
             if res["doc_id"] == CORE_MEMORY_DOC_ID:
-                context_chunks.append(format_source_context(source.source_id or "S1", "Past conversation", res["id"], res["text"]))
-                if source:
-                    source.evidence_text = res["text"].strip()
+                memory_context.append(format_source_context(source.source_id or "S1", "Past conversation", res["id"], res["text"]))
+                context_chunks.append(memory_context[-1])
+                source.evidence_text = res["text"].strip()
                 continue
             label = source.doc_name if source else "Unknown"
             if location := source_location_label(source):
@@ -1468,25 +1488,12 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
             coverage_aware=settings.coverage_selection,
         )
         if compressed_context:
-            memory_context = [chunk for chunk in context_chunks if "Past conversation" in chunk]
             context_chunks = memory_context + [compressed_context]
             for source in all_sources:
-                compressed_evidence = evidence_by_source.get(source.source_id or "")
-                deterministic_values = source.provenance.get("requested_unit_candidates", [])
-                if deterministic_values:
-                    deterministic_prefix = (
-                        "Deterministic requested-unit matches in this named-document text "
-                        f"(all remain candidates): {'; '.join(str(value) for value in deterministic_values)}."
-                    )
-                    source.evidence_text = "\n".join(
-                        part for part in (deterministic_prefix, compressed_evidence) if part
-                    )
-                elif source.source_kind == "table" and source.evidence_text:
-                    source.evidence_text = "\n".join(
-                        part for part in (source.evidence_text, compressed_evidence) if part
-                    )
-                else:
-                    source.evidence_text = compressed_evidence
+                if source.doc_id != CORE_MEMORY_DOC_ID:
+                    # An explicit empty string means compression omitted this
+                    # source. None would permit consumers to reuse its snippet.
+                    source.evidence_text = evidence_by_source.get(source.source_id or "", "")
     else:
         compression_stats = {"input_sentences": 0, "kept_sentences": 0, "context_relevance": 0.0}
 
@@ -1498,7 +1505,7 @@ async def _retrieve_current_context(app_state, prompt: str, query_vector: list[f
         else {"ledger_id": query_id, "state": "disabled", "retrieval_round": 0, "requirements": [], "evidence": [], "conflicts": [], "summary": {}}
     )
     _mark_sources_retrieved(app_state, all_sources)
-    confidence = confidence_from_sources(all_sources, settings)
+    confidence = confidence_from_sources(all_sources, settings, ledger=ledger)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     trace["retrieval_mode"] = "+".join(search_modes) if search_modes else "empty"
     trace["reranker_degraded"] = bool(trace["fused_candidates"] and not any(

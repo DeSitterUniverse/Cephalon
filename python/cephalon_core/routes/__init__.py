@@ -615,6 +615,7 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                 )
             query_meta["retrieval_scope"] = req.retrieval_scope
             query_meta["response_effort"] = req.response_effort
+            query_meta["reranker_degraded"] = bool((query_meta.get("trace") or {}).get("reranker_degraded"))
             if rag_settings.trace_persistence and query_meta.get("trace"):
                 storage.save_retrieval_trace(app_state.sqlite, query_meta["trace"])
             conversation_id = req.conversation_id

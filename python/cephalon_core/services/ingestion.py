@@ -497,8 +497,9 @@ async def _embed_many(app_state, texts: list[str], *, progress: ProgressCallback
         return [await get_document_embedding(app_state, text) for text in texts]
     vectors: list[list[float]] = []
     last_progress = 65
-    for start in range(0, len(texts), 16):
-        vectors.extend(await get_document_embeddings(app_state, texts[start:start + 16]))
+    batch_size = max(1, min(128, int(getattr(app_state, "embedding_batch_size", 16))))
+    for start in range(0, len(texts), batch_size):
+        vectors.extend(await get_document_embeddings(app_state, texts[start:start + batch_size]))
         current_progress = 65 + int(24 * len(vectors) / len(texts))
         if current_progress > last_progress:
             await _report_progress(progress, "embedding", current_progress)

@@ -34,6 +34,12 @@ def test_progress_is_read_only(library):
     assert db.total_changes == before
 
 
+def test_reader_can_search_offline_before_models_are_installed(library):
+    assert library.app.state.retrieval_error
+    assert library.get("/documents/search", params={"q": "C++"}).json() == {"sources": []}
+    assert library.get("/documents/search?q=foo&limit=-1").status_code == 422
+
+
 @pytest.mark.parametrize("ids", [[], ["doc"], ["missing"]])
 def test_explicit_selection_cannot_fall_back_to_entire_library(library, ids):
     library.app.state.retrieval_error = None

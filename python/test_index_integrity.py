@@ -213,3 +213,70 @@ def test_reindex_during_reranking_retries_without_returning_old_context(library,
     assert calls == [[blocked], [valid]]
     assert [source.doc_id for source in sources] == [valid]
     assert "obsolete" not in context
+
+
+def test_exact_keyword_search_works_without_models_or_fts_operators(library, tmp_path):
+    target = index(
+        library, tmp_path / "paper.md",
+        "IL-6 concentration was measured at pH < 7 using C++. DOI 10.1234/xyz.1. A double blind trial.",
+    )
+    other = index(
+        library, tmp_path / "control.md",
+        "IL 6 concentration at pH > 7 with C#. DOI 10.1234/xyz-1. A double open blind trial.",
+    )
+    library.retrieval_error = "Embedder offline"
+    for prompt in ("IL-6", "pH < 7", "pH<7", "C++", "10.1234/xyz.1", '"double blind"'):
+        hits = retrieval.keyword_search(library, prompt, limit=1)
+        assert [source.doc_id for source in hits] == [target], prompt
+        assert hits[0].lexical_score is not None
+        assert hits[0].vector_score is None and hits[0].rerank_score is None
+        with document_scope.selected_documents([other]):
+            assert not retrieval.keyword_search(library, prompt), prompt
+    assert [source.doc_id for source in retrieval.keyword_search(library, "C#")] == [other]
+    for prompt in ("AND OR NOT", '""', "   ", "C++ OR (", 'NEAR(x) NOT "'):
+        assert not retrieval.keyword_search(library, prompt)
+
+
+def test_vector_similarity_has_same_direction_in_trace_and_sources(library, tmp_path):
+    nearest = index(library, tmp_path / "close.md", "Aurora obsolete passage.")
+    farthest = index(library, tmp_path / "far.md", "Aurora background passage.")
+    _, sources, meta = retrieve(library, "aurora", rerank_top_n=2)
+    scores = {source.doc_id: source.vector_score for source in sources}
+    assert scores == {row["doc_id"]: row["vector_score"] for row in meta["trace"]["vector_candidates"]}
+    assert scores[nearest] == 1.0
+    assert 0 < scores[farthest] < scores[nearest]
+
+
+def test_embedding_batch_deduplicates_text_without_changing_order_or_role(library, monkeypatch):
+    calls = []
+
+    def embed(_state, role, texts):
+        calls.append((role, texts))
+        return [QUERY if text == "one" else DISTANT for text in texts]
+
+    monkeypatch.setattr(embedding_runtime, "embed", embed)
+    vectors = asyncio.run(retrieval.get_document_embeddings(library, ["one", "two", " one  ", "two"]))
+    assert vectors == [QUERY, DISTANT, QUERY, DISTANT]
+    assert asyncio.run(retrieval.get_query_embedding(library, "one")) == QUERY
+    assert calls == [("document", ["one", "two"]), ("query", ["one"])]
+
+
+def test_compressed_evidence_excludes_dropped_sentences_and_keeps_memory(library, tmp_path, monkeypatch):
+    paper = index(library, tmp_path / "source.md", "Aurora is present in this document.")
+    index(library, tmp_path / "unrelated.md", "Aurora is also described in the second document.")
+    memory = {
+        "id": "memory", "doc_id": "core_memory", "source_kind": "memory",
+        "text": "Past conversation about aurora.", "score": 0.65, "dense_rank": 1,
+    }
+    monkeypatch.setattr(retrieval, "_memory_dense_search", lambda *_: [memory])
+
+    def compress(_prompt, candidates, **_kwargs):
+        selected = next(item for item in candidates if item.doc_id == paper)
+        return f"[[src:{selected.source_id}]] Aurora is present.", {}, {selected.source_id: "Aurora is present."}
+
+    monkeypatch.setattr(retrieval, "compress_context", compress)
+    context, sources, _ = retrieve(library, "aurora", rerank_top_n=3, conversation_memory=True)
+    evidence = {source.doc_id: source.evidence_text for source in sources}
+    assert evidence[paper] == "Aurora is present."
+    assert evidence["core_memory"] == memory["text"] and memory["text"] in context
+    assert "" in evidence.values() and "second document" not in context
