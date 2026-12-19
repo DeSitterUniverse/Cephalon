@@ -38,8 +38,11 @@ GROUNDED_INSTRUCTION = (
 )
 EXTERNAL_CITATIONS = "Cite all and only the supporting sources after each fact using their exact tags, e.g. [[src:S1]]."
 MANAGED_CITATIONS = (
-    "Lead with the answer. Use one claim per sentence or bullet. Immediately after each claim, "
-    "place all and only its supporting source tags inline. Copy tags exactly, e.g. [[src:S1]]."
+    "Lead with the answer. For a single finding, give one or two sentences unless asked for detail. "
+    "For comparisons, address each requested source. Omit tangents. Use one claim per sentence. "
+    "Immediately after each claim, cite the most direct passage inline, e.g. [[src:S1]]. "
+    "Prefer the authors’ own statement in context. Add tags when distinct evidence is needed. "
+    "Copy tags exactly and keep qualifiers with their findings."
 )
 DRAFT_INSTRUCTION = (
     "Produce a concise candidate answer. Include the supported claims, their citations and any gaps. "
