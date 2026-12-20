@@ -2,8 +2,11 @@ import os
 import sys
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from . import storage
 from .config import Settings, settings
@@ -80,6 +83,17 @@ def create_app(app_settings: Settings | None = None, *, api_token: str | None = 
             app.state.sqlite.close()
 
     app = FastAPI(lifespan=lifespan, title="Cephalon API")
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # The default 422 response includes the rejected input, sometimes the
+        # entire settings body. Never reflect credentials back to the desktop.
+        if request.method == "PUT" and request.url.path.rstrip("/") == "/models/server":
+            return JSONResponse(status_code=422, content={
+                "detail": "Check the server address, provider, model ID, context limit and credential.",
+            })
+        return await request_validation_exception_handler(request, exc)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.cors_origins,

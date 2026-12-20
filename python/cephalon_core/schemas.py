@@ -1,7 +1,7 @@
 from typing import Any, Literal, Self
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
-from urllib.parse import urlparse
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, field_validator, model_validator
+from urllib.parse import urlparse, urlsplit
 
 
 class Message(BaseModel):
@@ -127,12 +127,20 @@ class LoadModelRequest(BaseModel):
     model: str = ""
 
 
-class LlamaServerSettings(BaseModel):
+class LlamaServerSettings(BaseModel, frozen=True):
     managed: bool = False
+    api_format: Literal["llama_cpp", "openai", "compatible"] = "llama_cpp"
+    # A credential belongs to this immutable destination for one process only.
+    # Settings, API responses and event payloads all use Pydantic serialization.
+    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     server_url: str = "http://127.0.0.1:8080"
     allow_remote: bool = False
     model_name: str = "External llama.cpp server"
     context_tokens: int | None = None
+
+    @property
+    def cloud(self) -> bool:
+        return self.api_format != "llama_cpp"
 
     @field_validator("server_url")
     @classmethod
@@ -141,11 +149,39 @@ class LlamaServerSettings(BaseModel):
         parsed = urlparse(clean)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError("server_url must be a complete http:// or https:// URL, including its port.")
-        if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        if parsed.username is not None or parsed.password is not None or "?" in clean or "#" in clean:
             raise ValueError("Server URLs cannot include credentials, a query or fragment.")
         if any(char.isspace() or char == "\\" for char in clean) or parsed.port == 0:
             raise ValueError("Invalid server URL.")
         return clean
+
+    @model_validator(mode="after")
+    def validate_provider(self) -> Self:
+        if not self.cloud:
+            if self.api_key is not None:
+                raise ValueError("Only Cloud API settings accept a key.")
+            return self
+        if self.managed or not self.context_tokens or self.model_name == "External llama.cpp server":
+            raise ValueError("Choose a cloud model ID and its context limit.")
+        if self.api_format == "openai" and self.server_url != "https://api.openai.com/v1":
+            raise ValueError("Use the official OpenAI API base URL.")
+        endpoint = urlsplit(self.server_url)
+        if not self.local and endpoint.scheme != "https":
+            raise ValueError("Remote cloud APIs require HTTPS.")
+        if not self.server_url.isascii() or not self.server_url.isprintable():
+            raise ValueError("Use a printable ASCII API base URL.")
+        if any(part in {".", ".."} for part in endpoint.path.split("/")) or "%" in self.server_url:
+            raise ValueError("Use a plain API base URL without path traversal or URL escapes.")
+        if endpoint.path.lower().endswith(("/chat/completions", "/responses", "/models")):
+            raise ValueError("Enter the API base URL, excluding the operation name.")
+        return self
+
+    @property
+    def api_base(self) -> str:
+        """Cloud settings name a versioned base. Bare server origins default to v1."""
+        if self.cloud and urlsplit(self.server_url).path:
+            return self.server_url
+        return self.server_url + "/v1"
 
     @property
     def local(self) -> bool:

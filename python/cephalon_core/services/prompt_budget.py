@@ -116,7 +116,7 @@ def counter_for(app_state) -> RenderedTokenCounter:
     endpoint = server.server_url
     # Feature detection should never send extra copies of a local library to
     # an arbitrary remote OpenAI-compatible endpoint.
-    if urlsplit(endpoint).hostname not in {"127.0.0.1", "::1", "localhost"}:
+    if server.cloud or urlsplit(endpoint).hostname not in {"127.0.0.1", "::1", "localhost"}:
         return RenderedTokenCounter("", model)
     if chat_privacy.private():
         return RenderedTokenCounter(endpoint, model, models.server_headers(app_state, server))

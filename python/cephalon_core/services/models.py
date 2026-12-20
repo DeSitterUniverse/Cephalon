@@ -1,5 +1,6 @@
 import json
 from contextlib import nullcontext
+from http.client import HTTPException as HTTPProtocolError
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
@@ -12,6 +13,7 @@ from .inference_http import urlopen
 
 
 SERVER_LOADING_STATUSES = {"loading", "starting", "initializing", "busy"}
+MAX_MODEL_CATALOG_BYTES = 4 * 1024 * 1024
 
 
 def server_settings(app_state) -> LlamaServerSettings:
@@ -36,7 +38,48 @@ def approved_server(app_state) -> LlamaServerSettings:
 
 
 def server_headers(app_state, config: LlamaServerSettings) -> dict[str, str]:
+    if config.cloud:
+        if not config.api_key:
+            raise RuntimeError("Enter the API key in Chat model settings for this session.")
+        return {"Authorization": f"Bearer {config.api_key.get_secret_value()}"}
     return managed_chat.headers(app_state) if config.managed else {}
+
+
+def cloud_error(status: int) -> str:
+    # Remote responses can reflect credentials, excerpts and third-party HTML.
+    # Only the numeric status is safe to send to the UI or persist in a trace.
+    advice = {
+        400: "Check the model, context limit and Chat Completions support.",
+        401: "Enter a valid API key in Chat model settings.",
+        403: "Check API key permissions and access to the selected model.",
+        404: "Check the API base URL and model ID.",
+        429: "Check the provider's quota or wait before trying again.",
+    }.get(status, "Check the service or try again later.")
+    return f"Cloud API returned HTTP {status}. {advice}"
+
+
+def _connect_cloud(app_state) -> None:
+    """An explicit, prompt-free probe. Never generate a billable test answer."""
+    config = approved_server(app_state)
+    request = Request(f"{config.api_base}/models", headers=server_headers(app_state, config))
+    try:
+        with urlopen(request, timeout=10) as response:
+            body = response.read(MAX_MODEL_CATALOG_BYTES + 1)
+            if len(body) > MAX_MODEL_CATALOG_BYTES:
+                raise RuntimeError("Cloud API model list exceeded 4 MiB.")
+            catalog = json.loads(body)
+    except HTTPError as exc:
+        exc.close()
+        raise RuntimeError(cloud_error(exc.code)) from None
+    except (OSError, HTTPProtocolError):
+        raise RuntimeError("Could not reach the cloud API. Check the network and server address.") from None
+    except ValueError:
+        raise RuntimeError("Expected a JSON model list. Check the API base URL.") from None
+    entries = catalog.get("data") if isinstance(catalog, dict) else None
+    if not isinstance(entries, list):
+        raise RuntimeError("The API must return an OpenAI-compatible model list from /models.")
+    if not any(isinstance(entry, dict) and entry.get("id") == config.model_name for entry in entries):
+        raise RuntimeError("The selected model ID was absent from the API model list. Check spelling and access.")
 
 
 def _server_request(app_state, path: str, *, timeout: float = 2.0) -> dict:
@@ -145,6 +188,19 @@ def llama_backend_info(app_state, *, probe: bool = False) -> dict:
         "vulkan_required": False,
         "gpu_backend_available": None,
     }
+    if config.cloud:
+        # Status polling should never contact a provider. The user explicitly
+        # connects once, even when the address was saved on a previous run.
+        connected = bool(getattr(app_state, "active_model_name", None))
+        info.update(
+            provider=config.api_format,
+            backend_label="OpenAI" if config.api_format == "openai" else "OpenAI-compatible API",
+            api_key_set=bool(config.api_key),
+            server_available=True if connected else None,
+            server_status="ok" if connected else "offline",
+            server_error=getattr(app_state, "last_model_load_error", None),
+        )
+        return info
     if config.managed:
         info.update(managed_chat.status(app_state))
         if info["server_status"] != "ok":
@@ -182,6 +238,12 @@ def model_inventory(app_state) -> dict:
 
 def ensure_server_connected(app_state, requested_model: str = "") -> None:
     config = server_settings(app_state)
+    if config.cloud:
+        if not config.api_key or getattr(app_state, "active_model_name", None) != config.model_name:
+            raise HTTPException(status_code=409, detail="Connect the cloud API in Chat model settings first.")
+        if requested_model and requested_model != config.model_name:
+            raise HTTPException(status_code=409, detail="The selected model changed. Refresh before sending.")
+        return
     try:
         _server_request(app_state, "/health")
     except RuntimeError as exc:
@@ -202,15 +264,20 @@ def load_llm(app_state, _model_name: str = "") -> None:
     guard = runtime.exclusive() if runtime is not None else nullcontext()
     with guard:
         config = server_settings(app_state)
+        if config.cloud and not config.api_key:
+            raise HTTPException(status_code=409, detail="Enter the API key in Chat model settings for this session.")
         try:
             if config.managed:
                 managed_chat.start(app_state)
-            _server_request(app_state, "/health")
+            if config.cloud:
+                _connect_cloud(app_state)
+            else:
+                _server_request(app_state, "/health")
         except RuntimeError as exc:
             mark_model_error(app_state, str(exc), disconnect=True)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         app_state.llm = None
-        name, actual = _model_properties(app_state)
+        name, actual = (config.model_name, None) if config.cloud else _model_properties(app_state)
         app_state.active_model_name = config.model_name if config.managed else name
         limits = [limit for limit in (actual, config.context_tokens) if limit]
         app_state.active_context_tokens = min(limits) if limits else None

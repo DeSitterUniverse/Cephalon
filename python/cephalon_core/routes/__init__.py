@@ -348,6 +348,11 @@ async def put_llama_server_settings(request: Request, server_settings: LlamaServ
     app_state = state(request)
     if server_settings.managed:
         server_settings = managed_chat.defaults(app_state.settings)
+    elif server_settings.cloud:
+        key = server_settings.api_key.get_secret_value() if server_settings.api_key else ""
+        if not key or len(key) > 4096 or not key.isascii() or not key.isprintable() or " " in key:
+            raise HTTPException(status_code=422, detail="Enter a valid API key for this session.")
+        server_settings = server_settings.model_copy(update={"server_url": server_settings.api_base})
     if not server_settings.local and not server_settings.allow_remote:
         raise HTTPException(status_code=422, detail="Approve sending prompts and documents to this remote server first.")
 
