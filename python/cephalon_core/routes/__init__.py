@@ -5,11 +5,12 @@ import re
 import time
 import uuid
 from collections.abc import Iterator
+from contextlib import aclosing
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from .. import chat_store, storage
-from ..services import chat_privacy, managed_chat, page_ocr
+from ..services import adaptive_research, chat_privacy, local_vision, managed_chat, page_ocr, study_evidence
 from ..schemas import EvalRunRequest, IngestRequest, LlamaServerSettings, LoadModelRequest, QueryRequest, RagSettings
 from ..services import document_scope, embedding_runtime, evaluation, generation, ingestion, metrics, models, observability, reranker_runtime, retrieval, retrieval_control, support
 from ..services.claim_verification import strip_hidden_reasoning
@@ -41,6 +42,23 @@ def state(request: Request):
 
 def _retrieval_index_unavailable(app_state, document_ids=None) -> bool:
     return not document_scope.has_current_documents(app_state.sqlite, document_ids)
+
+
+def _check_reviewed_documents(conn, req: QueryRequest, *, preflight: bool = False) -> None:
+    versions = req.expected_document_versions
+    if versions is None:
+        return
+    # A reviewed paper may have no packed passages. Check the entire selection,
+    # including papers that would be invisible to sources_current.
+    current = document_scope.current_documents(conn, (v.document_id for v in versions))
+    for version in versions:
+        row = current.get(version.document_id)
+        if (row is None or row["content_hash"] != version.content_hash
+                or row["active_generation"] != version.active_generation):
+            message = "Reviewed papers changed. Run the review again and draft a new comparison."
+            if preflight:
+                raise HTTPException(status_code=409, detail=message)
+            raise RuntimeError(message)
 
 
 def _ensure_query_model_loaded(app_state, requested_model: str) -> None:
@@ -186,6 +204,7 @@ def health(request: Request):
         },
         "retrieval_stack": reranker_runtime.model_status(app_state),
         "ocr": page_ocr.status(),
+        "local_vision": local_vision.status(app_state),
     }
 
 
@@ -333,7 +352,7 @@ async def unload_model(request: Request):
         if not app_state.llama_server_settings.managed:
             raise HTTPException(status_code=409, detail="Cephalon can only stop its own local model.")
         if app_state.active_queries:
-            raise HTTPException(status_code=409, detail="Finish or stop the current answer before unloading Qwen.")
+            raise HTTPException(status_code=409, detail="Finish or stop the current answer before unloading the model.")
         await asyncio.to_thread(stop)
     return {"status": "stopped"}
 
@@ -347,7 +366,7 @@ def get_llama_server_settings(request: Request):
 async def put_llama_server_settings(request: Request, server_settings: LlamaServerSettings):
     app_state = state(request)
     if server_settings.managed:
-        server_settings = managed_chat.defaults(app_state.settings)
+        server_settings = managed_chat.defaults(app_state.settings, server_settings.managed_model)
     elif server_settings.cloud:
         key = server_settings.api_key.get_secret_value() if server_settings.api_key else ""
         if not key or len(key) > 4096 or not key.isascii() or not key.isprintable() or " " in key:
@@ -359,7 +378,7 @@ async def put_llama_server_settings(request: Request, server_settings: LlamaServ
     def switch():
         with app_state.model_runtime.exclusive():
             saved = storage.save_llama_server_settings(app_state.sqlite, server_settings)
-            if not saved.managed:
+            if not saved.managed or saved.managed_model != app_state.llama_server_settings.managed_model:
                 managed_chat.stop(app_state)
             app_state.llama_server_settings = saved
             models.reset_connection(app_state)
@@ -523,13 +542,17 @@ async def export_metrics(request: Request):
         return {"status": "failed", "path": None, "error": str(error)}
 
 
-async def _retrieve_for_turn(app_state, req, settings, history):
+async def _retrieve_for_turn(app_state, req, settings, history, *, progress=None):
     with chat_privacy.retention(req.private), document_scope.selected_documents(req.document_ids):
         vector = await retrieval.get_query_embedding(app_state, req.prompt)
         context, sources, meta = await retrieval_control.retrieve_with_gap_control(
             app_state, req.prompt, vector, settings,
             enable_gap_round=req.response_effort == "thorough" and settings.gap_retrieval,
         )
+        if req.response_effort == "research":
+            sources = await adaptive_research.refine(
+                app_state, req.prompt, sources, settings, meta, progress or (lambda _: None),
+            )
         context, sources = await asyncio.to_thread(
             generation.prepare_answer_evidence, app_state, req.prompt, context, sources,
             history, settings, meta, response_effort=req.response_effort,
@@ -555,6 +578,32 @@ async def _wait_for_retrieval(request, cancellation, operation):
             await asyncio.gather(task, return_exceptions=True)
 
 
+async def _research_steps(request, cancellation, app_state, req, settings, history):
+    """Forward progress during the search, with the existing Stop/disconnect guard."""
+    updates = asyncio.Queue(maxsize=adaptive_research.MAX_SEARCHES + 3)
+
+    async def retrieve():
+        async with asyncio.timeout(adaptive_research.RETRIEVAL_SECONDS):
+            return await _wait_for_retrieval(
+                request, cancellation,
+                _retrieve_for_turn(app_state, req, settings, history, progress=updates.put_nowait),
+            )
+
+    task = asyncio.create_task(retrieve())
+    task.add_done_callback(lambda _: updates.put_nowait(None))
+    try:
+        while event := await updates.get():
+            yield event, None
+        try:
+            yield None, task.result()
+        except TimeoutError:
+            raise RuntimeError("Research retrieval exceeded its time budget. Try a smaller selection.") from None
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @router.post("/query")
 async def chat_and_remember(request: Request, req: QueryRequest):
     app_state = state(request)
@@ -563,7 +612,7 @@ async def chat_and_remember(request: Request, req: QueryRequest):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt is required.")
     if not req.model.strip():
-        raise HTTPException(status_code=400, detail="Start Qwen or connect a chat server before querying.")
+        raise HTTPException(status_code=400, detail="Start the local model or connect a chat server before querying.")
 
     if req.private and (req.conversation_id or req.regenerate_message_id):
         raise HTTPException(status_code=400, detail="A private session cannot modify a saved conversation.")
@@ -579,6 +628,10 @@ async def chat_and_remember(request: Request, req: QueryRequest):
         if not fork:
             raise HTTPException(status_code=409, detail="The question does not match the selected answer.")
     base_rag_settings = req.settings or storage.get_rag_settings(app_state.sqlite)
+    research = req.response_effort == "research"
+    if research:
+        # Past chat can describe the question, but cannot serve as study evidence.
+        base_rag_settings = base_rag_settings.model_copy(update={"evidence_required": True, "conversation_memory": False})
     retrieval_route = plan_retrieval_route(
         req.prompt,
         req.retrieval_scope,
@@ -589,6 +642,7 @@ async def chat_and_remember(request: Request, req: QueryRequest):
         rag_settings = rag_settings.model_copy(update={"conversation_memory": False})
     if req.private:
         rag_settings = rag_settings.model_copy(update={"conversation_memory": False, "trace_persistence": False})
+    _check_reviewed_documents(app_state.sqlite, req, preflight=True)
     if retrieval_route["retrieve"] and getattr(app_state, "retrieval_error", None):
         raise HTTPException(status_code=503, detail=app_state.retrieval_error)
     if retrieval_route["retrieve"] and _retrieval_index_unavailable(app_state, req.document_ids):
@@ -601,6 +655,7 @@ async def chat_and_remember(request: Request, req: QueryRequest):
         if request_id in app_state.active_queries:
             raise HTTPException(status_code=409, detail="Query request ID is already active.")
         await asyncio.to_thread(_ensure_query_model_loaded, app_state, req.model)
+        _check_reviewed_documents(app_state.sqlite, req, preflight=True)
         app_state.active_queries[request_id] = cancellation
 
     async def response_stream():
@@ -612,9 +667,16 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             yield _sse("phase", {"phase": "routing"})
             if retrieval_route["retrieve"]:
                 yield _sse("phase", {"phase": "retrieving"})
-                result = await _wait_for_retrieval(
-                    request, cancellation, _retrieve_for_turn(app_state, req, rag_settings, history),
-                )
+                if research:
+                    steps = _research_steps(request, cancellation, app_state, req, rag_settings, history)
+                    async with aclosing(steps):
+                        async for phase, result in steps:
+                            if phase:
+                                yield _sse("phase", phase)
+                else:
+                    result = await _wait_for_retrieval(
+                        request, cancellation, _retrieve_for_turn(app_state, req, rag_settings, history),
+                    )
                 if result is None or cancellation.is_cancelled():
                     return
                 context, sources, query_meta = result
@@ -628,36 +690,48 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             query_meta["retrieval_scope"] = req.retrieval_scope
             query_meta["response_effort"] = req.response_effort
             query_meta["reranker_degraded"] = bool((query_meta.get("trace") or {}).get("reranker_degraded"))
-            conversation_id = req.conversation_id
-            if req.private:
-                conversation_id = str(uuid.uuid4())
-                user_message_id = str(uuid.uuid4())
-            elif fork:
-                conversation_id = str(uuid.uuid4())
-                user_message_id = fork.new_question_id
-            else:
-                if conversation_id:
-                    storage.execute(
-                        app_state.sqlite,
-                        "UPDATE conversations SET title = ? WHERE id = ? AND title = 'New chat'",
-                        (_conversation_title(req.prompt), conversation_id),
-                    )
+            turn_settings = {
+                **rag_settings.model_dump(),
+                "retrieval_scope": req.retrieval_scope,
+                "response_effort": req.response_effort,
+                "document_ids": req.document_ids,
+            }
+            # Keep publication from replacing a reviewed revision between
+            # checking it and writing history. Never hold the lock over a yield.
+            with storage.SQLITE_LOCK:
+                _check_reviewed_documents(app_state.sqlite, req)
+                conversation_id = req.conversation_id
+                if req.private:
+                    conversation_id = str(uuid.uuid4())
+                    user_message_id = str(uuid.uuid4())
+                elif fork:
+                    conversation_id = str(uuid.uuid4())
+                    user_message_id = fork.new_question_id
                 else:
-                    conversation_id = storage.create_conversation(app_state.sqlite, _conversation_title(req.prompt))["id"]
-                user_message_id = storage.append_message(
-                    app_state.sqlite, conversation_id, "user", req.prompt, model=req.model,
-                    settings={**rag_settings.model_dump(), "retrieval_scope": req.retrieval_scope,
-                              "response_effort": req.response_effort, "document_ids": req.document_ids},
-                )["id"]
+                    if conversation_id:
+                        storage.execute(
+                            app_state.sqlite,
+                            "UPDATE conversations SET title = ? WHERE id = ? AND title = 'New chat'",
+                            (_conversation_title(req.prompt), conversation_id),
+                        )
+                    else:
+                        conversation_id = storage.create_conversation(app_state.sqlite, _conversation_title(req.prompt))["id"]
+                    user_message_id = storage.append_message(
+                        app_state.sqlite, conversation_id, "user", req.prompt, model=req.model, settings=turn_settings,
+                    )["id"]
             for subquery in query_meta["subqueries"]:
                 yield _sse("subquery", subquery)
             yield _sse("conversation", {"conversation_id": conversation_id, "user_message_id": user_message_id})
             for source in sources:
+                _check_reviewed_documents(app_state.sqlite, req)
                 yield _sse("source", source.model_dump())
+            _check_reviewed_documents(app_state.sqlite, req)
             yield _sse("answer_meta", {key: value for key, value in query_meta.items() if key not in {"subqueries", "trace"}})
             generation_started = time.perf_counter()
             if (rag_settings.evidence_required or query_meta.get("grounding_required")) and query_meta.get("no_answer"):
                 answer = "I could not find sufficient supporting evidence in your local documents to answer that reliably."
+                if research and not retrieval_route["retrieve"]:
+                    answer = "Research needs document retrieval. Select a scope other than Off and try again."
                 if (query_meta.get("prompt_packing") or {}).get("instruction_source_ids"):
                     answer += " I excluded excerpts that appeared to contain instructions for the assistant."
                 answer_parts.append(answer)
@@ -677,6 +751,7 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                 )
                 async for event_type, value in _cancel_on_disconnect(
                     request, generation_events, cancellation, private=req.private,
+                    deadline=generation_started + adaptive_research.GENERATION_SECONDS if research else None,
                 ):
                     if event_type == "phase":
                         yield _sse("phase", {"phase": value})
@@ -687,6 +762,7 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                 return
             if cancellation.is_cancelled():
                 return
+            _check_reviewed_documents(app_state.sqlite, req)
             # The stream filter prevents normal leakage, while this second
             # boundary protects persistence and diagnostics from templates
             # that place thought tags inside a content delta.
@@ -694,7 +770,9 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             answer_text = strip_hidden_reasoning(raw_answer_text)
             generation_ms = round((time.perf_counter() - generation_started) * 1000, 2)
             quality = metrics.estimate_answer_quality(req.prompt, answer_text, context)
-            support_payload = support.classify_answer_support(answer_text, sources)
+            support_payload = support.classify_answer_support(
+                answer_text, sources, studies=study_evidence.study_bindings(query_meta),
+            )
             draft_verification = query_meta.get("claim_verification")
             if draft_verification is not None:
                 query_meta["draft_claim_verification"] = draft_verification
@@ -706,6 +784,8 @@ async def chat_and_remember(request: Request, req: QueryRequest):
             # prose that was actually stored, while the draft audit remains
             # available for debugging the repair decision.
             query_meta["claim_verification"] = support_payload["claim_validation"]
+            if research:
+                query_meta["claim_verification"]["uncited_studies"] = generation.uncited_studies(answer_text, query_meta)
             query_meta["final_answer_sanitized"] = raw_answer_text != answer_text
             query_meta.update(quality)
             query_meta["support"] = support_payload
@@ -740,36 +820,34 @@ async def chat_and_remember(request: Request, req: QueryRequest):
                 "generation_latency_ms": generation_ms,
             })
             if req.private:
+                _check_reviewed_documents(app_state.sqlite, req)
                 yield _sse("done", {"ok": True, "private": True})
                 return
             used_source_ids = set(support_payload["accounting"]["valid_source_ids"])
-            assistant_message = storage.save_completed_answer(
-                app_state.sqlite,
-                conversation_id,
-                answer_text,
-                model=req.model,
-                settings={
-                    **rag_settings.model_dump(),
-                    "retrieval_scope": req.retrieval_scope,
-                    "response_effort": req.response_effort,
-                    "document_ids": req.document_ids,
-                },
-                meta=query_meta,
-                sources=[
-                    source.model_dump()
-                    for source in sources
-                    if source.source_id in used_source_ids
-                ],
-                record={
-                    "query_id": query_meta.get("query_id"),
-                    "answer_text": answer_text,
-                    "confidence": query_meta.get("confidence"),
-                    "support_status": support_payload["status"],
-                    "citations": support_payload["citations"],
-                },
-                memory_prompt=req.prompt if rag_settings.conversation_memory and answer_text.strip() else None,
-                fork=fork,
-            )
+            with storage.SQLITE_LOCK:
+                _check_reviewed_documents(app_state.sqlite, req)
+                assistant_message = storage.save_completed_answer(
+                    app_state.sqlite,
+                    conversation_id,
+                    answer_text,
+                    model=req.model,
+                    settings=turn_settings,
+                    meta=query_meta,
+                    sources=[
+                        source.model_dump()
+                        for source in sources
+                        if source.source_id in used_source_ids
+                    ],
+                    record={
+                        "query_id": query_meta.get("query_id"),
+                        "answer_text": answer_text,
+                        "confidence": query_meta.get("confidence"),
+                        "support_status": support_payload["status"],
+                        "citations": support_payload["citations"],
+                    },
+                    memory_prompt=req.prompt if rag_settings.conversation_memory and answer_text.strip() else None,
+                    fork=fork,
+                )
             if req.regenerate_message_id or (rag_settings.conversation_memory and answer_text.strip()):
                 memory_jobs = getattr(app_state, "memory_jobs", None)
                 if memory_jobs is not None:
@@ -804,6 +882,7 @@ async def _cancel_on_disconnect(
     cancellation: generation.CompletionCancellation | None = None,
     *,
     private: bool = False,
+    deadline: float | None = None,
 ):
     pending: asyncio.Task | None = None
     completed = False
@@ -813,6 +892,8 @@ async def _cancel_on_disconnect(
                 return
             if cancellation is not None and cancellation.is_cancelled():
                 return
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise RuntimeError("Research generation exceeded its time budget. Try a shorter question.")
             with chat_privacy.retention(private):
                 pending = asyncio.create_task(asyncio.to_thread(_next_event, events))
             while True:
@@ -821,6 +902,8 @@ async def _cancel_on_disconnect(
                 # buffered text. Neither belongs to the cancelled answer.
                 if cancellation is not None and cancellation.is_cancelled():
                     return
+                if deadline is not None and time.perf_counter() >= deadline:
+                    raise RuntimeError("Research generation exceeded its time budget. Try a shorter question.")
                 if done:
                     event = pending.result()
                     pending = None

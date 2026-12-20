@@ -14,18 +14,20 @@ from urllib.request import Request
 from .inference_http import open_completion
 
 from ..schemas import LlamaServerSettings, Message, RagSettings, SourceChunk
-from . import evidence_packing, models, prompt_budget, support
+from . import astabrief, evidence_packing, models, prompt_budget, study_evidence, support
 from .claim_verification import ENTAILMENT_STATES, VisibleAnswerFilter, claim_support_label, strip_hidden_reasoning
 from .evidence_ledger import plan_requirements
 from .table_models import EXPLICIT_UNIT_REQUEST, measurement_pattern
 
 
-ResponseEffort = Literal["quick", "balanced", "thorough"]
+ResponseEffort = Literal["quick", "balanced", "thorough", "research"]
+REVIEW_EFFORTS = {"thorough", "research"}
 THINKING_TOKEN_ALLOCATION = 2048
 FINAL_OUTPUT_TOKEN_LIMITS = {
     "quick": 2048,
     "balanced": 4096,
     "thorough": 4096,
+    "research": 4096,
 }
 MAX_CONSTRAINED_AUDIT_CLAIMS = 12
 MAX_REPAIR_AUDIT_CLAIM_CHARS = 180
@@ -53,6 +55,14 @@ MANAGED_CITATIONS = (
 DRAFT_INSTRUCTION = (
     "Produce a concise candidate answer. Include the supported claims, their citations and any gaps. "
     "The answer may be shown directly to the user."
+)
+RESEARCH_INSTRUCTION = (
+    "Check each requested study separately. Treat the study map as navigation only. "
+    "Give one finding with its direct citation per sentence. Preserve study populations, "
+    "conditions, endpoints, uncertainty and limitations. Before comparing outcomes, check "
+    "that measurements and methods are comparable. Distinguish reported findings from "
+    "interpretation. Cite both sides of a difference and leave its cause open unless "
+    "the evidence explains it. Identify gaps without extrapolating."
 )
 REPAIR_INSTRUCTION = (
     "Repair the supplied candidate once. Remove unsupported claims, fix contradictions, numbers, units and "
@@ -100,8 +110,8 @@ def _settings_for_response_effort(
 ) -> RagSettings:
     """Use the same completion limit for evidence selection and generation."""
     limit = FINAL_OUTPUT_TOKEN_LIMITS[effort]
-    if server and (server.managed or server.cloud):
-        # Local Qwen disables reasoning. For a metered API the user's answer
+    if effort == "research" or (server and (server.managed or server.cloud)):
+        # The local server disables reasoning. For a metered API the user's answer
         # limit covers both reasoning and visible output on each answer pass.
         limit = min(limit, settings.max_tokens)
     else:
@@ -141,6 +151,8 @@ def _server_completion(
         request_payload.update(max_completion_tokens=settings.max_tokens, store=False)
     else:
         request_payload.update(temperature=settings.temperature, max_tokens=settings.max_tokens)
+    if astabrief.selected(server) and response_format is None:
+        request_payload.update(repeat_penalty=1.09, repeat_last_n=256, stop=["<end_report>"])
     if response_format is not None:
         # llama.cpp converts this OpenAI-compatible response format into a
         # bounded grammar. The schema is used only for the semantic audit; the
@@ -269,7 +281,18 @@ def _stream_server_completion(
         if cancellation is not None:
             cancellation.bind(response)
         try:
-            yield from _read_completion_stream(app_state, response, cancellation)
+            chunks = _read_completion_stream(app_state, response, cancellation)
+            if astabrief.selected(models.server_settings(app_state)):
+                # The report writer emits bracketed keys across token boundaries.
+                # Only expose the final, normalized report after a clean stop.
+                text = astabrief.normalize("".join(chunks))
+                if cancellation and cancellation.is_cancelled():
+                    return
+                if not text:
+                    raise RuntimeError("AstaBrief returned no visible report.")
+                yield text
+            else:
+                yield from chunks
         except RuntimeError as exc:
             models.mark_model_error(app_state, str(exc))
             raise
@@ -352,9 +375,18 @@ def build_system_instruction(
 
 def _answer_messages(
     app_state, prompt: str, context: str, history: list[Message], *, draft: bool = False, repair: str = "",
+    research: bool = False,
 ) -> list[dict[str, str]]:
     instruction = DRAFT_INSTRUCTION if draft else REPAIR_INSTRUCTION if repair else ""
+    if research and context:
+        instruction = f"{instruction} {RESEARCH_INSTRUCTION}".strip()
     system = build_system_instruction(app_state, prompt, context, extra_instruction=instruction)
+    server = models.server_settings(app_state)
+    if context and astabrief.selected(server):
+        return _chat_messages(
+            system.replace("[[src:S1]]", "[S1]"), history,
+            astabrief.report_request(prompt, context, repair),
+        )
     data = ""
     if context:
         data = f"--- EXCERPTS ---\n{json.dumps(context, ensure_ascii=False)}\n--- END EXCERPTS ---\n\n"
@@ -382,7 +414,7 @@ def prepare_answer_evidence(
         settings, response_effort, server=models.server_settings(app_state),
     )
     reserve = target.max_tokens
-    if response_effort == "thorough":
+    if response_effort in REVIEW_EFFORTS:
         # The answer cap governs both visible passes. The same evidence must
         # also fit beside a draft, its claim records and the separate JSON audit.
         reserve = max(reserve, FINAL_OUTPUT_TOKEN_LIMITS["thorough"])
@@ -390,7 +422,9 @@ def prepare_answer_evidence(
         prompt, sources, settings, query_meta,
         conn=getattr(app_state, "sqlite", None),
         counter=prompt_budget.counter_for(app_state),
-        render=lambda text: _answer_messages(app_state, prompt, text, [], draft=response_effort == "thorough"),
+        render=lambda text: _answer_messages(
+            app_state, prompt, text, [], draft=response_effort in REVIEW_EFFORTS, research=response_effort == "research",
+        ),
         window=_active_context_window(app_state, settings.context_tokens),
         output_tokens=reserve,
     )
@@ -440,8 +474,10 @@ def _draft_answer(
     query_meta: dict[str, Any] | None,
     *,
     cancellation: CompletionCancellation | None = None,
+    research: bool = False,
 ) -> str:
-    request = _pack_request(app_state, _answer_messages(app_state, prompt, context, history, draft=True), settings)
+    messages = _answer_messages(app_state, prompt, context, history, draft=True, research=research)
+    request = _pack_request(app_state, messages, settings)
     draft_settings = settings.model_copy(update={
         "temperature": min(settings.temperature, 0.5), "max_tokens": request.output_tokens,
     })
@@ -458,7 +494,8 @@ def _draft_answer(
         ) as response:
             result = _read_json_response(response, cancellation)
     record["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
-    return _response_content(result)
+    text = _response_content(result)
+    return astabrief.normalize(text) if astabrief.selected(models.server_settings(app_state)) else text
 
 
 def validate_draft_claims(
@@ -470,6 +507,7 @@ def validate_draft_claims(
     sources: list[SourceChunk] | None = None,
     query_meta: dict[str, Any] | None = None,
     cancellation: CompletionCancellation | None = None,
+    research: bool = False,
 ) -> dict[str, Any]:
     clean_draft = strip_hidden_reasoning(draft)
     visible_ids = set(support.extract_cited_source_ids(context))
@@ -482,7 +520,7 @@ def validate_draft_claims(
             if source.source_id in visible_ids and text and text in context:
                 visible_sources.append(source)
     deterministic = support.validate_answer_claims(
-        clean_draft, visible_sources,
+        clean_draft, visible_sources, studies=study_evidence.study_bindings(query_meta),
     )
     audit_claims = [
         {key: claim[key] for key in ("claim_id", "text", "source_ids")}
@@ -517,7 +555,7 @@ def validate_draft_claims(
         # The previous 2048 cap truncated otherwise valid constrained JSON on
         # long synthesis drafts. This is still a single bounded audit call;
         # deterministic verification remains responsible for every claim.
-        "max_tokens": min(max(settings.max_tokens, 3072), 4096),
+        "max_tokens": settings.max_tokens if research else min(max(settings.max_tokens, 3072), 4096),
     })
     runtime = getattr(app_state, "model_runtime", None)
     guard = runtime.exclusive() if runtime is not None else nullcontext()
@@ -624,6 +662,7 @@ def _merge_semantic_and_deterministic_audits(
             or deterministic_claim.get("invalid_source_ids")
             or not deterministic_claim.get("source_ids")
             or deterministic_claim.get("negation_conflict")
+            or deterministic_claim.get("attribution_conflict")
             or not model_claim
         ):
             final_status = deterministic_status
@@ -692,11 +731,24 @@ def _compact_audit_for_repair(audit: dict[str, Any]) -> str:
             "numeric_status": str(numeric.get("status") or "not_applicable"),
             "reason": reason if len(reason) <= MAX_REPAIR_AUDIT_REASON_CHARS else None,
         })
-    return json.dumps(
-        {"overall": str(audit.get("overall") or "unsupported"), "claims": compact_claims},
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+    payload = {"overall": str(audit.get("overall") or "unsupported"), "claims": compact_claims}
+    if audit.get("uncited_studies"):
+        payload["uncited_studies_check_for_direct_evidence"] = audit["uncited_studies"]
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def uncited_studies(answer: str, meta: dict) -> list[dict]:
+    """Identify wholly omitted studies, without counting IDs as entailment."""
+    research = (meta.get("evidence_ledger") or {}).get("research") or {}
+    cited = set(support.extract_cited_source_ids(answer))
+    missing = []
+    for row in research.get("studies", []):
+        candidates = list(dict.fromkeys(
+            sid for need, cell in row["cells"].items() if need != "conditions" for sid in cell["source_ids"]
+        ))
+        if candidates and cited.isdisjoint(candidates):
+            missing.append({"requirement_id": row["requirement_id"], "source_ids": candidates[:4]})
+    return missing
 
 
 def _claim_needs_repair(claim: dict[str, Any]) -> bool:
@@ -704,9 +756,11 @@ def _claim_needs_repair(claim: dict[str, Any]) -> bool:
 
 
 def _audit_needs_repair(draft: str, audit: dict[str, Any]) -> bool:
-    """Return whether Thorough mode may spend its single repair completion."""
+    """Return whether a reviewed response may spend its single repair completion."""
 
-    return not draft.strip() or any(_claim_needs_repair(claim) for claim in audit.get("claims", []))
+    return not draft.strip() or bool(audit.get("uncited_studies")) or any(
+        _claim_needs_repair(claim) for claim in audit.get("claims", [])
+    )
 
 
 def stream_response_events(
@@ -732,27 +786,33 @@ def stream_response_events(
         yield "token", deterministic_answer
         return
 
-    effort = response_effort if response_effort in {"quick", "balanced", "thorough"} else "balanced"
+    effort = response_effort if response_effort in FINAL_OUTPUT_TOKEN_LIMITS else "balanced"
+    research = effort == "research"
     generation_settings = _settings_for_response_effort(
         settings, effort, server=models.server_settings(app_state),
     )
-    if effort == "thorough":
+    if effort in REVIEW_EFFORTS:
         yield "phase", "drafting"
         if cancellation and cancellation.is_cancelled():
             return
         draft = strip_hidden_reasoning(_draft_answer(
-            app_state, prompt, context, history, generation_settings, query_meta, cancellation=cancellation,
+            app_state, prompt, context, history, generation_settings, query_meta,
+            cancellation=cancellation, research=research,
         ))
         if cancellation and cancellation.is_cancelled():
             return
         yield "phase", "validating"
         validation = validate_draft_claims(
             app_state, draft, context, generation_settings, sources=sources,
-            query_meta=query_meta, cancellation=cancellation,
+            query_meta=query_meta, cancellation=cancellation, research=research,
         )
         if cancellation and cancellation.is_cancelled():
             return
         if query_meta is not None:
+            if research and (missing := uncited_studies(draft, query_meta)):
+                validation["uncited_studies"] = missing
+                if validation["overall"] == "entailed":
+                    validation["overall"] = "mixed"
             query_meta["claim_verification"] = validation
             query_meta["repair_attempted"] = False
             query_meta["completion_call_count"] = 1 + int(validation.get("validator_called", True))
@@ -764,7 +824,7 @@ def stream_response_events(
             )
             try:
                 request = _pack_request(
-                    app_state, _answer_messages(app_state, prompt, context, history, repair=repair),
+                    app_state, _answer_messages(app_state, prompt, context, history, repair=repair, research=research),
                     generation_settings,
                 )
             except prompt_budget.PromptTooLong:
@@ -787,7 +847,7 @@ def stream_response_events(
     with guard:
         if cancellation and cancellation.is_cancelled():
             return
-        stage = "repair" if effort == "thorough" else "answer"
+        stage = "repair" if effort in REVIEW_EFFORTS else "answer"
         if stage == "repair" and query_meta is not None:
             query_meta["repair_attempted"] = True
         record = _track_request(query_meta, stage, request, context)
@@ -828,9 +888,15 @@ def _deterministic_unit_answer(prompt: str, query_meta: dict[str, Any] | None) -
             break
     if not candidates:
         return None
+    ocr = set((query_meta or {}).get("ocr_source_ids", []))
+    warning = (
+        "\n\nCheck the OCR readings against the scan, especially signs, exponents and units."
+        if any(source_id in ocr for _, source_id in candidates) else ""
+    )
     if len(candidates) == 1:
         value, source_id = candidates[0]
-        return f"The named document reports **{value}**. [[src:{source_id}]]"
+        origin = "The OCR transcription reads" if warning else "The named document reports"
+        return f"{origin} **{value}**. [[src:{source_id}]]{warning}"
     lines = [
         "The named document contains these bounded matches for the requested unit:",
         "",
@@ -838,7 +904,7 @@ def _deterministic_unit_answer(prompt: str, query_meta: dict[str, Any] | None) -
         "",
         "The question does not identify which result is intended, so I have not guessed among them.",
     ]
-    return "\n".join(lines)
+    return "\n".join(lines) + warning
 
 
 def _active_context_window(app_state, fallback: int) -> int:

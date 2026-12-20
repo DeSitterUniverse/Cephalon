@@ -84,7 +84,9 @@ def main() -> int:
         if "page_preview" in request:
             from .pdf_preview import render_worker
 
-            sys.stdout.buffer.write(render_worker(path, request["page_preview"]))
+            sys.stdout.buffer.write(render_worker(
+                path, request["page_preview"], crop_only=request.get("crop_only") is True,
+            ))
             return 0
         if os.path.splitext(path)[1].lower() not in parser_limits.ISOLATED_FORMATS:
             raise ValueError("Unsupported parser format.")

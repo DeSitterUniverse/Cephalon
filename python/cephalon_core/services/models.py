@@ -175,9 +175,9 @@ def _connection_status(
 def llama_backend_info(app_state, *, probe: bool = False) -> dict:
     config = server_settings(app_state)
     info = {
-        "provider": "managed_qwen" if config.managed else "external_llama_server",
+        "provider": f"managed_{config.managed_model}" if config.managed else "external_llama_server",
         "managed": config.managed,
-        "backend_label": "Local Qwen3.5 4B" if config.managed else "External llama.cpp server",
+        "backend_label": f"Local {config.model_name}" if config.managed else "External llama.cpp server",
         "server_url": config.server_url,
         "model_name": config.model_name,
         "server_available": None,
@@ -238,11 +238,11 @@ def model_inventory(app_state) -> dict:
 
 def ensure_server_connected(app_state, requested_model: str = "") -> None:
     config = server_settings(app_state)
+    if (config.cloud or config.managed) and requested_model and requested_model != config.model_name:
+        raise HTTPException(status_code=409, detail="The selected model changed. Refresh before sending.")
     if config.cloud:
         if not config.api_key or getattr(app_state, "active_model_name", None) != config.model_name:
             raise HTTPException(status_code=409, detail="Connect the cloud API in Chat model settings first.")
-        if requested_model and requested_model != config.model_name:
-            raise HTTPException(status_code=409, detail="The selected model changed. Refresh before sending.")
         return
     try:
         _server_request(app_state, "/health")
@@ -251,7 +251,7 @@ def ensure_server_connected(app_state, requested_model: str = "") -> None:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     active = getattr(app_state, "active_model_name", None)
     if not active:
-        detail = "Start Qwen before querying." if config.managed else "Connect to the configured external llama.cpp server before querying."
+        detail = f"Start {config.model_name} before querying." if config.managed else "Connect to the configured external llama.cpp server before querying."
         raise HTTPException(status_code=409, detail=detail)
     # The server owns model loading. The client label is only a connection
     # target, so a model path reported by llama.cpp must not invalidate chat.

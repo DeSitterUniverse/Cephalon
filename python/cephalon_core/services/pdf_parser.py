@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import hashlib
+from itertools import pairwise
 import math
 import os
 import re
@@ -19,7 +20,7 @@ from . import page_ocr, parser_limits
 from .table_models import StructuredTable, build_table
 
 
-PARSER_VERSION = "cephalon-pdf-reading-order-2026-12"
+PARSER_VERSION = "cephalon-pdf-regions-2026-12"
 MAX_PAGES = 2000
 MAX_PAGE_POINTS = 14_400
 MAX_PAGE_WORDS = 25_000
@@ -73,6 +74,7 @@ class PdfAsset:
     caption: str | None = None
     width: int | None = None
     height: int | None = None
+    pdf_object_id: int | None = None
 
 
 @dataclass
@@ -136,7 +138,7 @@ def parse_pdf(path: str) -> ParsedPdf:
             except Exception as exc:
                 warnings.append(f"Page {page_number}: layout parsing failed ({exc}).")
                 try:
-                    fallback = (page.extract_text(layout=True) or page.extract_text() or "").strip()
+                    fallback = (page.extract_text(layout=True) or page.extract_text() or "").strip().replace("\x00", "\ufffd")
                 except Exception:
                     fallback = ""
                 page_blocks = [
@@ -147,34 +149,11 @@ def parse_pdf(path: str) -> ParsedPdf:
                         provenance={"fallback": True},
                     )
                 ] if fallback else []
-            native = " ".join(block.text for block in page_blocks).strip()
-            damaged = _damaged(native)
-            if not native and page_number in page_texts:
-                native = page_texts[page_number]
-                page_blocks = [DocumentBlock(native, page_number, provenance={"fallback": "pypdf"})]
-                warnings.append(f"Page {page_number}: recovered native text without layout coordinates.")
-            if not native or damaged:
-                page_texts.pop(page_number, None)
-                reason = "native text appears damaged" if damaged else "no native text was found"
-                if not page_ocr.enabled():
-                    warnings.append(f"Page {page_number}: {reason}. OCR is disabled.")
-                elif ocr_pages >= page_ocr.MAX_PAGES:
-                    warnings.append(f"Page {page_number}: {reason}. OCR page limit reached.")
-                else:
-                    ocr_pages += 1
-                    try:
-                        recognized = page_ocr.recognize(page, page_number, version)
-                        if recognized:
-                            page_blocks = recognized
-                            low = any(block.provenance["ocr"]["confidence"] < 0.6 for block in recognized)
-                            warnings.append(
-                                f"Page {page_number}: {reason}. Used local OCR."
-                                + (" Verify low-confidence lines against the original." if low else "")
-                            )
-                        else:
-                            warnings.append(f"Page {page_number}: OCR found no readable text.")
-                    except Exception as exc:
-                        warnings.append(f"Page {page_number}: {reason}. OCR unavailable ({exc}).")
+            page_blocks, attempted = _recover_page(
+                page, page_number, page_blocks, page_texts.get(page_number), warnings,
+                version=version, ocr_budget=ocr_pages < page_ocr.MAX_PAGES,
+            )
+            ocr_pages += int(attempted)
             text_size += sum(len(block.text) for block in page_blocks)
             if text_size > parser_limits.MAX_TEXT_BYTES:
                 raise ValueError("Extracted PDF text exceeds the import limit.")
@@ -193,6 +172,7 @@ def parse_pdf(path: str) -> ParsedPdf:
         block.block_index = index
         block.element_id = _element_id(block)
         block.provenance["element_id"] = block.element_id
+    _link_continuations(searchable, heights)
     assets = [asset for page_assets in assets_by_page.values() for asset in page_assets]
     _associate_asset_captions(searchable, assets)
     text = "\n\n".join(block.text.strip() for block in searchable)
@@ -210,6 +190,87 @@ def parse_pdf(path: str) -> ParsedPdf:
 
 def _damaged(text: str) -> bool:
     return 20 * (text.count("\ufffd") + text.count("(cid:") + text.count("\x00")) > len(text)
+
+
+def _recover_page(
+    page, number: int, blocks: list[DocumentBlock], alternative: str | None, warnings: list[str],
+    *, version: str, ocr_budget: bool,
+) -> tuple[list[DocumentBlock], bool]:
+    """Return useful evidence and charge one page for any OCR attempt, even a failed one."""
+    native = " ".join(block.text for block in blocks).strip()
+    regions = []
+    if not native or _damaged(native):
+        if alternative:
+            warnings.append(f"Page {number}: recovered native text without layout coordinates.")
+            return [DocumentBlock(alternative, number, provenance={"fallback": "pypdf"})], False
+        reason = "native text appears damaged" if native else "no native text was found"
+        blocks = [block for block in blocks if not _damaged(block.text)]
+        if not page_ocr.enabled():
+            warnings.append(f"Page {number}: {reason}. OCR is disabled.")
+            return blocks, False
+    else:
+        if not page_ocr.enabled():
+            return blocks, False
+        try:
+            regions = page_ocr.uncovered_regions(page, blocks)
+        except Exception:
+            warnings.append(f"Page {number}: could not inspect embedded images for OCR.")
+            return blocks, False
+        if not regions:
+            return blocks, False
+        reason = "a scanned region has no native text"
+    if not ocr_budget:
+        warnings.append(f"Page {number}: {reason}. OCR page limit reached.")
+        return blocks, False
+    try:
+        recognized = page_ocr.recognize(page, number, version, regions=regions or None)
+    except Exception as exc:
+        warnings.append(f"Page {number}: {reason}. OCR unavailable ({exc}).")
+        return blocks, True
+    if not recognized:
+        warnings.append(f"Page {number}: OCR found no readable text.")
+        return blocks, True
+    if regions:
+        _insert_ocr_regions(blocks, recognized)
+    else:
+        blocks = recognized
+    low = any(block.provenance["ocr"]["confidence"] < 0.6 for block in recognized)
+    warnings.append(
+        f"Page {number}: {reason}. Used local OCR."
+        + (" Verify low-confidence lines against the original." if low else "")
+    )
+    return blocks, True
+
+
+def _insert_ocr_regions(blocks: list[DocumentBlock], recognized: list[DocumentBlock]) -> None:
+    """Insert panels in place without re-sorting native columns or tables."""
+    groups: dict[tuple, list[DocumentBlock]] = {}
+    for line in recognized:
+        groups.setdefault(line.provenance["ocr"]["image_box"], []).append(line)
+    for (left, _, right, bottom), lines in sorted(groups.items(), key=lambda item: item[0][1]):
+        position = next((i for i, block in enumerate(blocks)
+                         if block.bounding_box and block.bounding_box[1] >= bottom
+                         and block.bounding_box[0] < right and left < block.bounding_box[2]), len(blocks))
+        blocks[position:position] = lines
+
+
+def _link_continuations(blocks: list[DocumentBlock], heights: dict[int, float]) -> None:
+    """Relate visibly interrupted prose, keeping each page independently citable."""
+    for left, right in pairwise(blocks):
+        if (left.block_type != "paragraph" or right.block_type != "paragraph"
+                or not left.bounding_box or not right.bounding_box or left.heading_path != right.heading_path
+                or not right.text[:1].islower() or left.text.endswith((".", "!", "?", ":", ";"))):
+            continue
+        if left.page_number + 1 == right.page_number:
+            if (left.bounding_box[3] < 0.75 * heights[left.page_number]
+                    or right.bounding_box[1] > 0.25 * heights[right.page_number]):
+                continue
+        elif (left.page_number != right.page_number or not left.provenance.get("column")
+              or right.provenance.get("column") != left.provenance["column"] + 1
+              or left.bounding_box[3] < right.bounding_box[1]):
+            continue
+        left.provenance["continues_to"] = right.element_id
+        right.provenance["continues_from"] = left.element_id
 
 
 def _extract_embedded_images(
@@ -236,6 +297,11 @@ def _extract_embedded_images(
                 # applying offsets. Never invent a reading for an orphan.
                 if re.search(r"[\ud800-\udfff]", raw):
                     raw = raw.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+                # SQLite substr() stops at NUL. Preserve the missing glyph's
+                # position instead of discarding the rest or joining numbers.
+                if "\x00" in raw:
+                    raw = raw.replace("\x00", "\ufffd")
+                    warnings.append(f"Page {page_number}: unknown glyphs in the secondary text layer.")
                 limit = min(MAX_PAGE_TEXT_CHARS, MAX_DOCUMENT_PAGE_TEXT_CHARS - text_chars)
                 text = " ".join(unicodedata.normalize("NFC", raw).translate(_LIGATURES).split())[:limit]
                 if text and not _damaged(text):
@@ -285,6 +351,7 @@ def _extract_embedded_images(
                     sha256=digest,
                     width=int(width) if width is not None else None,
                     height=int(height) if height is not None else None,
+                    pdf_object_id=getattr(getattr(image, "indirect_reference", None), "idnum", None),
                 ))
             except Exception as exc:
                 warnings.append(
@@ -296,46 +363,83 @@ def _extract_embedded_images(
 
 
 def _position_page_assets(assets: list[PdfAsset], page) -> None:
-    """Attach layout coordinates when pdfplumber and pypdf enumerate the same images."""
+    """Align the two readers by PDF object identity, never by image order."""
     if not assets:
         return
     layout_images = getattr(page, "images", []) or []
-    if len(layout_images) != len(assets):
+    if not layout_images or len(layout_images) > MAX_PAGE_IMAGES:
         return
-    for asset, layout in zip(assets, layout_images):
+    counts = Counter(asset.asset_id for asset in assets)
+    for asset in assets:
+        if counts[asset.asset_id] != 1:
+            continue
+        matches = [layout for layout in layout_images if asset.pdf_object_id is not None
+                   and getattr(layout.get("stream"), "objid", None) == asset.pdf_object_id]
+        if not matches and asset.pdf_object_id is None and len(layout_images) == len(assets) == 1:
+            matches = layout_images
+        if len(matches) != 1:
+            continue
+        layout = matches[0]
+        if asset.width and asset.height and layout.get("srcsize") and layout["srcsize"] != (asset.width, asset.height):
+            continue
         try:
-            asset.bounding_box = tuple(
+            left, top, right, bottom = (
                 round(float(layout[key]), 3)
                 for key in ("x0", "top", "x1", "bottom")
             )
         except (KeyError, TypeError, ValueError):
             continue
+        if 0 <= left < right <= page.width and 0 <= top < bottom <= page.height:
+            asset.bounding_box = (left, top, right, bottom)
 
 
 def _associate_asset_captions(blocks: list[DocumentBlock], assets: list[PdfAsset]) -> None:
-    captions = [block for block in blocks if block.block_type == "caption" and block.bounding_box]
+    if not assets:
+        return
+    per_page: dict[int, list[DocumentBlock]] = defaultdict(list)
+    by_figure: dict[str, list[DocumentBlock]] = defaultdict(list)
+    for block in blocks:
+        if block.bounding_box:
+            per_page[block.page_number].append(block)
+        if block.block_type == "caption" and (match := _FIGURE.match(block.text)):
+            by_figure[match[1]].append(block)
     for asset in assets:
-        candidates = [block for block in captions if block.page_number == asset.page_number]
-        if asset.bounding_box:
-            candidates.sort(key=lambda block: (
-                abs(block.bounding_box[1] - asset.bounding_box[3]),
-                abs(block.bounding_box[0] - asset.bounding_box[0]),
-            ))
+        if not asset.bounding_box:
+            continue
+        nearby = [block for block in per_page[asset.page_number] if _boxes_near(block.bounding_box, asset.bounding_box)]
+        candidates = [block for block in nearby if block.block_type == "caption" and _FIGURE.match(block.text)]
+        candidates.sort(key=lambda block: (
+            min(abs(block.bounding_box[1] - asset.bounding_box[3]), abs(block.bounding_box[3] - asset.bounding_box[1])),
+            abs(block.bounding_box[0] - asset.bounding_box[0]),
+        ))
         if candidates:
             caption = candidates[0]
             asset.caption = caption.text
             caption.asset_ids.append(asset.asset_id)
             caption.provenance["asset_ids"] = list(caption.asset_ids)
-        for block in blocks:
-            if (
-                block.page_number == asset.page_number
-                and block.bounding_box
-                and asset.bounding_box
-                and _boxes_near(block.bounding_box, asset.bounding_box)
-                and asset.asset_id not in block.asset_ids
-            ):
+        for block in nearby:
+            if block.block_type not in {"caption", "table"} and asset.asset_id not in block.asset_ids:
                 block.asset_ids.append(asset.asset_id)
                 block.provenance["asset_ids"] = list(block.asset_ids)
+
+    # A reference may be on a different page from its figure. Only resolve an
+    # unambiguous local number in a nearby section.
+    for block in blocks:
+        if (block.block_type != "paragraph" or not by_figure
+                or re.search(r"\b(?:references|bibliography)\b", block.section_heading or "", re.I)):
+            continue
+        for match in _FIGURE.finditer(block.text):
+            references = by_figure.get(match[1], [])
+            if len(references) != 1 or abs(references[0].page_number - block.page_number) > 1:
+                continue
+            for asset_id in references[0].asset_ids:
+                if asset_id not in block.asset_ids:
+                    block.asset_ids.append(asset_id)
+        if block.asset_ids:
+            block.provenance["asset_ids"] = list(block.asset_ids)
+
+
+_FIGURE = re.compile(r"\b(?:figure|fig\.)\s+(\d+)\b(?!\.\d)", re.IGNORECASE)
 
 
 def _boxes_near(
@@ -402,6 +506,8 @@ def _parse_page(page, page_number: int, warnings: list[str]) -> list[DocumentBlo
         if str(word.get("text") or "").strip()
         and not any(_inside_bbox(word, bbox) for bbox in table_boxes)
     ]
+    for word in words:
+        word["text"] = word["text"].replace("\x00", "\ufffd")
     rows = _word_rows(words)
     borderless_blocks, consumed = _extract_borderless_tables(rows, page_number, len(table_blocks))
     table_blocks.extend(borderless_blocks)
@@ -471,7 +577,7 @@ def _extract_tables(page, page_number: int, warnings: list[str]) -> tuple[list[D
 
 
 def _clean_cell(value: Any) -> str:
-    return re.sub(r"\s+", " ", str(value or "")).strip()
+    return re.sub(r"\s+", " ", str(value or "").replace("\x00", "\ufffd")).strip()
 
 
 def _inside_bbox(word: dict[str, Any], bbox: tuple[float, float, float, float]) -> bool:
@@ -492,8 +598,8 @@ def _word_rows(words: list[dict[str, Any]], tolerance: float = 3.0) -> list[list
     return _attach_scripts(rows)
 
 
-_SUPERSCRIPT = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
-_SUBSCRIPT = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊₋")
+_SUPERSCRIPT = str.maketrans("0123456789+-−", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻")
+_SUBSCRIPT = str.maketrans("0123456789+-−", "₀₁₂₃₄₅₆₇₈₉₊₋₋")
 
 
 def _attach_scripts(rows):
@@ -502,7 +608,7 @@ def _attach_scripts(rows):
     for index, row in enumerate(rows):
         for word in row:
             target = index
-            if re.fullmatch(r"[0-9+-]{1,5}", word["text"]):
+            if re.fullmatch(r"[+−-]?[0-9]{1,5}|[+−-]", word["text"]):
                 for candidate in (index, index - 1, index + 1):
                     if not 0 <= candidate < len(rows):
                         continue
@@ -518,7 +624,7 @@ def _attach_scripts(rows):
                     shift = (word["top"] + word["bottom"] - base["top"] - base["bottom"]) / 2
                     if -1 <= gap <= 1.5 and size * 0.2 < abs(shift) < size * 0.8:
                         mapping = _SUPERSCRIPT if shift < 0 else _SUBSCRIPT
-                        word = {**word, "text": word["text"].translate(mapping)}
+                        word = {**word, "text": word["text"].translate(mapping), "script": True}
                         target = candidate
                         break
             placed[target].append(word)
@@ -659,7 +765,7 @@ def _words_to_lines(rows, consumed: set[int]) -> list[_Line]:
             parts = []
             for i, word in enumerate(segment):
                 # extract_words splits at font changes even within one word.
-                if i and abs(word["x0"] - segment[i-1]["x1"]) < 0.6:
+                if i and (word.get("script") or abs(word["x0"] - segment[i-1]["x1"]) < 0.6):
                     parts[-1] += word["text"]
                 else:
                     parts.append(word["text"])
@@ -779,7 +885,7 @@ def _lines_to_blocks(
         nonlocal current
         if not current:
             return
-        text = _join_lines([line.text for line in current])
+        text, regions = _join_lines(current)
         bbox = (
             min(line.x0 for line in current),
             min(line.top for line in current),
@@ -798,7 +904,7 @@ def _lines_to_blocks(
                 bounding_box=tuple(round(value, 3) for value in bbox),
                 heading_level=heading_level,
                 font_size=font_size,
-                provenance={"column": current[0].column, "line_count": len(current)},
+                provenance={"column": current[0].column, "line_count": len(current), "line_regions": regions},
             )
         )
         current = []
@@ -821,6 +927,14 @@ def _lines_to_blocks(
         continuation = previous and (
             line.text[:1].islower() or not previous.text.endswith((".", "!", "?", ":"))
         )
+        # A wrapped caption belongs to its figure, but proximity alone must
+        # never absorb the following paragraph or the next caption.
+        if (current and current_type == "caption" and block_type == "paragraph" and continuation
+                and line.column == previous.column and abs(line.x0 - previous.x0) <= body_size * 2
+                and abs(line.font_size - previous.font_size) <= 0.5 and -2 <= gap <= body_size * 0.7):
+            block_type = "caption"
+        elif block_type == "caption":
+            flush()
         spacing = max(7.0, body_size * (1.35 if continuation else 0.9))
         incompatible = (
             current
@@ -829,7 +943,7 @@ def _lines_to_blocks(
                 or line.column != current[-1].column
                 or gap > spacing
                 or (gap >= 0 and not continuation and line.x0 > current[-1].x0 + body_size)
-                or block_type in {"title", "heading", "list_item", "caption", "footnote"}
+                or block_type in {"title", "heading", "list_item", "footnote"}
             )
         )
         if incompatible:
@@ -837,7 +951,7 @@ def _lines_to_blocks(
         if not current:
             current_type = block_type
         current.append(line)
-        if block_type in {"title", "heading", "list_item", "caption", "footnote"}:
+        if block_type in {"title", "heading", "list_item", "footnote"}:
             flush()
         previous = line
     flush()
@@ -889,29 +1003,33 @@ def _heading_level(line: _Line, body_size: float) -> int | None:
     return None
 
 
-def _join_lines(lines: list[str]) -> str:
-    """Undo discretionary wraps without turning subtraction into concatenation."""
-    text = ""
-    for line in lines:
-        clean = line.strip()
-        if not clean:
-            continue
-        if text.endswith("\u00ad"):
-            text = text[:-1] + clean
-            continue
-        if text.endswith("-") and clean[0].isalpha():
+def _join_lines(lines: list[_Line]) -> tuple[str, list[tuple]]:
+    """Resolve line wraps and retain the exact half-open range of every line."""
+    pieces = []
+    regions = []
+    offset = 0
+    for i, line in enumerate(lines):
+        text = line.text.strip()
+        following = lines[i + 1].text.lstrip() if i + 1 < len(lines) else ""
+        separator = " " if following and not text.endswith("\u00ad") else ""
+        if text.endswith("-") and following[:1].isalpha():
             stem = text.split()[-1][:-1]
             # Preserve visible compounds, symbols, acronyms and numeric ranges.
             compound = (
-                not stem.isalpha() or len(stem) < 2 or stem.isupper() or clean[0].isupper()
+                not stem.isalpha() or len(stem) < 2 or stem.isupper() or following[0].isupper()
                 or stem.casefold() in {"well", "self", "non", "cross", "real", "multi", "high", "low", "long", "short"}
-                or re.match(r"^(?:based|specific|level|order|term|scale|dimensional|wise)\b", clean)
+                or re.match(r"^(?:based|specific|level|order|term|scale|dimensional|wise)\b", following)
             )
             if stem:
-                text = (text if compound else text[:-1]) + clean
-                continue
-        text = f"{text} {clean}".strip()
-    return text.replace("\u00ad", "")
+                text = text if compound else text[:-1]
+                separator = ""
+        text = text.replace("\u00ad", "")
+        if text:
+            box = tuple(round(v, 3) for v in (line.x0, line.top, line.x1, line.bottom))
+            regions.append((offset, offset + len(text), *box))
+            pieces.extend((text, separator))
+            offset += len(text) + len(separator)
+    return "".join(pieces).rstrip(), regions
 
 
 def _mark_repeated_marginalia(blocks: list[DocumentBlock], heights: dict[int, float]) -> None:

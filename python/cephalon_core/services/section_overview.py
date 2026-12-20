@@ -7,8 +7,13 @@ import re
 
 MAX_SECTION_CHARS = 2048
 _SECTION = re.compile(r"\b(?:executive\s+summary|abstract|introduction|conclusions?)\b", re.I)
+_SPACED = {
+    name: r"(?-i:" + r"[ \t]+".join(name.replace(" ", "").upper()) + ")"
+    for name in ("abstract", "introduction", "conclusions", "executive summary")
+}
 _NEXT = re.compile(
     r"(?<!\S)(?:key\s*words?|index terms|(?:\d+|[IVX]+)\.\s+(?-i:[A-Z])\w+|"
+    rf"{_SPACED['introduction']}|"
     r"introduction|references|bibliography|acknowledg[e]?ments)\b", re.I,
 )
 # An unknown word or a number keeps the ordinary fact/measurement path.
@@ -40,6 +45,10 @@ _AFTER_INTRODUCTION = re.compile(
 @lru_cache(maxsize=8)
 def _heading(section: str) -> re.Pattern:
     names = "conclusions?" if section == "conclusions" else r"\s+".join(map(re.escape, section.split()))
+    # Some PDF fonts expose a separate word for each capital in a heading.
+    # Match only a fully spaced title, leaving source characters and offsets intact.
+    if section in _SPACED:
+        names = rf"{names}|{_SPACED[section]}"
     return re.compile(rf"\b(?:{names})\b(?P<separator>[\s.:—–-]*)", re.I)
 
 

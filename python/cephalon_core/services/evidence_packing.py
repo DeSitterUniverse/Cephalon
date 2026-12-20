@@ -9,7 +9,7 @@ from typing import Any
 
 from .. import storage
 from ..schemas import RagSettings, SourceChunk
-from . import document_scope, evidence_spans, pdf_evidence, prompt_budget, retrieval, support
+from . import document_scope, evidence_spans, pdf_evidence, prompt_budget, retrieval, study_evidence, support
 from .evidence_ledger import (
     MAX_LEDGER_SOURCES, UNIT_REQUEST, _EDITION, _contains_unit, _identifier_tokens, _normalized_identifier,
     build_evidence_ledger, document_identity_matches, numbered_title_forms, plan_requirements,
@@ -63,12 +63,20 @@ def _eligible_sources(sources: list[SourceChunk], *, require_files: bool) -> lis
     return result
 
 
+def _includes_ocr(source: SourceChunk) -> bool:
+    return bool(source.block_type == "ocr" or source.provenance.get("ocr_regions") or any(
+        span.get("block_type") == "ocr" for span in source.provenance.get("evidence_spans", [])
+    ))
+
+
 def _format(source: SourceChunk) -> str:
     label = source.doc_name
     if source.context_assembly.get("layout_chunk_ids") or len(source.context_assembly.get("expanded_chunk_ids", [])) > 1:
         label += " | combined excerpts"
     elif location := retrieval.source_location_label(source):
         label = f"{label} | {location}"
+    if _includes_ocr(source):
+        label += " | OCR transcription, verify numbers and symbols against the scan"
     return retrieval.format_source_context(
         source.source_id, _plain_data(" ".join(label.splitlines())), _plain_data(source.chunk_id), source.evidence_text,
     )
@@ -169,6 +177,11 @@ def _checklist(ledger: dict) -> str:
     return "Coverage hints (verify against the excerpts): " + _plain_data(json.dumps(rows, ensure_ascii=False))
 
 
+def render_passages(ledger: dict, items: list[SourceChunk], hints: str = "") -> str:
+    """Render the visible sources in order for generation or a frozen replay."""
+    return "\n\n".join(filter(None, [hints or _checklist(ledger), *(_format(item) for item in items)]))
+
+
 def _visible_unit_rows(prompt: str, sources: list[SourceChunk], table_trace: dict, requirements: list[dict]) -> list[dict]:
     """Compression can remove a requested value even when its source survives."""
     if len(requirements) != 1:
@@ -211,11 +224,17 @@ def prepare(
     trace = query_meta.setdefault("trace", {})
     selected_ledger = query_meta.get("evidence_ledger") or {}
     subqueries = query_meta.get("subqueries") or []
-    requirements = plan_requirements(prompt, subqueries)
+    research = selected_ledger.get("research")
+    # Preserve the plan's bindings to the reader's selected files. Recompute
+    # every evidence assignment below, including after any budget cut.
+    requirements = selected_ledger["requirements"] if research else plan_requirements(prompt, subqueries)
+    for item in requirements:
+        if item.get("selected_document") and _unsafe_page(item["requested_title"]):
+            item["requested_title"] = f"Selected study {item['id']}"
     explicit = bool(DOCUMENT_REQUEST.search(prompt)) or any(item.get("named_document") for item in requirements)
     query_meta["grounding_required"] = bool(settings.evidence_required or explicit)
     eligible = _eligible_sources(sources, require_files=query_meta["grounding_required"])
-    if any(requires_bound_title(item) for item in requirements):
+    if any(requires_bound_title(item) and not item.get("selected_document") for item in requirements):
         # Recheck the complete current selection, even when coverage planning
         # or the ledger is off. A single retrieved hit is no proof of uniqueness.
         catalog = document_scope.named_catalog(conn) if conn is not None else [
@@ -224,7 +243,7 @@ def prepare(
         ]
         for item in requirements:
             item["resolved_doc_id"] = resolve_answer_title(item["requested_title"], catalog or [])
-    elif conn is not None and eligible and len(requirements) == 1:
+    elif conn is not None and eligible and len(requirements) == 1 and "resolved_doc_id" not in requirements[0]:
         _bind_overview_title(conn, requirements[0], eligible, layout=settings.layout_evidence)
     if any("resolved_doc_id" in item for item in requirements):
         eligible = [
@@ -278,8 +297,8 @@ def prepare(
         )
         if "gap_retrieval" in selected_ledger:
             ledger["gap_retrieval"] = selected_ledger["gap_retrieval"]
-        text = "\n\n".join(filter(None, [_checklist(ledger), *(_format(item) for item in items)]))
-        return text, ledger
+        hints = _plain_data(study_evidence.attach(ledger, items, research)) if research else ""
+        return render_passages(ledger, items, hints), ledger
 
     # Start with the complete selected set. Only issue additional template
     # requests when it overflows. Whole spans include their source headers.
@@ -290,9 +309,13 @@ def prepare(
         # Keep structured operands and a first witness for each requested
         # document ahead of additional passages from an already covered one.
         priority = [item["qualifying_evidence_ids"][0] for item in ledger["requirements"] if item["qualifying_evidence_ids"]]
+        study_ids = {
+            cell["source_ids"][0] for row in (ledger.get("research") or {}).get("studies", [])
+            for cell in row["cells"].values() if cell["source_ids"]
+        }
         ordered = sorted(selected, key=lambda s: (
             not bool(s.table_operation), s.source_kind == "page_text",
-            not any(eid in priority for eid in s.evidence_ids), s.rank,
+            not any(eid in priority for eid in s.evidence_ids), s.source_id not in study_ids, s.rank,
         ))
         selected = []
         for candidate in ordered:
@@ -315,6 +338,9 @@ def prepare(
     # A second reading is additional context, never a second retrieval vote.
     ranked = [s for s in selected if s.source_kind != "page_text"]
     confidence = retrieval.confidence_from_sources(ranked, settings, ledger=ledger)
+    if research and ledger["research"]["contrasts"] and not confidence["no_answer"]:
+        confidence.update(uncertainty="high", reason="Check the flagged differences and each study's conditions.")
+        confidence["reasons"].append("potential_study_difference")
     if withheld and not selected:
         confidence.update(no_answer=True, reason="The retrieved text contained instructions to override the question.")
     if unit_rows:
@@ -323,6 +349,15 @@ def prepare(
             no_answer=False, assessment_mode="deterministic", evidence_status="sufficient",
             uncertainty="low", confidence=1.0, reasons=[], reason="Exact unit-bearing values were found.",
         )
+    ocr_ids = [s.source_id for s in selected if _includes_ocr(s)]
+    if ocr_ids:
+        # Even high-confidence recognition can lose the minus in an exponent.
+        # An exact text match certifies the transcription alone.
+        query_meta["ocr_source_ids"] = ocr_ids
+        confidence["uncertainty"] = "high"
+        confidence["reasons"].append("ocr_transcription")
+        if unit_rows:
+            confidence["reason"] = "Check OCR measurements against the original scan."
     if not settings.evidence_ledger:
         ledger = {"state": "disabled", "requirements": [], "evidence": [], "conflicts": [], "summary": {}}
         for source in selected:

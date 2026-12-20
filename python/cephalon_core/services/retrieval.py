@@ -16,7 +16,7 @@ from .. import storage
 from ..config import EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID, EMBEDDING_MODEL_REVISION, RERANKER_LLAMA_CPP_REVISION, RERANKER_MODEL_ID, RERANKER_PRECISION, RERANKER_REVISION, RERANKER_SCORE_TYPE, RERANKER_WORKER_SHA256, embedding_config_hash
 from ..schemas import RagSettings, SourceChunk
 from . import chat_privacy, conversation_memory, document_scope, lexical, metrics, rerank_budget
-from . import observability
+from . import observability, study_evidence
 from . import embedding_runtime, reranker_runtime
 from .context_assembly import assemble_hierarchical_context
 from .layout_expansion import expand_layout_evidence
@@ -938,6 +938,11 @@ def compress_context(
         item["id"]: _term_set(item["text"]) for item in requirements if not item.get("named_document")
     }
     named_requirements = [item for item in requirements if item.get("named_document")]
+    # In a comparison, two studies often describe the same protocol in
+    # almost identical language. Lexical overlap across studies must not
+    # erase a different measurement (or an independent replication).
+    comparison = bool(len(named_requirements) > 1 or study_evidence.COMPARISON.search(query)
+                      or study_evidence.DISPUTE.search(query))
     candidates: list[dict[str, Any]] = []
     for source in sources:
         for block_type, text in split_context_blocks(source.text):
@@ -954,6 +959,9 @@ def compress_context(
                     else 0.0
                 )
             preservation_bonus = _preservation_bonus(block_type, text)
+            if comparison and (measure := study_evidence.MEASURE.search(text)):
+                if _term_set(measure.group(1)) & query_terms:
+                    preservation_bonus += NUMERIC_PRESERVATION_BONUS
             candidates.append({
                 "ordinal": len(candidates),
                 "source_id": source.source_id,
@@ -963,6 +971,7 @@ def compress_context(
                 "rank": source.rank,
                 "score": relevance + (source.score * 0.08) + (1.0 / max(source.rank, 1) * 0.04) + preservation_bonus,
                 "doc_id": source.doc_id,
+                "overlap_group": source.doc_id if comparison else None,
                 "doc_name": source.doc_name,
                 "relevant": relevance > 0,
                 "requirement_coverage": requirement_coverage,
@@ -975,7 +984,7 @@ def compress_context(
     candidates.sort(key=lambda item: item["score"], reverse=True)
 
     kept: list[dict[str, Any]] = []
-    seen_terms: set[str] = set()
+    seen_terms: dict[str | None, set[str]] = {}
     covered_requirements: set[str] = set()
     represented_sources: set[str] = set()
     remaining = list(candidates)
@@ -998,7 +1007,7 @@ def compress_context(
         kept.append(reserved)
         remaining.remove(reserved)
         terms = reserved["terms"]
-        seen_terms.update(terms)
+        seen_terms.setdefault(reserved["overlap_group"], set()).update(terms)
         represented_sources.add(reserved["source_id"])
         covered_requirements.add(requirement["id"])
         reserved_named_requirement_ids.append(requirement["id"])
@@ -1008,7 +1017,8 @@ def compress_context(
         best_value = float("-inf")
         for candidate in remaining:
             terms = candidate["terms"]
-            overlap = len(terms & seen_terms) / max(len(terms), 1)
+            group = seen_terms.get(candidate["overlap_group"])
+            overlap = len(terms & group) / max(len(terms), 1) if group else 0.0
             new_requirement = max(
                 (
                     coverage
@@ -1025,7 +1035,8 @@ def compress_context(
             break
         candidate = best
         terms = candidate["terms"]
-        overlap = len(terms & seen_terms) / max(len(terms), 1)
+        group = seen_terms.setdefault(candidate["overlap_group"], set())
+        overlap = len(terms & group) / max(len(terms), 1)
         covers_new = any(
             requirement_id not in covered_requirements
             and coverage >= CONTEXT_REQUIREMENT_COVERAGE
@@ -1036,7 +1047,7 @@ def compress_context(
         if overlap > COMPRESSION_DUPLICATE_THRESHOLD and kept and not covers_new and not represents_new_source:
             continue
         kept.append(candidate)
-        seen_terms.update(terms)
+        group.update(terms)
         represented_sources.add(candidate["source_id"])
         covered_requirements.update(
             requirement_id

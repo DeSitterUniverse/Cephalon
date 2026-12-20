@@ -67,7 +67,9 @@ def classify_citation_support(
     }
 
 
-def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dict[str, Any]:
+def classify_answer_support(
+    answer_text: str, sources: list[SourceChunk], *, studies: dict[str, str] | None = None,
+) -> dict[str, Any]:
     visible_answer = strip_hidden_reasoning(answer_text)
     raw_tags = [match.group(0) for match in SOURCE_TAG_PATTERN.finditer(visible_answer)]
     cited_source_ids = extract_cited_source_ids(visible_answer)
@@ -123,7 +125,7 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         if sum(1 for raw in raw_tags if SOURCE_TAG_PATTERN.fullmatch(raw).group(1).upper() == source_id) > 1
     })
     uncited_source_ids = sorted(set(available_source_ids) - set(cited_source_ids))
-    claim_validation = validate_answer_claims(visible_answer, sources)
+    claim_validation = validate_answer_claims(visible_answer, sources, studies=studies)
     claim_ids_by_source: dict[str, list[str]] = {}
     claim_text_by_source: dict[str, list[str]] = {}
     for claim in claim_validation["claims"]:
@@ -190,10 +192,12 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
     }
 
 
-def validate_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[str, Any]:
+def validate_answer_claims(
+    answer_text: str, sources: list[SourceChunk], *, studies: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Return deterministic entailment plus backward-compatible support aliases."""
 
-    return verify_answer_claims(answer_text, sources)
+    return verify_answer_claims(answer_text, sources, studies=studies)
 
 
 def repair_effect(draft_verification: dict, final_verification: dict) -> dict:

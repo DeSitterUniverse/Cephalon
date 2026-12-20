@@ -1,12 +1,13 @@
 import asyncio
+from contextlib import contextmanager
 import os
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from .. import storage
 from ..schemas import DocumentUpdateRequest, TagRequest
-from ..services import document_assets, document_scope, ingestion, parser_worker, pdf_preview, retrieval
+from ..services import document_assets, document_scope, ingestion, local_vision, parser_worker, pdf_preview, retrieval
 from ..validators import validate_document_id, validate_tag
 
 
@@ -42,12 +43,14 @@ def get_document(request: Request, doc_id: str):
     return payload
 
 
-@router.post("/documents/{doc_id}/page-preview", response_class=Response, responses={200: {"content": {"image/png": {}}}})
-def document_page_preview(request: Request, doc_id: str, body: pdf_preview.PagePreviewRequest):
-    """Render an authenticated citation using only the library's registered PDF path."""
-    doc_id = validate_document_id(doc_id)
+@contextmanager
+def _reader_errors():
     try:
-        png, bounds = pdf_preview.preview(request.app.state.sqlite, doc_id, body)
+        yield
+    except local_vision.VisionUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Confirm the configured local vision server before reading.") from exc
+    except local_vision.VisionFailed as exc:
+        raise HTTPException(status_code=502, detail="Local vision did not return a usable reading.") from exc
     except pdf_preview.SourceChanged as exc:
         raise HTTPException(status_code=409, detail="The cited PDF changed or is unavailable. Refresh the source.") from exc
     except pdf_preview.PreviewBusy as exc:
@@ -56,6 +59,23 @@ def document_page_preview(request: Request, doc_id: str, body: pdf_preview.PageP
         raise HTTPException(status_code=504, detail="PDF preview timed out.") from exc
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="Unable to preview this PDF page or region.") from exc
+
+
+@router.post("/documents/{doc_id}/read-region")
+def read_region(request: Request, doc_id: str, body: local_vision.RegionReadRequest):
+    """Interpret one explicitly selected crop without storing a chat or source."""
+    doc_id = validate_document_id(doc_id)
+    with _reader_errors():
+        result = local_vision.read_region(request.app.state, doc_id, body)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/documents/{doc_id}/page-preview", response_class=Response, responses={200: {"content": {"image/png": {}}}})
+def document_page_preview(request: Request, doc_id: str, body: pdf_preview.PagePreviewRequest):
+    """Render an authenticated citation using only the library's registered PDF path."""
+    doc_id = validate_document_id(doc_id)
+    with _reader_errors():
+        png, bounds = pdf_preview.preview(request.app.state.sqlite, doc_id, body)
     return Response(png, media_type="image/png", headers={
         "Cache-Control": "no-store", "X-Region-Highlighted": str(bounds is not None).lower(),
         **({"X-Region-Bounds": ",".join(map(str, bounds))} if bounds else {}),

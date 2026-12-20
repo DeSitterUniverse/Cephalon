@@ -794,6 +794,7 @@ async def build_structured_child_chunks(
             and (
                 current[-1].heading_path != block.heading_path
                 or current[-1].page_number != block.page_number
+                or current[-1].provenance.get("column") != block.provenance.get("column")
                 or current[-1].block_type != block.block_type
                 or current_tokens + block_tokens > maximum
             )
@@ -806,6 +807,40 @@ async def build_structured_child_chunks(
             flush()
     flush()
     return drafts
+
+
+def _layout_provenance(blocks: list[DocumentBlock], text: str) -> dict:
+    """Rebase PDF line offsets onto the exact text stored for this child."""
+    if not any(block.provenance.get("line_regions") for block in blocks):
+        return {}
+    original = "\n".join(block.text.strip() for block in blocks)
+    start = 0
+    if original != text:
+        # Semantic splitting replaces inter-sentence spaces with newlines.
+        # Only a unique, length-preserving match defines reliable offsets.
+        normalized = original.replace("\n", " ")
+        piece = text.replace("\n", " ")
+        start = normalized.find(piece)
+        if start < 0 or normalized.find(piece, start + 1) >= 0:
+            # Distinguish an ambiguous alignment from legacy records where
+            # the enclosing block rectangle is the only available geometry.
+            return {"line_regions": []}
+    result = {}
+    if not start and (previous := blocks[0].provenance.get("continues_from")):
+        result["continues_from"] = previous
+    if start + len(text) == len(original) and (following := blocks[-1].provenance.get("continues_to")):
+        result["continues_to"] = following
+    regions = []
+    offset = -start
+    for block in blocks:
+        for left, right, *box in block.provenance.get("line_regions", ()):
+            lo, hi = max(0, left + offset), min(len(text), right + offset)
+            if lo < hi:
+                regions.append((lo, hi, *box))
+        offset += len(block.text.strip()) + 1
+    if regions:
+        result["line_regions"] = regions
+    return result
 
 
 def _child_from_blocks(blocks: list[DocumentBlock], *, text: str | None = None) -> ChildDraft:
@@ -822,8 +857,9 @@ def _child_from_blocks(blocks: list[DocumentBlock], *, text: str | None = None) 
             max(box[2] for box in boxes),
             max(box[3] for box in boxes),
         )
+    child_text = (text if text is not None else "\n".join(block.text.strip() for block in blocks)).strip()
     return ChildDraft(
-        text=(text if text is not None else "\n".join(block.text.strip() for block in blocks)).strip(),
+        text=child_text,
         block_type=next(iter(block_types)) if len(block_types) == 1 else "mixed",
         heading_path=list(paths[0]) if paths else [],
         page_number=min(page_numbers) if page_numbers else None,
@@ -831,6 +867,7 @@ def _child_from_blocks(blocks: list[DocumentBlock], *, text: str | None = None) 
         block_index=min((block.block_index for block in blocks), default=None),
         bounding_box=bounding_box,
         provenance={
+            **(_layout_provenance(blocks, child_text) if same_page else {}),
             "source_block_indices": [block.block_index for block in blocks],
             "ocr_regions": [
                 {

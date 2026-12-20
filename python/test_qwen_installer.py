@@ -1,5 +1,6 @@
-"""Use small local stand-ins to test the Qwen installer without downloading weights."""
+"""Exercise both local chat installers without downloading weights."""
 
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -18,34 +19,35 @@ PAYLOAD = b"GGUF synthetic Qwen fixture"
 CHECKSUM = hashlib.sha256(PAYLOAD).hexdigest()
 
 
-@pytest.fixture
-def install(tmp_path, monkeypatch):
-    destination = tmp_path / "model root" / "qwen3.5-4b-q5_k_m"
-    monkeypatch.setattr(installer.settings, "chat_model_dir", str(destination))
-    monkeypatch.setattr(installer, "CHAT_GGUF_BYTES", len(PAYLOAD))
-    monkeypatch.setattr(installer, "CHAT_GGUF_SHA256", CHECKSUM)
+@pytest.fixture(params=["qwen", "astabrief"])
+def install(request, tmp_path, monkeypatch):
+    key = request.param
+    destination = tmp_path / "model root" / installer.CHAT_MODELS[key].directory
+    monkeypatch.setattr(installer.settings, "model_dir", str(destination.parent))
+    model = replace(installer.CHAT_MODELS[key], size=len(PAYLOAD), sha256=CHECKSUM)
+    monkeypatch.setitem(installer.CHAT_MODELS, key, model)
     monkeypatch.setattr(installer, "hf_hub_download", lambda *_a, **_kw: pytest.fail("Unexpected network request"))
 
     def run(*options):
-        monkeypatch.setattr(sys, "argv", ["setup_retrieval_models.py", "qwen", *map(str, options)])
+        monkeypatch.setattr(sys, "argv", ["setup_retrieval_models.py", key, *map(str, options)])
         installer.main()
 
-    return run, destination
+    return run, destination, model
 
 
 def test_local_install_respects_default_model_dir_and_rechecks_bytes_without_rewriting(install, tmp_path, monkeypatch):
-    run, destination = install
+    run, destination, profile = install
     source = tmp_path / "existing file.gguf"
     source.write_bytes(PAYLOAD)
     run("--from-file", source)
-    model = destination / installer.CHAT_MODEL_FILE
+    model = destination / profile.filename
     manifest = destination / installer.MANIFEST_FILE
     assert source.read_bytes() == model.read_bytes() == PAYLOAD and not source.samefile(model)
     metadata = json.loads(manifest.read_bytes())
-    assert metadata["model_id"] == installer.CHAT_MODEL_NAME
-    assert metadata["repo"] == metadata["gguf_repo"] == installer.CHAT_GGUF_REPO
-    assert metadata["revision"] == metadata["gguf_revision"] == installer.CHAT_GGUF_REVISION
-    assert metadata["files"] == {installer.CHAT_MODEL_FILE: CHECKSUM}
+    assert metadata["model_id"] == profile.name
+    assert metadata["repo"] == metadata["gguf_repo"] == profile.repo
+    assert metadata["revision"] == metadata["gguf_revision"] == profile.revision
+    assert metadata["files"] == {profile.filename: CHECKSUM}
     assert metadata["size_bytes"] == len(PAYLOAD)
     with monkeypatch.context() as patch:
         patch.setattr(installer.os, "replace", lambda *_a: pytest.fail("Valid install was rewritten"))
@@ -58,14 +60,14 @@ def test_local_install_respects_default_model_dir_and_rechecks_bytes_without_rew
 
 
 def test_pinned_download_stages_on_destination_volume_and_can_recover_missing_manifest(install, tmp_path, monkeypatch):
-    run, default = install
+    run, default, profile = install
     destination = tmp_path / "custom"
-    model = destination / installer.CHAT_MODEL_FILE
+    model = destination / profile.filename
     manifest = destination / installer.MANIFEST_FILE
 
     def download(repo, name, *, revision, local_dir):
-        assert repo == installer.CHAT_GGUF_REPO and revision == installer.CHAT_GGUF_REVISION
-        assert name == installer.CHAT_MODEL_FILE
+        assert repo == profile.repo and revision == profile.revision
+        assert name == profile.filename
         assert Path(local_dir).parent == destination and not model.exists() and not manifest.exists()
         staged = Path(local_dir) / name
         staged.write_bytes(PAYLOAD)
@@ -84,9 +86,9 @@ def test_pinned_download_stages_on_destination_volume_and_can_recover_missing_ma
 
 @pytest.mark.parametrize(("payload", "error"), [(b"partial", "bytes"), (b"x" * len(PAYLOAD), "SHA-256")])
 def test_wrong_local_size_or_hash_preserves_prior_files(install, tmp_path, payload, error):
-    run, destination = install
+    run, destination, profile = install
     destination.mkdir(parents=True)
-    model = destination / installer.CHAT_MODEL_FILE
+    model = destination / profile.filename
     manifest = destination / installer.MANIFEST_FILE
     model.write_bytes(b"previous model")
     manifest.write_bytes(b"{}")
@@ -99,7 +101,7 @@ def test_wrong_local_size_or_hash_preserves_prior_files(install, tmp_path, paylo
 
 
 def test_download_failure_or_tampering_leaves_nothing_published(install, monkeypatch):
-    run, destination = install
+    run, destination, _ = install
 
     def interrupted(_repo, filename, *, local_dir, **_kwargs):
         (Path(local_dir) / filename).write_bytes(b"partial")
@@ -122,7 +124,7 @@ def test_download_failure_or_tampering_leaves_nothing_published(install, monkeyp
 
 
 def test_rejects_insufficient_space_or_unrelated_manifest_before_downloading(install, monkeypatch):
-    run, destination = install
+    run, destination, _ = install
     monkeypatch.setattr(installer.shutil, "disk_usage", lambda path: SimpleNamespace(free=1))
     with pytest.raises(RuntimeError, match="Insufficient free space"):
         run()
@@ -165,3 +167,19 @@ def test_shared_runtime_command_defaults_to_configured_data_directory(tmp_path, 
         tmp_path / "data" / "runtimes" / f"llama-{installer.EMBEDDING_LLAMA_RELEASE}-vulkan",
         tmp_path / "override",
     ]
+
+def test_optional_projector_is_pinned_and_independent_of_base_weights(tmp_path, monkeypatch):
+    data = b"GGUF small projector"
+    source = tmp_path / "source"
+    source.write_bytes(data)
+    projector = replace(installer.QWEN_PROJECTOR, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(installer, "QWEN_PROJECTOR", projector)
+    args = SimpleNamespace(model_dir=tmp_path, projector_file=source)
+    installer.setup_projector(args)
+    target = tmp_path / projector.filename
+    assert target.read_bytes() == data
+    target.write_bytes(b"previous")
+    source.write_bytes(b"x" * len(data))
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        installer.setup_projector(args)
+    assert target.read_bytes() == b"previous"

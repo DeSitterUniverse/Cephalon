@@ -222,7 +222,27 @@ class VisibleAnswerFilter:
         return self._citations.feed(THINK_CLOSE_PATTERN.sub("", pending)) + self._citations.finish()
 
 
-def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[str, Any]:
+def _wrong_study(claim: str, cited: list[SourceChunk], studies: dict[str, str] | None) -> bool:
+    """Test an explicit, leading attribution, never an incidental mention."""
+    if not studies or not cited:
+        return False
+    text = " ".join(claim.split()).casefold()
+    intro = re.match(r"^(?:in|according to) (?:the )?", text)
+    start = (text[intro.end():] if intro else text).lstrip("\"'“‘*_`")
+    for name in sorted(studies, key=len, reverse=True):
+        if len(name) < 4 or not start.startswith(name):
+            continue
+        rest = start[len(name):].lstrip("\"'”’*_`")
+        if (intro and rest.startswith(",")) or re.match(
+            r"^(?::|\s+(?:report(?:s|ed)?|found|shows?|showed|observed|measured)\b)", rest,
+        ):
+            return all(source.doc_id != studies[name] for source in cited)
+    return False
+
+
+def verify_answer_claims(
+    answer_text: str, sources: list[SourceChunk], *, studies: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Verify at most 32 answer statements against their cited sources."""
 
     visible_answer = strip_hidden_reasoning(answer_text)
@@ -266,6 +286,7 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         combined_evidence = "\n".join(numeric_evidence.values())
         numeric = _verify_numbers(claim_text, combined_evidence, known_sources)
         polarity_conflict = _polarity_conflict(claim_text, evidence_by_source)
+        wrong_study = _wrong_study(claim_text, known_sources, studies)
         scalar_lookup = _is_scalar_lookup(claim_text) and numeric["status"] == "entailed"
 
         if not cited_ids:
@@ -277,6 +298,9 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         elif not all(text.strip() for text in evidence_by_source.values()):
             entailment = "unsupported"
             reason = "One or more sources were excluded from the model-visible evidence."
+        elif wrong_study:
+            entailment = "unsupported"
+            reason = "The named study differs from every document cited for this finding."
         elif numeric["status"] in {"contradicted", "unit_mismatch"}:
             entailment = "contradicted"
             reason = numeric["reason"]
@@ -343,6 +367,7 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
             "coverage_by_source": {key: round(value, 6) for key, value in coverage_by_source.items()},
             "numeric_verification": numeric,
             "negation_conflict": polarity_conflict,  # Existing semantic-audit veto.
+            **({"attribution_conflict": True} if wrong_study else {}),
         })
 
     summary = _summary(claims)

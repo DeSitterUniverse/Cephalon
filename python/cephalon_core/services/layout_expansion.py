@@ -157,7 +157,8 @@ def _chunk_row(conn, chunk_id: str):
 def _should_expand(row, layout_query: bool) -> bool:
     if layout_query or row["block_type"] in {"table", "caption", "footnote"}:
         return True
-    if _asset_ids(row):
+    layout = _provenance(row)
+    if layout.get("asset_ids") or layout.get("continues_to") or layout.get("continues_from"):
         return True
     return bool(ANAPHORA_RE.search(str(row["text"]).lstrip()))
 
@@ -194,8 +195,15 @@ def _neighbours(conn, row, layout_query: bool) -> list[tuple[Any, str, str]]:
 
 
 def _relationship(left, right, layout_query: bool) -> tuple[int, str, str] | None:
-    left_assets = _asset_ids(left)
-    right_assets = _asset_ids(right)
+    a, b = _provenance(left), _provenance(right)
+    index_delta = int(right["chunk_index"]) - int(left["chunk_index"])
+    if abs(index_delta) == 1:
+        before, after = (a, b) if index_delta > 0 else (b, a)
+        if _linked(before, after, "continues_to") and _linked(after, before, "continues_from"):
+            edge = "continues_on_next_page" if _page_delta(left, right) == 1 else "continues_in_next_column"
+            return 0, edge, "linked lines preserve interrupted prose across the layout boundary"
+    left_assets = _ids(a, "asset_ids")
+    right_assets = _ids(b, "asset_ids")
     shared_assets = left_assets & right_assets
     if shared_assets:
         edge = "caption_of" if "caption" in {left["block_type"], right["block_type"]} else "asset_context"
@@ -204,7 +212,6 @@ def _relationship(left, right, layout_query: bool) -> tuple[int, str, str] | Non
     same_heading = bool(left["heading_path"] and left["heading_path"] == right["heading_path"])
     same_parent = bool(left["parent_id"] and left["parent_id"] == right["parent_id"])
     page_delta = _page_delta(left, right)
-    index_delta = int(right["chunk_index"]) - int(left["chunk_index"])
     if page_delta == 1 and (same_heading or same_parent):
         return 1, "continues_on_next_page", "adjacent pages retain the same section or parent"
 
@@ -225,13 +232,22 @@ def _relationship(left, right, layout_query: bool) -> tuple[int, str, str] | Non
     return None
 
 
-def _asset_ids(row) -> set[str]:
+def _provenance(row) -> dict:
     try:
         provenance = json.loads(row["provenance_json"] or "{}")
     except (TypeError, json.JSONDecodeError):
-        return set()
-    values = provenance.get("asset_ids", []) if isinstance(provenance, dict) else []
-    return {str(value) for value in values if value}
+        return {}
+    return provenance if isinstance(provenance, dict) else {}
+
+
+def _ids(provenance: dict, field: str) -> set[str]:
+    values = provenance.get(field)
+    return {value for value in values if isinstance(value, str) and value} if isinstance(values, list) else set()
+
+
+def _linked(source: dict, target: dict, field: str) -> bool:
+    element_id = source.get(field)
+    return isinstance(element_id, str) and element_id in _ids(target, "element_ids")
 
 
 def _page_delta(left, right) -> int | None:

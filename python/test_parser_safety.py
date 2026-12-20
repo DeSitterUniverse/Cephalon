@@ -142,3 +142,72 @@ def test_ocr_unavailable_or_timeout_never_fabricates_text(tmp_path, monkeypatch)
     monkeypatch.setattr(page_ocr, "subprocess", SimpleNamespace(**{**vars(subprocess), "run": timeout}))
     timed_out = pdf_parser.parse_pdf(SCAN)
     assert timed_out.text == "" and any("timed out" in warning for warning in timed_out.warnings)
+
+
+def test_ocr_mixed_page_keeps_native_lines_and_only_accepts_uncovered_scan(tmp_path, monkeypatch):
+    import io
+    from PIL import Image
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    # Add running native text outside the existing scanned image. A whole-page
+    # text/no-text decision loses all of the scanned body on this page.
+    writer = PdfWriter(clone_from=SCAN)
+    page = writer.pages[0]
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Courier"),
+    })
+    page["/Resources"][NameObject("/Font")] = DictionaryObject({NameObject("/F1"): font})
+    stream = DecodedStreamObject()
+    stream.set_data(page.get_contents().get_data() + b"\nBT /F1 10 Tf 80 772 Td (Running header) Tj ET\n"
+                    b"BT /F1 10 Tf 80 15 Td (Native footer) Tj ET")
+    page.replace_contents(stream)
+    path = tmp_path / "mixed.pdf"
+    writer.write(path)
+    assert pdf_parser.parse_pdf(str(path)).text == "Running header\n\nNative footer"
+    calls = []
+
+    def recognize(binary, png):
+        calls.append(binary)
+        with Image.open(io.BytesIO(png)) as image:
+            # At 180 dpi the image starts 90 pixels below the top of the page.
+            assert image.crop((0, 0, 1500, 80)).getextrema() == ((255, 255),) * 3
+        return (
+            "level\tblock_num\tpar_num\tline_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+            "5\t1\t1\t1\t210\t20\t120\t24\t100\tduplicate\n"
+            "5\t1\t1\t2\t120\t200\t250\t25\t84\tRecovered\n"
+        )
+
+    monkeypatch.setenv("CEPHALON_OCR", "1")
+    monkeypatch.setattr(page_ocr, "_executable", lambda: "local")
+    monkeypatch.setattr(page_ocr, "_recognize_png", recognize)
+    result = pdf_parser.parse_pdf(str(path))
+    assert calls == ["local"]
+    assert result.text == "Running header\n\nRecovered\n\nNative footer"
+    assert "Recovered" not in result.page_texts[1]
+    line = result.blocks[1]
+    assert line.bounding_box == (48, 80, 148, 90)
+    assert line.provenance["ocr"]["image_box"] == (36, 36, 576, 756)
+    assert line.provenance["ocr"]["confidence"] == 0.84
+    monkeypatch.setattr(page_ocr, "MAX_PAGES", 0)
+    limited = pdf_parser.parse_pdf(str(path))
+    assert len(calls) == 1 and "Recovered" not in limited.text
+    assert any("OCR page limit" in warning for warning in limited.warnings)
+
+
+def test_ocr_skips_native_overlays_small_images_and_ambiguous_geometry():
+    layout = SimpleNamespace(width=600, height=800, bbox=(0, 0, 600, 800),
+                             images=[dict(x0=50, top=120, x1=560, bottom=700)])
+    block = pdf_parser.DocumentBlock("Heading", 1, bounding_box=(50, 10, 150, 24))
+    assert page_ocr.uncovered_regions(layout, [block]) == [(50, 120, 560, 700)]
+    layout.cropbox = (10, 10, 590, 790)
+    assert not page_ocr.uncovered_regions(layout, [block])
+    layout.cropbox = None
+    layout.rotation = 90
+    assert not page_ocr.uncovered_regions(layout, [block])
+    layout.rotation = 0
+    block.bounding_box = (50, 132, 380, 148)
+    assert not page_ocr.uncovered_regions(layout, [block])
+    layout.images[0]["top"] = 640
+    assert not page_ocr.uncovered_regions(layout, [block])

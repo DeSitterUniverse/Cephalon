@@ -19,7 +19,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 from cephalon_core.config import (  # noqa: E402
-    CHAT_GGUF_BYTES, CHAT_GGUF_REPO, CHAT_GGUF_REVISION, CHAT_GGUF_SHA256, CHAT_MODEL_FILE, CHAT_MODEL_NAME,
+    CHAT_MODELS, PinnedGGUF, QWEN_PROJECTOR,
     EMBEDDER_MODEL_FILE, EMBEDDING_GGUF_REPO, EMBEDDING_GGUF_REVISION,
     EMBEDDING_GGUF_SHA256, EMBEDDING_LLAMA_RELEASE, EMBEDDING_MODEL_ID,
     EMBEDDING_MODEL_REVISION, RERANKER_FILE_SHA256, RERANKER_LLAMA_CPP_REVISION,
@@ -52,36 +52,37 @@ def hf_hub_download(*args, **kwargs):
     return download(*args, **kwargs)
 
 
-def _stage_qwen(path: Path, from_file: Path | None, required: int) -> None:
+def _stage_chat(model: PinnedGGUF, path: Path, from_file: Path | None, required: int) -> None:
     source = from_file.expanduser().resolve() if from_file else None
-    if source is not None and (not source.is_file() or source.stat().st_size != CHAT_GGUF_BYTES):
-        raise RuntimeError(f"Expected a local {CHAT_MODEL_FILE} of {CHAT_GGUF_BYTES:,} bytes.")
+    if source is not None and (not source.is_file() or source.stat().st_size != model.size):
+        raise RuntimeError(f"Expected a local {model.filename} of {model.size:,} bytes.")
     free = shutil.disk_usage(path.parent).free
     if free < required:
         raise RuntimeError(f"Insufficient free space at {path.parent.parent}. Need {required:,} bytes, found {free:,}.")
     if source is None:
         source = Path(hf_hub_download(
-            CHAT_GGUF_REPO, CHAT_MODEL_FILE, revision=CHAT_GGUF_REVISION, local_dir=str(path.parent),
+            model.repo, model.filename, revision=model.revision, local_dir=str(path.parent),
         ))
     if source != path:
         shutil.copyfile(source, path)
-    if path.is_symlink() or path.stat().st_size != CHAT_GGUF_BYTES:
-        raise RuntimeError(f"Unexpected size or link for {CHAT_MODEL_FILE}.")
-    if digest(path) != CHAT_GGUF_SHA256:
-        raise RuntimeError(f"SHA-256 mismatch for {CHAT_MODEL_FILE}. Check the pinned model revision.")
+    if path.is_symlink() or path.stat().st_size != model.size:
+        raise RuntimeError(f"Unexpected size or link for {model.filename}.")
+    if digest(path) != model.sha256:
+        raise RuntimeError(f"SHA-256 mismatch for {model.filename}. Check the pinned model revision.")
 
 
-def setup_qwen(args) -> None:
+def setup_chat(args) -> None:
+    model = CHAT_MODELS["qwen" if args.command == "qwen-vision" else args.command]
     destination = args.model_dir.expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    target = destination / CHAT_MODEL_FILE
+    target = destination / model.filename
     manifest = destination / MANIFEST_FILE
     if target.is_symlink() or manifest.is_symlink():
         raise RuntimeError("Choose a model directory without redirected model or manifest files.")
     metadata = {
-        "model_id": CHAT_MODEL_NAME, "repo": CHAT_GGUF_REPO, "revision": CHAT_GGUF_REVISION,
-        "gguf_repo": CHAT_GGUF_REPO, "gguf_revision": CHAT_GGUF_REVISION,
-        "files": {CHAT_MODEL_FILE: CHAT_GGUF_SHA256}, "size_bytes": CHAT_GGUF_BYTES,
+        "model_id": model.name, "repo": model.repo, "revision": model.revision,
+        "gguf_repo": model.repo, "gguf_revision": model.revision,
+        "files": {model.filename: model.sha256}, "size_bytes": model.size,
     }
     manifest_bytes = json.dumps(metadata, indent=2, sort_keys=True).encode("utf-8")
     previous = {}
@@ -90,25 +91,41 @@ def setup_qwen(args) -> None:
             previous = json.loads(manifest.read_bytes())
         except ValueError:
             pass  # The manifest can be reconstructed from verified model bytes.
-        if not isinstance(previous, dict) or previous.get("model_id", CHAT_MODEL_NAME) != CHAT_MODEL_NAME:
+        if not isinstance(previous, dict) or previous.get("model_id", model.name) != model.name:
             raise RuntimeError("This directory already contains a different model. Choose a dedicated --model-dir.")
-    installed = target.is_file() and target.stat().st_size == CHAT_GGUF_BYTES and digest(target) == CHAT_GGUF_SHA256
+    installed = target.is_file() and target.stat().st_size == model.size and digest(target) == model.sha256
     if not installed or previous != metadata:
         # The staged artifact lives on the destination volume. A failed
         # download, copy or verification leaves the previous installation intact.
-        with tempfile.TemporaryDirectory(prefix=".cephalon-qwen-", dir=destination) as scratch:
-            staged_model = Path(scratch) / CHAT_MODEL_FILE
+        with tempfile.TemporaryDirectory(prefix=f".cephalon-{args.command}-", dir=destination) as scratch:
+            staged_model = Path(scratch) / model.filename
             staged_manifest = Path(scratch) / MANIFEST_FILE
             if not installed:
-                _stage_qwen(staged_model, args.from_file, CHAT_GGUF_BYTES + len(manifest_bytes))
+                _stage_chat(model, staged_model, args.from_file, model.size + len(manifest_bytes))
             staged_manifest.write_bytes(manifest_bytes)
             if not installed:
                 os.replace(staged_model, target)
             os.replace(staged_manifest, manifest)
     print(json.dumps({
-        "model_id": CHAT_MODEL_NAME, "model_file": str(target), "sha256": CHAT_GGUF_SHA256,
-        "revision": CHAT_GGUF_REVISION, "status": "verified" if installed else "installed",
+        "model_id": model.name, "model_file": str(target), "sha256": model.sha256,
+        "revision": model.revision, "status": "verified" if installed else "installed",
     }, indent=2))
+
+
+def setup_projector(args) -> None:
+    """Publish the optional projector independently so plain Qwen remains usable."""
+    destination = args.model_dir.expanduser().resolve()
+    target = destination / QWEN_PROJECTOR.filename
+    if target.is_symlink():
+        raise RuntimeError("Choose a model directory without a redirected projector.")
+    installed = target.is_file() and target.stat().st_size == QWEN_PROJECTOR.size and digest(target) == QWEN_PROJECTOR.sha256
+    if not installed:
+        with tempfile.TemporaryDirectory(prefix=".cephalon-vision-", dir=destination) as scratch:
+            staged = Path(scratch) / QWEN_PROJECTOR.filename
+            _stage_chat(QWEN_PROJECTOR, staged, args.projector_file, QWEN_PROJECTOR.size)
+            os.replace(staged, target)
+    print(json.dumps({"projector": str(target), "sha256": QWEN_PROJECTOR.sha256,
+                      "status": "verified" if installed else "installed"}, indent=2))
 
 
 def setup_embeddinggemma(args) -> None:
@@ -255,10 +272,13 @@ def setup_jina_llama(args) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    qwen = subcommands.add_parser("qwen", help=f"Install or verify {CHAT_MODEL_NAME} for local chat")
-    qwen.add_argument("--model-dir", type=Path, default=Path(settings.chat_model_dir),
-                      help="Dedicated installation directory (default: %(default)s)")
-    qwen.add_argument("--from-file", type=Path, help="Copy and verify a local GGUF instead of downloading it")
+    for key, model in {**CHAT_MODELS, "qwen-vision": CHAT_MODELS["qwen"]}.items():
+        chat = subcommands.add_parser(key, help=f"Install or verify {model.name} for local chat")
+        chat.add_argument("--model-dir", type=Path, default=Path(settings.model_dir, model.directory),
+                          help="Dedicated installation directory (default: %(default)s)")
+        chat.add_argument("--from-file", type=Path, help="Copy and verify a local GGUF instead of downloading it")
+        if key == "qwen-vision":
+            chat.add_argument("--projector-file", type=Path, help="Install the verified F16 vision projector offline")
     embedder = subcommands.add_parser("embeddinggemma")
     embedder.add_argument("--model-dir", type=Path, required=True)
     jina = subcommands.add_parser("jina")
@@ -275,8 +295,10 @@ def main() -> None:
                        help="Versioned runtime directory (default: %(default)s)")
     llama.add_argument("--archive", type=Path, help="Reuse a local archive with the pinned release checksum")
     args = parser.parse_args()
-    if args.command == "qwen":
-        setup_qwen(args)
+    if args.command in CHAT_MODELS or args.command == "qwen-vision":
+        setup_chat(args)
+        if args.command == "qwen-vision":
+            setup_projector(args)
     elif args.command == "embeddinggemma":
         setup_embeddinggemma(args)
     elif args.command == "jina":

@@ -1,7 +1,10 @@
 """Authenticated, version-bound PDF previews with a real PDFium subprocess."""
 
 import hashlib
+import base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
+import json
 import os
 from pathlib import Path
 import threading
@@ -16,7 +19,7 @@ import pytest
 from cephalon_core import storage
 from cephalon_core.app_factory import create_app
 from cephalon_core.config import Settings
-from cephalon_core.services import parser_worker, pdf_parser, pdf_preview
+from cephalon_core.services import local_vision, parser_worker, pdf_parser, pdf_preview
 
 
 TOKEN = "preview-session-" + "a" * 32
@@ -24,6 +27,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 GENERATION = "b" * 32
 DOC_ID = str(uuid.uuid4())
 ROUTE = f"/documents/{DOC_ID}/page-preview"
+VISION_ROUTE = f"/documents/{DOC_ID}/read-region"
 
 
 def make_pdf(path: Path, *, width=240, height=300, pages=2, rotation=0, cropped=False):
@@ -221,3 +225,163 @@ def test_timeout_size_and_concurrency_limits_release_workers(reader, citation, m
         patch.setattr(pdf_preview, "MAX_PNG_BYTES", 12)
         assert reader.post(ROUTE, json=body, headers=AUTH).status_code == 422
     assert reader.post(ROUTE, json=body, headers=AUTH).status_code == 200
+
+
+@pytest.fixture
+def vision(monkeypatch):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, self.headers, body))
+            self.send_response(self.server.result_code)
+            if self.server.result_code == 307:
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/redirect")
+            self.end_headers()
+            self.wfile.write(self.server.output)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.requests = requests
+        server.result_code = 200
+        server.output = json.dumps({"choices": [{"message": {
+            "role": "assistant", "content": "<think>hidden</think>A dark rectangle.",
+        }, "finish_reason": "stop"}]}).encode()
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        monkeypatch.setenv("CEPHALON_VISION_PORT", str(server.server_port))
+        monkeypatch.setenv("CEPHALON_VISION_MODEL", "vision-test")
+        # A local request may not inherit a proxy or a cloud API key.
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("NO_PROXY", "")
+        monkeypatch.setenv("OPENAI_API_KEY", "not-for-local-vision")
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _confirmed(body, vision):
+    return {**body, "confirm_local": True, "expected_model": "vision-test", "expected_port": vision.server_port}
+
+
+def test_local_vision_roundtrip_sends_only_the_verified_crop_and_is_transient(reader, citation, vision):
+    path, body = citation
+    assert local_vision.status() == {"configured": True, "port": vision.server_port, "model": "vision-test"}
+    assert not vision.requests
+    before = reader.app.state.sqlite.total_changes
+    result = reader.post(VISION_ROUTE, headers=AUTH, json=_confirmed(body, vision))
+    assert result.status_code == 200, result.text
+    assert result.headers["cache-control"] == "no-store"
+    assert reader.app.state.sqlite.total_changes == before
+    (endpoint, headers, sent), = vision.requests
+    assert endpoint == "/v1/chat/completions" and "Authorization" not in headers
+    assert path.name not in str(sent) and body["document_version"] not in str(sent)
+    assert sent["model"] == "vision-test" and not sent["stream"]
+    system, user = sent["messages"]
+    assert system["role"] == "system" and user["role"] == "user"
+    text, image = user["content"]
+    assert text["type"] == "text" and image["type"] == "image_url"
+    raw = image["image_url"]["url"]
+    png = base64.b64decode(raw.removeprefix("data:image/png;base64,"), validate=True)
+    with Image.open(io.BytesIO(png)) as crop:
+        assert crop.size == (220, 48)
+        assert crop.getpixel((35, 15)) == (0, 0, 0)
+        assert all(r == g == b for _, (r, g, b) in crop.getcolors(1024))
+    assert result.json() == {
+        "verified": False, "model": "vision-test", "page_number": 2, "bounding_box": body["bounding_box"],
+        "interpretation": "A dark rectangle.", "image_sha256": hashlib.sha256(png).hexdigest(),
+    }
+
+
+def test_local_vision_requires_auth_opt_in_and_matching_configuration(reader, citation, vision, monkeypatch):
+    _, body = citation
+    confirmed = _confirmed(body, vision)
+    assert reader.post(VISION_ROUTE, json=confirmed).status_code == 401
+    monkeypatch.setattr(parser_worker, "run", lambda *_a, **_kw: pytest.fail("Unexpected render"))
+    for update in ({"bounding_box": None}, {"confirm_local": "true"}, {"confirm_local": 1},
+                   {"url": "https://example.invalid"}, {"question": "a" * 501}):
+        assert reader.post(VISION_ROUTE, headers=AUTH, json={**confirmed, **update}).status_code == 422
+    for update in ({"confirm_local": False}, {"expected_model": "different"}, {"expected_port": 2345}):
+        assert reader.post(VISION_ROUTE, headers=AUTH, json={**confirmed, **update}).status_code == 503
+    with local_vision._SLOT:
+        assert reader.post(VISION_ROUTE, headers=AUTH, json=confirmed).status_code == 429
+    for invalid in ("", "http://outside", "54321/path", "127.0.0.1:8080", "99999", "443"):
+        monkeypatch.setenv("CEPHALON_VISION_PORT", invalid)
+        assert not local_vision.status()["configured"]
+        assert reader.post(VISION_ROUTE, headers=AUTH, json=confirmed).status_code == 503
+    assert not vision.requests
+
+
+@pytest.mark.parametrize("changes,box", [
+    ({"rotation": 90}, [30, 30, 140, 54]),
+    ({"cropped": True}, [30, 30, 140, 54]),
+    ({}, [10, 10, 11, 42]),
+    ({}, [0, 0, 240, 300]),
+    ({}, [10, 10, 248, 42]),
+])
+def test_local_vision_never_substitutes_the_full_page(reader, tmp_path, changes, box, vision):
+    path = tmp_path / "scope.pdf"
+    make_pdf(path, **changes)
+    body = _confirmed(register(reader.app.state.sqlite, path), vision)
+    result = reader.post(VISION_ROUTE, headers=AUTH, json={**body, "bounding_box": box})
+    assert result.status_code == 422 and not vision.requests
+
+
+def test_local_vision_rechecks_current_source_after_inference(reader, citation, vision, monkeypatch):
+    path, body = citation
+
+    def replace_file(*_args):
+        path.write_bytes(b"replaced")
+        return "Prior statement."
+
+    monkeypatch.setattr(local_vision, "_completion", replace_file)
+    result = reader.post(VISION_ROUTE, headers=AUTH, json=_confirmed(body, vision))
+    assert result.status_code == 409 and "Prior statement" not in result.text
+
+
+def test_local_vision_rejects_redirects_overflow_invalid_data_and_fabricated_citations(vision):
+    vision.result_code = 307
+    with pytest.raises(local_vision.VisionFailed):
+        local_vision._completion(vision.server_port, "vision-test", b"crop", "")
+    assert len(vision.requests) == 1
+    vision.result_code = 200
+    for output in [b"invalid", b"x" * (local_vision.MAX_RESPONSE_BYTES + 100), b'{"choices":[]}',
+                   b'{"choices":[{"message":{"content":"Use [[src:S1]]"}}]}',
+                   b'{"choices":[{"message":{"content":"<think>unfinished"}}]}',
+                   b'{"choices":[{"message":{"content":"Partial"},"finish_reason":"length"}]}']:
+        vision.output = output
+        with pytest.raises(local_vision.VisionFailed):
+            local_vision._completion(vision.server_port, "vision-test", b"crop", "")
+
+
+def test_managed_visual_read_requires_live_process_and_idle_model_lane(reader, citation, vision, monkeypatch):
+    from types import SimpleNamespace
+    from cephalon_core.runtime import ModelRuntime
+    from cephalon_core.services import managed_chat
+
+    state = reader.app.state
+    state.settings = Settings()
+    state.settings.chat_port = vision.server_port
+    state.model_runtime = ModelRuntime()
+    state.llama_server_settings = managed_chat.defaults(state.settings, "qwen_vision")
+    state.active_model_name = state.llama_server_settings.model_name
+    state.chat_key = "fixture-key"
+    state.chat_process = SimpleNamespace(poll=lambda: None)
+    _, body = citation
+    confirmed = {**_confirmed(body, vision), "expected_model": state.active_model_name}
+    assert local_vision.status(state)["model"] == state.active_model_name
+    with state.model_runtime.exclusive():
+        assert reader.post(VISION_ROUTE, json=confirmed, headers=AUTH).status_code == 429
+    assert not vision.requests
+    result = reader.post(VISION_ROUTE, json=confirmed, headers=AUTH).raise_for_status()
+    assert not result.json()["verified"] and state.chat_key not in result.text
+    assert len(vision.requests) == 1 and vision.requests[0][1]["Authorization"] == "Bearer fixture-key"
+    state.chat_process = None
+    assert not local_vision.status(state)["configured"]
+    assert reader.post(VISION_ROUTE, json=confirmed, headers=AUTH).status_code == 503
+    assert len(vision.requests) == 1

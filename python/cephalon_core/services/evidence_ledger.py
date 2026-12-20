@@ -4,7 +4,8 @@ Context selection, gap retrieval and answer verification share this ledger.
 Only substantive evidence can satisfy a requirement. The same assessment runs
 after prompt packing so an omitted span cannot continue to support a claim.
 
-At most eight requirements and twenty sources are examined. Requirement/source
+Ordinary turns examine eight requirements. Research can compare ten named
+studies within the same twenty-source limit. Requirement/source
 assignment is O(r*s), and potential-conflict comparison is hard-capped at 64
 pairs. Evidence excerpts are capped at 500 characters so a normal trace stays
 well below the 32 KiB operational target.
@@ -22,6 +23,8 @@ from .table_models import UNIT_SYMBOL, measurement_pattern
 
 
 MAX_REQUIREMENTS = 8
+MAX_RESEARCH_STUDIES = 10
+DISPUTE = re.compile(r"\b(?:conflict\w*|disagree\w*|contradict\w*|inconsisten\w*|counterevidence)\b", re.I)
 MAX_LEDGER_SOURCES = 20
 MAX_EVIDENCE_PER_REQUIREMENT = 4
 MAX_CONFLICT_COMPARISONS = 64
@@ -277,7 +280,7 @@ def build_evidence_ledger(
         "conflicts": conflicts,
         "summary": {**counts, "requirement_count": len(requirement_records), "evidence_count": len(evidence)},
         "limits": {
-            "max_requirements": MAX_REQUIREMENTS,
+            "max_requirements": MAX_RESEARCH_STUDIES if len(requirements) > MAX_REQUIREMENTS else MAX_REQUIREMENTS,
             "max_sources": MAX_LEDGER_SOURCES,
             "max_evidence_per_requirement": MAX_EVIDENCE_PER_REQUIREMENT,
             "max_conflict_comparisons": MAX_CONFLICT_COMPARISONS,
@@ -312,7 +315,9 @@ def _quoted_title(match: re.Match) -> str:
     return match[0][1:-1].strip(" \t\r\n.,;:!?()[]")
 
 
-def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[dict[str, Any]]:
+def plan_requirements(
+    raw_query: str, subqueries: list[dict[str, str]], *, research: bool = False,
+) -> list[dict[str, Any]]:
     """Return bounded requirements, giving each explicitly named paper its own slot.
 
     Quoted titles are treated as document identities, not merely as lexical
@@ -322,7 +327,10 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
     """
 
     scoped, excluded = _without_excluded_titles(raw_query)
-    named_targets = extract_named_document_targets(scoped, has_exclusions=bool(excluded))
+    dispute = research and DISPUTE.search(QUOTED_TARGET_RE.sub(" ", scoped))
+    named_targets = extract_named_document_targets(
+        scoped, has_exclusions=bool(excluded), disputed_studies=bool(dispute),
+    )
     if named_targets:
         # A title identifies the source, never the fact. In particular, a
         # title containing "results" must not turn a lookup into a synthesis.
@@ -336,6 +344,8 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
             question = _DOCUMENT_PREAMBLE.sub("", question)
         section = section_overview.requested(question)
         evidence_need = [] if section else requested_evidence_needs(question)
+        if dispute and len(named_targets) > 1 and not section and not evidence_need:
+            evidence_need = ["result"]
         # A broad request for a paper's reported finding has no literal
         # topic terms. Never apply this rule to a specific value or entity.
         if not evidence_need and re.search(r"\breport(?:ed|s)?\b", question, re.I) and not (
@@ -343,6 +353,7 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
         ):
             evidence_need = ["result"]
         unit = UNIT_REQUEST.search(question)
+        limit = MAX_RESEARCH_STUDIES if research else MAX_REQUIREMENTS
         return [
             {
                 "id": f"R{index}",
@@ -351,13 +362,14 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
                 "named_document": True,
                 "requested_title": title,
                 "requested_aliases": document_aliases(title),
+                **({"study_limit": True} if research and len(named_targets) > limit else {}),
                 **({"excluded_titles": excluded} if excluded else {}),
                 **({"requested_section": section} if section else {}),
                 "evidence_need": ["value"] if unit else evidence_need,
                 **({"requested_unit": unit.group(1)} if unit else {}),
                 **({"fact_query": question} if not evidence_need and not unit else {}),
             }
-            for index, title in enumerate(named_targets[:MAX_REQUIREMENTS], start=1)
+            for index, title in enumerate(named_targets[:limit], start=1)
         ]
 
     components = [item for item in subqueries if item.get("id") != "q0"]
@@ -374,7 +386,9 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
     ]
 
 
-def extract_named_document_targets(raw_query: str, *, has_exclusions: bool = False) -> list[str]:
+def extract_named_document_targets(
+    raw_query: str, *, has_exclusions: bool = False, disputed_studies: bool = False,
+) -> list[str]:
     """Extract explicit quoted paper/study targets in first-use order."""
 
     # "in A, not in B" is itself a source instruction. A unit lookup can
@@ -387,7 +401,8 @@ def extract_named_document_targets(raw_query: str, *, has_exclusions: bool = Fal
         raw_query,
         re.IGNORECASE,
     ):
-        return []
+        if not disputed_studies or len(QUOTED_TARGET_RE.findall(raw_query)) < 2:
+            return []
     targets: list[str] = []
     # A quoted identifier in the question is not a second document when an
     # explicit target clause already identifies the requested files.

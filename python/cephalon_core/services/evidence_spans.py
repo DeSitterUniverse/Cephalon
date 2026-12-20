@@ -11,24 +11,8 @@ from typing import Any
 
 from .. import storage
 from ..schemas import SourceChunk
-from . import document_scope, pdf_evidence, pdf_parser
-
-
-def page_region(row) -> tuple[float, float, float, float] | None:
-    """A chunk spanning multiple pages has no single reliable rectangle."""
-    page = row["page_number"]
-    if not row["bounding_box"] or not page or page < 1 or row["page_end"] not in (None, page):
-        return None
-    try:
-        box = json.loads(row["bounding_box"])
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(box, list) or len(box) != 4 or any(type(v) not in (int, float) for v in box):
-        return None
-    left, top, right, bottom = box
-    if 0 <= left < right <= pdf_parser.MAX_PAGE_POINTS and 0 <= top < bottom <= pdf_parser.MAX_PAGE_POINTS:
-        return left, top, right, bottom
-    return None
+from . import document_scope, pdf_evidence
+from .pdf_regions import chunk_region, page_region as page_region
 
 
 def _origin_ids(source: SourceChunk) -> tuple[str, ...]:
@@ -49,7 +33,7 @@ def _published_chunks(conn, sources: list[SourceChunk]) -> dict[str, dict]:
     placeholders = ",".join("?" for _ in ids)
     rows = storage.fetchall(
         conn, f"""SELECT c.id, c.doc_id, c.text, c.page_number, c.page_end, c.bounding_box, c.block_type, c.parser_version,
-                         documents.content_hash, documents.active_generation
+                         c.provenance_json, documents.content_hash, documents.active_generation
                   FROM chunks AS c JOIN documents ON c.doc_id = documents.id
                   WHERE c.id IN ({placeholders}) AND {predicate}""",
         (*ids, *params),
@@ -68,7 +52,7 @@ def _locator(text: str, chunks: list[dict]) -> dict[str, Any]:
         candidates.append({
             "resolution": "exact", "chunk_id": chunk["id"], "start": at, "end": at + len(text),
             "page_number": chunk["page_number"], "block_type": chunk["block_type"],
-            "parser_version": chunk["parser_version"], "bounding_box": page_region(chunk),
+            "parser_version": chunk["parser_version"], "bounding_box": chunk_region(chunk, at, at + len(text)),
         })
     return candidates[0] if candidates else {"resolution": "unresolved"}
 
@@ -125,3 +109,6 @@ def bind_visible_evidence(conn, sources: list[SourceChunk]) -> None:
                 **identity, "id": digest, "evidence_start": start, "evidence_end": end,
             })
         source.provenance = {**source.provenance, "evidence_spans": spans}
+        # The page reader needs just the selected highlights. Keep the rest of
+        # this page's line index out of conversations, streamed events and logs.
+        source.provenance.pop("line_regions", None)

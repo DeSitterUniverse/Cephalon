@@ -80,8 +80,20 @@ def _verify_current_bytes(path: Path, expected: str) -> None:
         raise SourceChanged from exc
 
 
-def preview(conn, doc_id: str, request: PagePreviewRequest) -> tuple[bytes, tuple[int, int, int, int] | None]:
+def recheck(conn, doc_id: str, request: PagePreviewRequest) -> None:
+    """Detect a replacement while a local reader was interpreting a crop."""
     path = _current_path(conn, doc_id, request)
+    _verify_current_bytes(path, request.document_version)
+    if _current_path(conn, doc_id, request) != path:
+        raise SourceChanged
+
+
+def preview(
+    conn, doc_id: str, request: PagePreviewRequest, *, crop_only: bool = False,
+) -> tuple[bytes, tuple[int, int, int, int] | None]:
+    path = _current_path(conn, doc_id, request)
+    if crop_only and not request.bounding_box:
+        raise ValueError("A crop requires an explicit region.")
     if request.bounding_box:
         left, top, right, bottom = request.bounding_box
         if not (0 <= left < right <= pdf_parser.MAX_PAGE_POINTS and 0 <= top < bottom <= pdf_parser.MAX_PAGE_POINTS):
@@ -90,7 +102,7 @@ def preview(conn, doc_id: str, request: PagePreviewRequest) -> tuple[bytes, tupl
         raise PreviewBusy
     try:
         result = parser_worker.run(
-            {"path": os.fspath(path.absolute()), "page_preview": request.model_dump()},
+            {"path": os.fspath(path.absolute()), "page_preview": request.model_dump(), "crop_only": crop_only},
             timeout=TIMEOUT_SECONDS, max_bytes=MAX_PNG_BYTES + _PIXEL_BOUNDS.size,
         )
         if result == _CHANGED:
@@ -99,6 +111,11 @@ def preview(conn, doc_id: str, request: PagePreviewRequest) -> tuple[bytes, tupl
         if len(png) > MAX_PNG_BYTES or not png.startswith(_PNG):
             raise ValueError("Invalid page preview.")
         bounds = _PIXEL_BOUNDS.unpack_from(result)
+        if crop_only:
+            x0, y0, x1, y1 = bounds
+            if (len(png) < 24 or png[12:16] != b"IHDR" or x1 - x0 < 8 or y1 - y0 < 8
+                    or struct.unpack_from(">II", png, 16) != (x1 - x0, y1 - y0)):
+                raise ValueError("The selected region cannot be mapped reliably.")
         if bounds != _NO_HIGHLIGHT:
             x0, y0, x1, y1 = bounds
             if not request.bounding_box or not (x0 < x1 < MAX_EDGE and y0 < y1 < MAX_EDGE):
@@ -111,7 +128,7 @@ def preview(conn, doc_id: str, request: PagePreviewRequest) -> tuple[bytes, tupl
         _SLOTS.release()
 
 
-def _region(page, box, size):
+def _region(page, box, size, *, crop_only: bool = False):
     """Map pdfplumber's top-left points only for an unambiguous page frame."""
     if not box or page.get_rotation() != 0:
         return None
@@ -123,6 +140,14 @@ def _region(page, box, size):
     if not (0 <= left < right <= width and 0 <= top < bottom <= height):
         raise ValueError("Region outside the page.")
     sx, sy = size[0] / width, size[1] / height
+    if crop_only:
+        # Round inward. Unlike the highlighted preview, the local model must
+        # never receive padding from the surrounding document.
+        x0, y0 = math.ceil(left * sx), math.ceil(top * sy)
+        x1, y1 = math.floor(right * sx), math.floor(bottom * sy)
+        if x1 - x0 < 8 or y1 - y0 < 8 or (x1 - x0, y1 - y0) == size:
+            raise ValueError("Select a distinct, readable region.")
+        return x0, y0, x1, y1
     if (right - left) * sx < 1 or (bottom - top) * sy < 1:
         return None
     return (
@@ -131,7 +156,7 @@ def _region(page, box, size):
     )
 
 
-def render_worker(path: str, payload: dict) -> bytes:
+def render_worker(path: str, payload: dict, *, crop_only: bool = False) -> bytes:
     """Prefix the PNG with four pixel coordinates, all zero for a plain page."""
     from PIL import ImageDraw
     import pypdfium2
@@ -162,13 +187,22 @@ def render_worker(path: str, payload: dict) -> bytes:
                 with bitmap.to_pil() as image:
                     if max(image.size) > MAX_EDGE:
                         raise ValueError("Image exceeds the preview limit.")
-                    region = _region(page, request.bounding_box, image.size)
+                    region = _region(page, request.bounding_box, image.size, crop_only=crop_only)
+                    if crop_only:
+                        if not region:
+                            raise ValueError("Ambiguous page frame.")
+                        with image.crop(region) as cropped:
+                            return _encode(cropped, region)
                     if region:
                         ImageDraw.Draw(image, "RGBA").rectangle(
                             region, fill=(255, 207, 32, 52), outline=(202, 95, 4, 220), width=2,
                         )
-                    with io.BytesIO() as output:
-                        image.save(output, format="PNG")
-                        if output.tell() > MAX_PNG_BYTES:
-                            raise ValueError("PNG exceeds the preview limit.")
-                        return _PIXEL_BOUNDS.pack(*(region or _NO_HIGHLIGHT)) + output.getvalue()
+                    return _encode(image, region)
+
+
+def _encode(image, region) -> bytes:
+    with io.BytesIO() as output:
+        image.save(output, format="PNG")
+        if output.tell() > MAX_PNG_BYTES:
+            raise ValueError("PNG exceeds the preview limit.")
+        return _PIXEL_BOUNDS.pack(*(region or _NO_HIGHLIGHT)) + output.getvalue()

@@ -785,7 +785,7 @@ def get_llama_server_settings(conn: sqlite3.Connection, settings: Settings) -> L
     if stored.get("managed") is False:
         return LlamaServerSettings(**stored)
     if stored.get("managed") or not settings.external_chat_configured:
-        return managed_chat.defaults(settings)
+        return managed_chat.defaults(settings, stored.get("managed_model", "qwen"))
     return LlamaServerSettings(
         server_url=settings.llama_server_url,
         model_name=settings.llama_server_model,

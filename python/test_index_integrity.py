@@ -106,6 +106,82 @@ def test_comparison_recovers_missing_named_study_before_reranking_within_scope(l
     assert [source.doc_id for source in retrieve(library, question, rerank_top_n=2)[1]] == [north]
 
 
+def test_research_evidence_benchmark(library, tmp_path, monkeypatch):
+    """Measure exact study-to-reading coverage through SQLite, LanceDB and packing.
+
+    Fixed vectors and the fallback ranking prior isolate candidate admission
+    from model quality. Restricting the initial width stresses recovery.
+    """
+    from cephalon_core.routes import _retrieve_for_turn
+    from cephalon_core.schemas import QueryRequest
+
+    def fallback(_state, prompt, rows):
+        return retrieval._rank_by_prior(prompt, rows, 0.0)
+
+    monkeypatch.setattr(retrieval, "rerank", fallback)
+    readings = {}
+    for study, accuracy in (("Boreal", "89%"), ("Delta", "73%"), ("Glacier", "96%"), ("Ocean", "87%")):
+        text = (
+            f"Our results show that accuracy was {accuracy} on the {study} dataset after averaging all "
+            "repeated observations collected in the same month with the calibrated instrument."
+        )
+        doc = index(library, tmp_path / f"{study} Trial.md", text)
+        readings[doc] = accuracy
+    # Only the first three documents are selected. The fourth is a distractor.
+    selected = list(readings)[:3]
+    questions = [
+        'Compare findings across "Boreal Trial", "Delta Trial" and "Glacier Trial".',
+        "Compare the findings across the selected studies.",
+    ]
+    totals = {}
+    for mode in ("balanced", "thorough", "research"):
+        hits = complete = 0
+        for width in (1, 2, 3):
+            for prompt in questions:
+                settings = RagSettings(rerank_top_n=width, conversation_memory=False, evidence_required=True)
+                req = QueryRequest(prompt=prompt, document_ids=selected, response_effort=mode)
+                _, sources, meta = asyncio.run(_retrieve_for_turn(library, req, settings, []))
+                assert all(source.doc_id in selected for source in sources)
+                matched = {
+                    s.doc_id for s in sources if readings[s.doc_id] in s.evidence_text
+                    and any(span["resolution"] == "exact" for span in s.provenance["evidence_spans"])
+                }
+                hits += len(matched)
+                complete += int(len(matched) == len(selected))
+                if mode == "research":
+                    assert len(meta["evidence_ledger"]["research"]["rounds"]) <= 4
+                    assert not meta["no_answer"]
+        totals[mode] = (hits, complete)
+    print("Exact study readings / 18, all three supplied / 6:", totals)
+    assert totals["research"] == (18, 6)
+
+
+def test_comparison_keeps_similar_results_with_different_measurements(library, tmp_path, monkeypatch):
+    """A methods paragraph or repeated heading cannot displace another study's findings."""
+    from cephalon_core.routes import _retrieve_for_turn
+    from cephalon_core.schemas import QueryRequest
+
+    monkeypatch.setattr(retrieval, "rerank", lambda _, p, rows: retrieval._rank_by_prior(p, rows, 0.0))
+    readings = {}
+    for name, value, count in (("South", 16, 240), ("East", 19, 180), ("West", 12, 110)):
+        doc = index(library, tmp_path / f"{name} paper.md", (
+            f"# {name} paper\n\n## Methods\n\nThe {name} study measured response latency under sustained load "
+            f"with a dataset of {count} samples using a fixed batch size.\n\n## Results\n\n"
+            f"The {name} study found that mean latency was {value} ms under sustained load for {count} samples. "
+            "The sample count limits how broadly the measurements can be compared.\n"
+        ))
+        readings[doc] = f"{value} ms"
+    req = QueryRequest(
+        prompt="Compare the reported mean latency results across the selected studies. Do sample counts differ?",
+        document_ids=list(readings), response_effort="research",
+    )
+    _, sources, meta = asyncio.run(_retrieve_for_turn(library, req, RagSettings(rerank_top_n=2), []))
+    assert {s.doc_id for s in sources if readings[s.doc_id] in s.evidence_text} == set(readings)
+    research = meta["evidence_ledger"]["research"]
+    assert len(research["contrasts"]) == 3
+    assert all(row["cells"]["conditions"]["source_ids"] for row in research["studies"])
+
+
 def test_staged_and_superseded_generations_recover_after_restart(library, tmp_path, monkeypatch):
     path = tmp_path / "scan.pdf"
 

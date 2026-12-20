@@ -1,11 +1,13 @@
 """Exercise layout and independent page readings on small, generated PDFs."""
 
+import asyncio
+import json
 from types import SimpleNamespace
 
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-from cephalon_core.services import pdf_parser
+from cephalon_core.services import ingestion, layout_expansion, pdf_parser, pdf_regions
 
 
 def parse(tmp_path, *pages):
@@ -165,3 +167,123 @@ def test_native_fallback_does_not_guess_a_region(tmp_path, monkeypatch):
     assert recovered.text == parsed.page_texts[1]
     assert recovered.bounding_box is None and recovered.page_number == 1
     assert recovered.provenance["fallback"] == "pypdf"
+
+
+def test_damaged_layout_uses_clean_secondary_text_and_never_swallows_a_zero_byte(tmp_path, monkeypatch):
+    reader = SimpleNamespace(pages=[SimpleNamespace(images=[], extract_text=lambda: "The pressure was 1\x002 kPa under load.")])
+    monkeypatch.setattr(pdf_parser, "PdfReader", lambda _: reader)
+    monkeypatch.setattr(pdf_parser, "_parse_page", lambda *_: [pdf_parser.DocumentBlock("(cid:3)" * 3, 1)])
+    parsed = parse(tmp_path, [(45, 140, "Example")])
+    assert parsed.text == parsed.page_texts[1] == "The pressure was 1\ufffd2 kPa under load."
+    assert parsed.blocks[0].bounding_box is None
+    assert any("unknown glyphs" in warning for warning in parsed.warnings)
+
+
+def test_unicode_minus_in_a_raised_exponent_is_not_a_subtraction():
+    rows = pdf_parser._word_rows([
+        dict(x0=40, top=100, x1=60, bottom=110, size=10, text="10"),
+        dict(x0=61, top=96, x1=71, bottom=103, size=7, text="−3"),
+        dict(x0=75, top=100, x1=95, bottom=110, size=10, text="μm"),
+    ])
+    line, = pdf_parser._words_to_lines(rows, set())
+    assert line.text == "10⁻³ μm"
+
+
+def test_wrapped_figure_caption_preserves_line_regions_and_separate_following_text(tmp_path):
+    parsed = parse(tmp_path, [
+        (50, 120, "Figure 2. The interference pattern at"),
+        (50, 134, "low pressure is distinct from the reference."),
+        (50, 148, "The article continues with ordinary prose."),
+    ])
+    caption, paragraph = parsed.blocks
+    assert caption.text.endswith("at low pressure is distinct from the reference.")
+    assert caption.block_type == "caption" and paragraph.block_type == "paragraph"
+    first, second = caption.provenance["line_regions"]
+    assert caption.text[slice(*first[:2])].endswith("at")
+    assert caption.text[slice(*second[:2])].startswith("low pressure")
+    assert first[5] < second[3]
+
+
+def test_figure_links_use_the_matching_caption_and_unique_number():
+    box = (50, 110, 260, 290)
+    asset = pdf_parser.PdfAsset("plot", 1, box, b"")
+    blocks = [
+        pdf_parser.DocumentBlock("Table 2. Settings", 1, "caption", bounding_box=(50, 291, 215, 299)),
+        pdf_parser.DocumentBlock("Figure 2. Other plot", 1, "caption", bounding_box=(310, 290, 559, 300)),
+        pdf_parser.DocumentBlock("Figure 3. The plot", 1, "caption", bounding_box=(50, 304, 264, 315)),
+        pdf_parser.DocumentBlock("The values in Fig. 3 confirm this.", 2),
+        pdf_parser.DocumentBlock("See Figure 3.2 for the full survey.", 2),
+        pdf_parser.DocumentBlock("See Figure 3 for a different plot.", 6),
+    ]
+    pdf_parser._associate_asset_captions(blocks, [asset])
+    assert asset.caption == blocks[2].text
+    assert [b.asset_ids for b in blocks] == [[], [], ["plot"], ["plot"], [], []]
+
+
+def test_pdf_images_match_by_object_identity_and_ambiguous_placements_are_unmarked():
+    first = pdf_parser.PdfAsset("one", 1, None, b"1", pdf_object_id=1)
+    second = pdf_parser.PdfAsset("two", 1, None, b"2", pdf_object_id=2)
+    repeated = pdf_parser.PdfAsset("three", 1, None, b"3", pdf_object_id=3)
+    unknown = pdf_parser.PdfAsset("four", 1, None, b"4")
+    images = [dict(x0=x, x1=x + 100, top=50, bottom=150, stream=SimpleNamespace(objid=obj))
+              for x, obj in [(190, 2), (40, 1), (340, 3), (465, 3)]]
+    page = SimpleNamespace(width=600, height=800, images=images)
+    pdf_parser._position_page_assets([first, second, repeated, unknown], page)
+    assert first.bounding_box == (40, 50, 140, 150)
+    assert second.bounding_box == (190, 50, 290, 150)
+    assert repeated.bounding_box is None and unknown.bounding_box is None
+
+
+def test_cross_page_prose_keeps_independent_citation_targets(tmp_path):
+    parsed = parse(tmp_path, [(50, 706, "The instrument loses calibration at")],
+                   [(45, 108, "low pressure after ten cycles.")],
+                   [(45, 108, "low pressure appears in a new paragraph.")])
+    left, right, other = parsed.blocks
+    assert left.provenance["continues_to"] == right.element_id
+    assert right.provenance["continues_from"] == left.element_id
+    assert "continues_to" not in right.provenance and "continues_from" not in other.provenance
+    rows = _layout_rows(parsed.blocks)
+    assert len(rows) == 3 and layout_expansion._should_expand(rows[0], False)
+    assert layout_expansion._relationship(*rows[:2], False)[1] == "continues_on_next_page"
+    assert layout_expansion._relationship(*rows[1:], False) is None
+
+
+def _layout_rows(blocks):
+    drafts = asyncio.run(ingestion.build_structured_child_chunks(None, blocks))
+    return [
+        dict(text=child.text, chunk_index=i, block_type=child.block_type, heading_path=None, parent_id=None,
+             page_number=child.page_number, page_end=child.page_end, bounding_box=json.dumps(child.bounding_box),
+             provenance_json=json.dumps(child.provenance))
+        for i, child in enumerate(drafts)
+    ]
+
+
+def test_column_seam_is_a_link_not_a_page_wide_highlight(tmp_path):
+    parsed = parse(tmp_path, [
+        (40, 116, "Our experiment revealed"),
+        (40, 130, "a contribution due to"),
+        (326, 116, "residual thermal radiation."),
+        (326, 130, "These errors were small."),
+    ])
+    rows = _layout_rows(parsed.blocks)
+    assert len(rows) == 2
+    assert layout_expansion._relationship(*rows, False)[1] == "continues_in_next_column"
+    assert layout_expansion._relationship(*reversed(rows), False)[1] == "continues_in_next_column"
+    assert pdf_regions.page_region(rows[0])[2] < pdf_regions.page_region(rows[1])[0]
+
+
+def test_semantic_child_offsets_survive_hyphenation_and_repeated_chunks_do_not_guess(tmp_path):
+    parsed = parse(tmp_path, [
+        (55, 120, "An earlier result was ignored."),
+        (55, 134, "The experi-"),
+        (55, 148, "ment confirmed the prediction."),
+        (55, 162, "An earlier result was ignored."),
+    ])
+    text = "The experiment confirmed the prediction."
+    block, = parsed.blocks
+    child = ingestion._child_from_blocks([block], text=text)
+    a, b = child.provenance["line_regions"]
+    assert text[slice(*a[:2])] == "The experi"
+    assert text[slice(*b[:2])] == "ment confirmed the prediction."
+    repeated = ingestion._child_from_blocks([block], text="An earlier result was ignored.")
+    assert repeated.provenance["line_regions"] == []

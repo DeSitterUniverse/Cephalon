@@ -115,4 +115,32 @@ def compact_meta(meta: dict) -> dict:
     ledger = meta.get("evidence_ledger") or {}
     if ledger.get("summary"):
         result["evidence_ledger"] = {"summary": ledger["summary"], "state": ledger.get("state")}
+        if research := ledger.get("research"):
+            cited = set(((meta.get("support") or {}).get("accounting") or {}).get("valid_source_ids", []))
+            result["evidence_ledger"]["research"] = _research_summary(research, cited)
     return result
+
+
+def _research_summary(research: dict, cited: set[str]) -> dict:
+    """Persist status, coverage and usable links without search text or uncited passages."""
+    return {
+        "status": research["status"], "latency_ms": research["latency_ms"],
+        "rounds": [
+            {key: entry[key] for key in ("round", "status", "aspect", "added_source_count", "latency_ms")}
+            for entry in research["rounds"]
+        ],
+        "studies": [
+            {
+                "title": row["title"], "requirement_id": row["requirement_id"],
+                "cells": {
+                    key: {"status": cell["status"], "source_ids": [sid for sid in cell["source_ids"] if sid in cited]}
+                    for key, cell in row["cells"].items()
+                },
+            }
+            for row in research["studies"]
+        ],
+        "contrasts": [
+            {key: item[key] for key in ("reason", "conditions", "source_ids")}
+            for item in research["contrasts"] if cited.issuperset(item["source_ids"])
+        ],
+    }

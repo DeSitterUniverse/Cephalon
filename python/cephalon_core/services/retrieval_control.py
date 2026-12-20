@@ -128,7 +128,7 @@ async def retrieve_with_gap_control(
         _record_control_trace(meta, control_trace)
         return context, sources, meta
 
-    seen_chunk_ids = _represented_chunk_ids(sources)
+    seen_chunk_ids = represented_chunk_ids(sources)
     token_budget = min(
         settings.parent_max_tokens,
         int(estimate_tokens(context) * GAP_CONTEXT_SHARE),
@@ -158,7 +158,7 @@ async def retrieve_with_gap_control(
     for candidate in ordered_gap_sources:
         if time.perf_counter() >= deadline or len(added) >= MAX_GAP_SOURCES:
             break
-        if _represented_chunk_ids([candidate]) & seen_chunk_ids:
+        if represented_chunk_ids([candidate]) & seen_chunk_ids:
             continue
         evidence = (
             candidate.evidence_text
@@ -185,7 +185,7 @@ async def retrieve_with_gap_control(
         added_blocks.append(block)
         next_id += 1
         spent_tokens += cost
-        seen_chunk_ids.update(_represented_chunk_ids([candidate]))
+        seen_chunk_ids.update(represented_chunk_ids([candidate]))
 
     control_trace.update({
         "latency_ms": round((time.perf_counter() - started) * 1000, 2),
@@ -276,7 +276,7 @@ def _normalize_query(query: str) -> str:
     return " ".join(re.findall(r"[\wµμ]+", query.lower(), flags=re.UNICODE))
 
 
-def _represented_chunk_ids(sources: list[SourceChunk]) -> set[str]:
+def represented_chunk_ids(sources: list[SourceChunk]) -> set[str]:
     represented: set[str] = set()
     for source in sources:
         represented.add(source.chunk_id)

@@ -1,5 +1,6 @@
 """Published page text is an independent, versioned citation surface."""
 
+import json
 import sqlite3
 from types import SimpleNamespace
 
@@ -43,6 +44,62 @@ def _anchor():
         document_version="v", snippet="Sensor drift is illustrated in the diagram below.", page_number=3,
         score=0.75, rerank_score=0.8, bounding_box=(5, 6, 7, 8), provenance={"index_generation": "g"},
     )
+
+
+def _line_chunk(db, text, regions):
+    db.execute(
+        """INSERT INTO chunks (id, doc_id, text, page_number, bounding_box, provenance_json)
+           VALUES ('lines', 'd', ?, 1, '[40,100,450,180]', ?)""",
+        (text, json.dumps({"line_regions": regions})),
+    )
+
+
+def test_line_geometry_refines_a_chunk_and_an_independent_page_reading(catalog):
+    before, after = "Previous sentence.", "Unrelated conclusion."
+    text = f"{before} {PASSAGE} {after}"
+    start = text.index(PASSAGE)
+    end = start + len(PASSAGE)
+    middle = text.index("Quartz sensors")
+    regions = [
+        (0, start - 1, 40, 100, 190, 113),
+        (start, middle - 1, 49, 118, 390, 130),
+        (middle, end, 44, 136, 445, 146),
+        (end + 1, len(text), 52, 150, 300, 168),
+    ]
+    catalog.execute("UPDATE pdf_page_texts SET text=? WHERE page_number=1", (text,))
+    _line_chunk(catalog, text, regions)
+    anchor = _anchor()
+    chunk = anchor.model_copy(update={"chunk_id": "lines", "evidence_text": PASSAGE, "page_number": 1})
+    page = pdf_evidence._page_source(anchor, {"page_number": 1, "path": "x.pdf"}, start, PASSAGE, rank=2, source_id=2)
+    evidence_spans.bind_visible_evidence(catalog, [chunk, page])
+    for source in (chunk, page):
+        span, = source.provenance["evidence_spans"]
+        assert span["resolution"] == "exact"
+        assert span["bounding_box"] == (44, 118, 445, 146)
+        assert span["start"] == start and span["end"] == end
+    assert page.bounding_box is None
+    # Page registration remains exact even if the published chunk can no
+    # longer establish a unique or complete geometry for this page reading.
+    catalog.execute("UPDATE pdf_page_texts SET text = text || ? WHERE page_number=1", (" " + PASSAGE,))
+    result = pdf_evidence.locator(catalog, page)
+    assert result["resolution"] == "exact" and result["bounding_box"] is None
+
+
+@pytest.mark.parametrize("regions", [
+    [[0, 20, 40, 100, 445, 120]],  # uncovered text
+    [[0, len(PASSAGE), 40, 100, 505, 200]],  # outside published frame
+    [[0, len(PASSAGE), 40, 100, True, 120]],
+    [[0, len(PASSAGE) + 1, 40, 100, 445, 120]],
+    [[0, 20, 40, 100, 445, 120], [19, len(PASSAGE), 40, 121, 445, 140]],
+    [[0, 20, 40, 140, 245, 150], [20, len(PASSAGE), 260, 100, 445, 115]],
+    [[0, 20, 40, 100, 245, 114], [20, len(PASSAGE), 260, 125, 445, 139]],
+])
+def test_bad_line_metadata_never_overrides_a_valid_text_locator(catalog, regions):
+    _line_chunk(catalog, PASSAGE, regions)
+    source = _anchor().model_copy(update={"chunk_id": "lines", "evidence_text": PASSAGE, "page_number": 1})
+    evidence_spans.bind_visible_evidence(catalog, [source])
+    span, = source.provenance["evidence_spans"]
+    assert span["resolution"] == "exact" and span["bounding_box"] is None
 
 
 def _pack(db, source=None, question=QUESTION, *, window=8192, **options):
@@ -91,6 +148,16 @@ def _pack_measurements(db, source=None, **options):
         state, prompt, "", [anchor], [], RagSettings(**options), meta,
     )
     return visible, generation._deterministic_unit_answer(prompt, meta), table
+
+
+def test_exact_unit_lookup_warns_even_for_high_confidence_ocr(catalog):
+    source = _anchor()
+    source.block_type = "ocr"
+    source.provenance["ocr_regions"] = [{"confidence": 0.97}]
+    visible, answer, _ = _pack_measurements(catalog, source)
+    assert "OCR transcription" in evidence_packing.render_passages({}, visible)
+    assert "12 kPa" in answer and "[[src:S1]]" in answer and "exponents" in answer
+    assert "OCR" not in _pack_measurements(catalog)[1]
 
 
 def test_independent_page_recovers_a_missing_reading_without_repeating_a_known_value(catalog):
@@ -182,6 +249,80 @@ def test_specific_query_can_find_a_late_page_and_preserves_complete_sentences(ca
     page = next(s for s in visible if s.source_kind == "page_text")
     assert page.page_number == 61 and finding in context
     assert len(page.evidence_text) <= 2100 and page.evidence_text.endswith(".")
+
+
+@pytest.mark.parametrize("request_label,caption", [
+    ("Figure 3", "Fig. 3. The sample underwent repeated heating at a pressure of 0 . 25 kPa."),
+    ("Fig. S3a", "Figure S3a. A new mechanism accounts for all the reported deviations."),
+    ("Table 2.1", "Table 2.1. The final calibration procedure recorded no visible deviation."),
+])
+def test_explicit_visual_label_limits_the_passage_to_the_requested_item(catalog, request_label, caption):
+    text = ("Figure 30. The unrelated experiment produced a reading of 93 kPa. "
+            + caption + " Figure 31. This experiment measured the transfer to a second sample.")
+    catalog.execute("UPDATE pdf_page_texts SET text=? WHERE page_number=1", (text,))
+    _, visible, _ = _pack(catalog, question=f"What is in {request_label}?")
+    page, = (s for s in visible if s.source_kind == "page_text")
+    assert page.evidence_text == caption
+    assert page.provenance["page_start"] == text.index(caption)
+    assert len(_pack(catalog, question="What does Figure 300 say about the transfer experiment?")[1]) == 1
+
+
+def test_page_reading_links_a_distinct_figure_only_with_its_unique_caption(catalog):
+    caption = "Figure 3. Thermal radiation measurements across the selected regions."
+    catalog.execute("UPDATE pdf_page_texts SET text=? WHERE page_number=1", (caption,))
+    insert = """INSERT INTO document_assets
+                (id,doc_id,page_number,bounding_box,filename,mime_type,sha256,caption,size_bytes)
+                VALUES (?, 'd', ?, '[10,20,140,155]', 'image.png', 'image/png', 'digest', ?, 100)"""
+    catalog.executemany(insert, [("plot", 1, caption), ("different", 2, caption)])
+
+    def page_source():
+        _, visible, _ = _pack(catalog, question="What does Figure 3 illustrate?")
+        return next(s for s in visible if s.source_kind == "page_text")
+
+    page = page_source()
+    figure, = page.assets
+    assert page.provenance["asset_ids"] == [figure.asset_id] == ["plot"]
+    assert figure.bounding_box == (10, 20, 140, 155) and figure.page_number == 1
+    assert page.bounding_box is None and page.provenance["evidence_spans"][0]["bounding_box"] is None
+    with document_scope.selected_documents(["other"]):
+        assert pdf_evidence._linked_figure(catalog, page) is None
+    catalog.execute(insert, ("duplicate", 1, caption))
+    assert not page_source().assets
+    catalog.execute("DELETE FROM document_assets WHERE id = 'duplicate'")
+    catalog.execute("UPDATE document_assets SET caption = 'Figure 3. A different claim.'")
+    assert not page_source().assets
+
+
+def test_all_anchor_pages_are_considered_before_scanning_the_front_of_a_long_pdf(catalog):
+    catalog.executemany("INSERT INTO pdf_page_texts VALUES ('d', ?, 'Other pages.')",
+                        [(n,) for n in range(4, 100)])
+    finding = "We observed that the helium regulator ruptured after four weeks of continuous exposure to moisture."
+    catalog.execute("UPDATE pdf_page_texts SET text=? WHERE page_number=97", (finding,))
+    first = _anchor()
+    second = first.model_copy(update={"page_number": 97, "chunk_id": "later", "rank": 2, "source_id": "S2"})
+    sources = pdf_evidence.supplements(
+        catalog, "When did the helium regulator rupture?", [first, second], [], next_id=3, unsafe=lambda _: False,
+    )
+    assert len(sources) == 1 and sources[0].page_number == 97
+    assert sources[0].evidence_text == finding
+    assert len(pdf_evidence._pages(catalog, first, [first, second])) == pdf_evidence.MAX_PAGES
+
+
+def test_sentence_boundaries_preserve_spaced_decimal_and_abbreviations():
+    sentence = "Smith et al. show a pressure in Fig. 4 of approximately 0 . 25 kPa."
+    assert pdf_evidence._sentence_ends(sentence) == [len(sentence)]
+
+
+def test_author_summary_helps_an_overview_but_cannot_substitute_for_a_missing_abstract(catalog):
+    summary = "We propose a new way of measuring sensor drift. Our equipment improved the detection limit by one order of magnitude."
+    catalog.execute("UPDATE pdf_page_texts SET text=? WHERE page_number=1", (summary,))
+    catalog.execute("UPDATE pdf_page_texts SET text=? WHERE page_number=3",
+                    ("Another method was proposed in 2002. The competing account reports a central contribution to this approach.",))
+    query = 'What is the central contribution? Use "Quartz dynamics" as the target paper.'
+    _, visible, _ = _pack(catalog, question=query)
+    assert any(s.evidence_text == summary for s in visible)
+    overview = 'What does the abstract say? Use "Quartz dynamics" as the target paper.'
+    assert _pack(catalog, question=overview)[2]["no_answer"]
 
 
 def test_same_paper_does_not_supply_two_retrieval_votes(catalog):

@@ -2,7 +2,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 CHAT_MODEL_NAME = "Qwen3.5 4B Q5_K_M"
@@ -12,6 +12,47 @@ CHAT_GGUF_REVISION = "e87f176479d0855a907a41277aca2f8ee7a09523"
 CHAT_GGUF_SHA256 = "8814232b85594dcd46c50e5b8b29324a7efe9e746edbe8a3d1df3d3fce7aad39"
 CHAT_GGUF_BYTES = 3143656608
 CHAT_CONTEXT_TOKENS = 8192
+
+
+@dataclass(frozen=True)
+class PinnedGGUF:
+    name: str
+    filename: str
+    repo: str
+    revision: str
+    sha256: str
+    size: int
+    directory: str
+
+
+@dataclass(frozen=True)
+class ChatModel(PinnedGGUF):
+    context_tokens: int = CHAT_CONTEXT_TOKENS
+
+
+CHAT_MODELS = {
+    "qwen": ChatModel(
+        CHAT_MODEL_NAME, CHAT_MODEL_FILE, CHAT_GGUF_REPO, CHAT_GGUF_REVISION,
+        CHAT_GGUF_SHA256, CHAT_GGUF_BYTES, "qwen3.5-4b-q5_k_m",
+    ),
+    "astabrief": ChatModel(
+        "AstaBrief 8B Q4_K_M", "AstaBrief_8B.Q4_K_M.gguf", "mradermacher/AstaBrief_8B-GGUF",
+        "a40b9eb85c6e349898737726b4b9ee69688b63a3",
+        "1df1265b9715fc5118134010abcd3d297fd4be08a9b2294c7a467c79f161ccce",
+        5_027_784_736, "astabrief-8b-q4_k_m",
+    ),
+}
+
+
+QWEN_PROJECTOR = PinnedGGUF(
+    "Qwen3.5 4B vision projector", "mmproj-F16.gguf", CHAT_GGUF_REPO, CHAT_GGUF_REVISION,
+    "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
+    672_423_616, CHAT_MODELS["qwen"].directory,
+)
+MANAGED_PROFILES = {
+    **CHAT_MODELS,
+    "qwen_vision": replace(CHAT_MODELS["qwen"], name=f"{CHAT_MODEL_NAME} + Vision"),
+}
 
 
 SUPPORTED_EXTENSIONS = {
@@ -113,7 +154,6 @@ class Settings:
     def __init__(self) -> None:
         self.data_dir = os.path.abspath(os.path.expanduser(os.getenv("CEPHALON_DATA_DIR", "~/cephalon-data")))
         self.model_dir = os.path.abspath(os.path.expanduser(os.getenv("CEPHALON_MODEL_DIR", os.path.join(self.data_dir, "models"))))
-        self.chat_model_dir = os.path.join(self.model_dir, "qwen3.5-4b-q5_k_m")
         self.embedder_model_dir = os.path.join(self.model_dir, "embeddinggemma-2-text-270m-q8_0")
         self.reranker_model_dir = os.path.join(self.model_dir, "jina-reranker-v3.5-gguf-q8_0")
         self.embedder_server_url = os.getenv("CEPHALON_EMBEDDER_SERVER_URL", "http://127.0.0.1:8090").rstrip("/")

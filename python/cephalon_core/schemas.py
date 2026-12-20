@@ -109,18 +109,37 @@ class IngestRequest(BaseModel):
     force_text: bool = False
 
 
+class ExpectedDocumentVersion(BaseModel):
+    document_id: str = Field(pattern=r"\S")
+    content_hash: str = Field(pattern=r"\S")
+    active_generation: str = Field(pattern=r"\S")
+
+
 class QueryRequest(BaseModel):
     prompt: str
     document_ids: list[str] | None = Field(default=None, max_length=2000)
+    expected_document_versions: list[ExpectedDocumentVersion] | None = Field(
+        default=None, min_length=2, max_length=10,
+    )
     private: bool = False
     regenerate_message_id: str | None = None
     request_id: str | None = None
     model: str = ""
     conversation_id: str | None = None
     retrieval_scope: Literal["auto", "off", "low", "medium", "high"] = "medium"
-    response_effort: Literal["quick", "balanced", "thorough"] = "balanced"
+    response_effort: Literal["quick", "balanced", "thorough", "research"] = "balanced"
     history: list[Message] = Field(default_factory=list)
     settings: RagSettings | None = None
+
+    @model_validator(mode="after")
+    def validate_review_selection(self) -> Self:
+        versions = self.expected_document_versions
+        if versions is not None:
+            selected = self.document_ids or []
+            reviewed = {version.document_id for version in versions}
+            if len(reviewed) != len(versions) or len(reviewed) != len(selected) or reviewed != set(selected):
+                raise ValueError("Each selected document must have exactly one reviewed version.")
+        return self
 
 
 class LoadModelRequest(BaseModel):
@@ -129,6 +148,7 @@ class LoadModelRequest(BaseModel):
 
 class LlamaServerSettings(BaseModel, frozen=True):
     managed: bool = False
+    managed_model: Literal["qwen", "qwen_vision", "astabrief"] = "qwen"
     api_format: Literal["llama_cpp", "openai", "compatible"] = "llama_cpp"
     # A credential belongs to this immutable destination for one process only.
     # Settings, API responses and event payloads all use Pydantic serialization.
@@ -157,6 +177,8 @@ class LlamaServerSettings(BaseModel, frozen=True):
 
     @model_validator(mode="after")
     def validate_provider(self) -> Self:
+        if not self.managed and self.managed_model != "qwen":
+            raise ValueError("Choose a managed model only for a local managed server.")
         if not self.cloud:
             if self.api_key is not None:
                 raise ValueError("Only Cloud API settings accept a key.")

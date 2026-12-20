@@ -21,6 +21,8 @@ BODY = (
     ("executive summary", "See Executive Summary for details."),
     ("abstract", "This paper’s Abstract:"),
     ("abstract", "For details please read the\nAbstract of the previous study."),
+    ("abstract", "See A B S T R A C T for details."),
+    ("abstract", "a b s t r a c t of a related study."),
     ("abstract", "Abstract of another paper."),
     ("introduction", "The word Introduction appears on the cover."),
     ("conclusions", "In Conclusion,"),
@@ -34,9 +36,11 @@ def test_describing_a_section_does_not_supply_its_contents(section, prefix):
     ("abstract", "Quartz dynamics L. Chen and E. Patel ", "Abstract "),
     ("abstract", "Quartz dynamics. ", "Abstract — "),
     ("abstract", "Department of Physics, Example University ", "ABSTRACT\n"),
+    ("abstract", "Department of Physics, Example University ", "A B S T R A C T — "),
     ("abstract", "", "abstract: "),
     ("abstract", "Quartz dynamics\n", "Abstract\nMethods: "),
     ("introduction", "Quartz dynamics\n1. ", "Introduction "),
+    ("introduction", "Quartz dynamics\n1. ", "I N T R O D U C T I O N "),
     ("introduction", "Quartz dynamics\n  ", "introduction\n"),
     ("executive summary", "Quartz dynamics\n", "Executive\nSummary\n"),
     ("executive summary", "Quartz dynamics ", "EXECUTIVE   SUMMARY — "),
@@ -52,6 +56,12 @@ def test_inline_reference_cannot_move_the_quote_ahead_of_the_actual_heading():
     prefix = "For the Abstract see the next page. " + BODY + "\n\n"
     actual = "Abstract — " + BODY
     assert section_overview.excerpt(prefix + actual, "abstract") == (len(prefix), actual)
+
+
+def test_spaced_abstract_does_not_absorb_the_introduction():
+    actual = "A B S T R A C T  " + BODY
+    text = actual + " I N T R O D U C T I O N  We start here."
+    assert section_overview.excerpt(text, "abstract") == (0, actual)
 
 
 def test_inline_reference_is_insufficient_in_answer_packing():
