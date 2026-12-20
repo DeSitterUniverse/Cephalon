@@ -26,6 +26,9 @@ impl NativeApp {
         };
         // Rendering a page alone is insufficient. Require the server to have
         // returned a usable highlight in this exact preview before any sharing.
+        if matches!(preview.target, PreviewTarget::Page(_)) {
+            return None;
+        }
         page.region?;
         preview.request.bounding_box?;
         self.data.health.as_ref()?.local_vision.as_ref()?.target()
@@ -39,6 +42,7 @@ impl NativeApp {
         let crop = match preview.target {
             PreviewTarget::Passage => "highlighted crop",
             PreviewTarget::Figure(_) => "highlighted figure crop",
+            PreviewTarget::Page(_) => return,
         };
         let message = format!(
             "Send the {crop} on page {} to {} at 127.0.0.1:{}? The server on this device may log or relay it. Cephalon keeps this reading in the preview only. Always check it against the PDF.",

@@ -54,7 +54,7 @@ pub(crate) fn code_block(id: &str, value: &str, language: &str) -> gpui_kit::Div
         .border_color(line())
         .rounded_sm()
         .font_family(".ZedMono")
-        .text_size(px(11.))
+        .text_size(px(13.))
         .text_color(text());
     if !language.is_empty() {
         block = block.child(
@@ -74,6 +74,38 @@ pub(crate) fn code_block(id: &str, value: &str, language: &str) -> gpui_kit::Div
             .whitespace_nowrap()
             .child(value.to_string()),
     )
+}
+
+/// Let the text engine wrap a whole phrase, even across strong or math spans.
+/// Only interactive elements (citations, links) need independent hit targets.
+#[derive(Default)]
+struct Prose {
+    text: String,
+    spans: Vec<(std::ops::Range<usize>, gpui_kit::HighlightStyle)>,
+}
+
+impl Prose {
+    fn styled(&mut self, value: &str, style: gpui_kit::HighlightStyle) {
+        let start = self.text.len();
+        self.text.push_str(value);
+        if start != self.text.len() {
+            self.spans.push((start..self.text.len(), style));
+        }
+    }
+
+    fn flush(&mut self, row: gpui_kit::Div) -> gpui_kit::Div {
+        if self.text.is_empty() {
+            return row;
+        }
+        let run = std::mem::take(self);
+        row.child(
+            div()
+                .flex_initial()
+                .min_w_0()
+                .whitespace_normal()
+                .child(gpui_kit::StyledText::new(run.text).with_highlights(run.spans)),
+        )
+    }
 }
 
 impl NativeApp {
@@ -356,7 +388,8 @@ impl NativeApp {
             .bg(panel_2())
             .border_1()
             .border_color(line())
-            .rounded_sm();
+            .rounded_md()
+            .min_w(px(alignments.len() as f32 * self.reading_size * 7.5));
         for (row_index, child) in children.iter().enumerate() {
             match child {
                 MarkdownNode::Container {
@@ -390,7 +423,14 @@ impl NativeApp {
                 _ => {}
             }
         }
-        table
+        div().min_w_0().w_full().child(
+            div()
+                .id(format!("{id_prefix}-table-scroll"))
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .child(table),
+        )
     }
 
     #[allow(clippy::too_many_arguments)] // All arguments are local rendering context; bundling them obscures the row.
@@ -419,8 +459,11 @@ impl NativeApp {
             .items_start()
             .border_b_1()
             .border_color(line())
+            .when(header, |row| {
+                row.bg(panel_3()).font_weight(FontWeight::SEMIBOLD)
+            })
             .px_1()
-            .py(px(2.));
+            .py_1();
         for (cell_index, cell) in row.iter().enumerate() {
             let MarkdownNode::Container {
                 tag: Tag::TableCell,
@@ -436,11 +479,11 @@ impl NativeApp {
                 &format!("{id_prefix}-cell-{cell_index}"),
                 cx,
             );
-            cell_view = cell_view.flex_1().text_size(px(11.)).text_color(if header {
-                orange_light()
-            } else {
-                text()
-            });
+            cell_view = cell_view
+                .flex_1()
+                .px_2()
+                .text_size(px((self.reading_size - 1.).max(12.)))
+                .text_color(if header { orange_light() } else { text() });
             if let Some(alignment) = alignments.get(cell_index) {
                 cell_view = match alignment {
                     Alignment::Center => cell_view.justify_center(),
@@ -495,29 +538,68 @@ impl NativeApp {
             row = row.w_full();
         }
         let mut child_index = 0;
+        let mut prose = Prose::default();
         for node in nodes {
             match node {
                 MarkdownNode::Text(value) => {
                     for fragment in split_citations(value) {
-                        let id = format!("{id_prefix}-{child_index}");
-                        row = row.child(self.render_inline_fragment(
-                            message_index,
-                            message,
-                            fragment,
-                            &id,
-                            cx,
-                        ));
+                        match fragment {
+                            InlineFragment::Text(text) => prose.text.push_str(&text),
+                            InlineFragment::Citation(marker) => {
+                                let id = format!("{id_prefix}-{child_index}");
+                                row = prose
+                                    .flush(row)
+                                    .child(self.citation_button(message, marker, id, cx));
+                            }
+                        }
                         child_index += 1;
                     }
+                    continue;
+                }
+                MarkdownNode::SoftBreak => prose.text.push(' '),
+                MarkdownNode::HardBreak => prose.text.push('\n'),
+                MarkdownNode::InlineMath(value) => prose.styled(
+                    value,
+                    gpui_kit::HighlightStyle {
+                        color: Some(orange_light().into()),
+                        ..Default::default()
+                    },
+                ),
+                MarkdownNode::Container {
+                    tag: Tag::Strong | Tag::Emphasis,
+                    children,
+                } if matches!(children.as_slice(), [MarkdownNode::Text(s)] if !s.contains("[[src:")) =>
+                {
+                    let strong = matches!(
+                        node,
+                        MarkdownNode::Container {
+                            tag: Tag::Strong,
+                            ..
+                        }
+                    );
+                    prose.styled(
+                        &text_content(children),
+                        gpui_kit::HighlightStyle {
+                            font_weight: strong.then_some(FontWeight::SEMIBOLD),
+                            font_style: (!strong).then_some(gpui_kit::FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    );
                 }
                 _ => {
                     let id = format!("{id_prefix}-{child_index}");
-                    row = row.child(self.render_inline_node(message_index, message, node, &id, cx));
-                    child_index += 1;
+                    row = prose.flush(row).child(self.render_inline_node(
+                        message_index,
+                        message,
+                        node,
+                        &id,
+                        cx,
+                    ));
                 }
             }
+            child_index += 1;
         }
-        row
+        prose.flush(row)
     }
 
     fn render_inline_node(
@@ -545,8 +627,24 @@ impl NativeApp {
                 .text_size(px(11.))
                 .child(value.clone())
                 .into_any_element(),
-            MarkdownNode::InlineMath(value) => code_block(id, value, "math").into_any_element(),
-            MarkdownNode::DisplayMath(value) => code_block(id, value, "math").into_any_element(),
+            MarkdownNode::InlineMath(value) => div()
+                .text_color(orange_light())
+                .child(value.clone())
+                .into_any_element(),
+            MarkdownNode::DisplayMath(value) => div()
+                .id(id.to_string())
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(panel_2())
+                .overflow_x_scroll()
+                .whitespace_nowrap()
+                .text_color(orange_light())
+                .text_size(px(self.reading_size + 2.))
+                .child(value.clone())
+                .into_any_element(),
             MarkdownNode::InlineHtml(value) | MarkdownNode::Html(value) => div()
                 .text_color(muted())
                 .font_family(".ZedMono")
@@ -555,9 +653,9 @@ impl NativeApp {
                 .into_any_element(),
             MarkdownNode::FootnoteReference(value) => div()
                 .px_1()
-                .text_size(px(10.))
-                .text_color(muted())
-                .child(format!("[^{value}]"))
+                .text_size(px(12.))
+                .text_color(theme_link())
+                .child(format!("[{value}]"))
                 .into_any_element(),
             MarkdownNode::SoftBreak => div().child(" ").into_any_element(),
             MarkdownNode::HardBreak => div().w_full().h(px(1.)).into_any_element(),
@@ -669,36 +767,47 @@ impl NativeApp {
         }
     }
 
-    fn render_inline_fragment(
+    fn citation_button(
         &self,
-        _message_index: usize,
         message: &ChatMessage,
-        fragment: InlineFragment,
-        id: &str,
+        marker: String,
+        id: String,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        match fragment {
-            InlineFragment::Text(value) => div()
-                .flex_initial()
-                .min_w_0()
-                .whitespace_normal()
-                .child(value)
-                .into_any_element(),
-            InlineFragment::Citation(marker) => {
-                let answer_id = message.id.clone();
-                let citation = marker.clone();
-                Button::new(id.to_owned())
-                    .compact()
-                    .secondary()
-                    .label(format!("[{marker}]"))
-                    .accessibility_label(format!("Read cited source {marker}"))
-                    .tooltip("Inspect saved evidence")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_source_citation(citation.clone(), answer_id.clone(), cx)
-                    }))
-                    .into_any_element()
-            }
-        }
+        let Some(index) = super::sources::citation_index(&message.sources, &marker) else {
+            return div()
+                .id(id)
+                .text_size(px(13.))
+                .text_color(yellow())
+                .child(format!(
+                    "[{} · unavailable]",
+                    super::clamp_text(&marker, 32)
+                ))
+                .into_any_element();
+        };
+        let source = &message.sources[index];
+        let location = source.location();
+        let label = if location.is_empty() {
+            format!("[{}]", source.label())
+        } else {
+            format!(
+                "[{}] · {}",
+                source.label(),
+                super::clamp_text(&location, 24)
+            )
+        };
+        let description = format!("{} · {location}", source.doc_name);
+        let answer_id = message.id.clone();
+        Button::new(id)
+            .compact()
+            .secondary()
+            .label(label)
+            .accessibility_label(format!("Read cited source {marker} · {description}"))
+            .tooltip(description)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_source_citation(marker.clone(), answer_id.clone(), cx)
+            }))
+            .into_any_element()
     }
 
     fn message_row(&self, index: usize, blocked: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -720,16 +829,24 @@ impl NativeApp {
             .text_size(px(self.reading_size))
             .line_height(px(self.reading_size * 1.5))
             .w_full()
-            .p_3()
+            .px_4()
+            .py_3()
             .rounded_lg()
-            .border_1()
-            .border_color(if message.error { red() } else { line() })
-            .bg(if user { panel_3() } else { panel_2() })
+            .when(message.error, |card| card.border_1().border_color(red()))
+            .when(user, |card| card.bg(panel_2()))
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(if user { orange_light() } else { muted() })
-                    .child(if user { "YOU" } else { "CEPHALON" }),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .line_height(px(18.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if user { muted() } else { orange_light() })
+                    .when(!user, |heading| {
+                        heading.child(gpui_kit::assets::IconName::Layers)
+                    })
+                    .child(if user { "You" } else { "Cephalon" }),
             )
             .when_some(message.cited_ocr_notice(), |card, notice| {
                 card.child(super::sources::ocr_warning(
@@ -770,32 +887,49 @@ impl NativeApp {
                     .child(format!("Error: {error_detail}")),
             );
         }
-        if !message.sources.is_empty() {
-            let answer_id = message.id.clone();
-            card = card.child(
-                Button::new(format!("message-sources-{index}"))
-                    .label(format!("{} sources", message.sources.len()))
-                    .secondary()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_evidence(answer_id.clone(), 0, cx);
-                    })),
-            );
-        }
-        if message.support.is_some() || message.details.has_research() {
-            let answer_id = message.id.clone();
-            card = card.child(
-                Button::new(format!("message-support-{index}"))
-                    .label(if message.details.has_research() {
-                        "Research evidence"
-                    } else {
-                        "Answer support"
-                    })
-                    .secondary()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_answer_id = answer_id.clone();
-                        this.choose_panel(Panel::Support, cx);
-                    })),
-            );
+        if !message.sources.is_empty()
+            || message.support.is_some()
+            || message.details.has_research()
+        {
+            let mut actions = div().flex().items_center().flex_wrap().gap_2().mt_3();
+            if !message.sources.is_empty() {
+                let answer_id = message.id.clone();
+                let count = message.sources.len();
+                actions = actions.child(
+                    Button::new(format!("message-sources-{index}"))
+                        .icon(gpui_kit::assets::IconName::BookOpen)
+                        .label(if count == 1 {
+                            "1 source".to_string()
+                        } else {
+                            format!("{count} sources")
+                        })
+                        .secondary()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_evidence(answer_id.clone(), 0, cx);
+                        })),
+                );
+            }
+            if message.support.is_some() || message.details.has_research() {
+                let answer_id = message.id.clone();
+                actions = actions.child(
+                    Button::new(format!("message-support-{index}"))
+                        .icon(gpui_kit::assets::IconName::ShieldCheck)
+                        .label(message.support_summary().unwrap_or_else(|| {
+                            if message.details.has_research() {
+                                "Research evidence".into()
+                            } else {
+                                "Answer support".into()
+                            }
+                        }))
+                        .tooltip("Review individual claims and missing or conflicting evidence")
+                        .secondary()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_answer_id = answer_id.clone();
+                            this.choose_panel(Panel::Support, cx);
+                        })),
+                );
+            }
+            card = card.child(actions);
         }
         if !user && !message.streaming {
             if let Some(summary) = message.details.summary() {
@@ -821,8 +955,9 @@ impl NativeApp {
                         row.child(
                             Button::new(format!("add-report-{index}"))
                                 .label("Add to report")
+                                .icon(gpui_kit::assets::IconName::NotebookPen)
                                 .compact()
-                                .secondary()
+                                .ghost()
                                 .tooltip("Append this answer and its cited passages to an editable Markdown draft")
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.append_answer(report_id.as_deref(), window, cx);
@@ -831,8 +966,11 @@ impl NativeApp {
                     })
                     .child(
                         Button::new(format!("message-copy-{index}"))
-                            .label("Copy answer")
-                            .secondary()
+                            .label("Copy")
+                            .accessibility_label("Copy answer")
+                            .icon(gpui_kit::assets::IconName::Copy)
+                            .compact()
+                            .ghost()
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
                                     visible_answer(&copy_text),
@@ -844,7 +982,7 @@ impl NativeApp {
                             .label(if self.research.private {
                                 "Export"
                             } else {
-                                "Feedback and export"
+                                "Feedback & export"
                             })
                             .ghost()
                             .compact()
@@ -854,9 +992,10 @@ impl NativeApp {
                     )
                     .child(
                         Button::new(format!("message-regenerate-{index}"))
-                            .label("Regenerate in new chat")
-                            .tooltip("Fork this conversation at the original question")
-                            .secondary()
+                            .label("Regenerate")
+                            .tooltip("Regenerate in a new chat from the original question")
+                            .compact()
+                            .ghost()
                             .disabled(
                                 self.research.private
                                     || self.is_typing
@@ -906,7 +1045,21 @@ impl NativeApp {
             self.chat_scroll.remeasure_items(count - 1..count);
         }
         let view = cx.entity();
-        let messages = if count == 0 {
+        let messages = if count == 0 && (self.history.loading || self.history.load_failed) {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(muted())
+                .child(if self.history.loading {
+                    "Loading conversation…"
+                } else {
+                    "Chat unavailable"
+                })
+                .into_any_element()
+        } else if count == 0 {
             div()
                 .id("chat-message-scroll")
                 .min_h_0()
@@ -941,9 +1094,9 @@ impl NativeApp {
         let composer = div().id("composer").w_full().child(
             Textarea::new(&self.inputs.composer)
                 .h(px(if self.layout == super::LayoutMode::Narrow {
-                    70.
+                    58.
                 } else {
-                    94.
+                    78.
                 }))
                 .aria_label("Message"),
         );
@@ -957,7 +1110,8 @@ impl NativeApp {
             .bg(bg())
             .child(
                 div()
-                    .h(px(58.))
+                    .h(px(48.))
+                    .flex_none()
                     .px_5()
                     .flex()
                     .items_center()
@@ -970,6 +1124,7 @@ impl NativeApp {
                             .min_w_0()
                             .truncate()
                             .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(text())
                             .child(title),
                     )
@@ -983,19 +1138,26 @@ impl NativeApp {
                             .text_color(muted())
                             .child(if self.is_typing {
                                 self.response_phase.clone()
+                            } else if self.research.scope == super::Scope::Chat {
+                                "Chat only".into()
+                            } else if blocker.is_some() {
+                                String::new()
                             } else {
-                                if self.research.scope == super::Scope::Chat {
-                                    "Chat only".into()
-                                } else {
-                                    self.data.capabilities().retrieval_label().into()
-                                }
+                                self.data.capabilities().retrieval_label().into()
                             }),
                     ),
             )
+            .when(self.history.load_failed, |body| {
+                body.child(div().flex().gap_2().items_center().px_3().py_1().bg(panel_2())
+                    .child(div().text_size(px(13.)).text_color(yellow()).child("Couldn’t load the latest messages."))
+                    .child(Button::new("retry-chat").label("Retry").secondary().compact()
+                        .disabled(self.is_typing)
+                        .on_click(cx.listener(|app,_,_,cx| app.load_selected_conversation(cx)))))
+            })
             .child(messages)
             .child(
                 div()
-                    .p_4()
+                    .px_4().py_3()
                     .flex()
                     .flex_col()
                     .flex_none()

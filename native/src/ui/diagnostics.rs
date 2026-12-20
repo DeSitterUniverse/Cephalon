@@ -2,6 +2,83 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+    Supported,
+    Partial,
+    Conflict,
+    Missing,
+    Unsupported,
+    Unverified,
+}
+
+impl Verdict {
+    fn for_claim(claim: &Value, sources: &[SourceChunk]) -> Self {
+        let mut ids = claim["source_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .peekable();
+        let available = ids.peek().is_some()
+            && ids
+                .all(|id| !id.trim().is_empty() && sources::citation_index(sources, id).is_some())
+            && !claim["invalid_source_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty());
+        match value_string(claim, &["entailment_status", "status"]).as_deref() {
+            Some("contradicted") => Self::Conflict,
+            Some("citation_missing" | "uncited") => Self::Missing,
+            Some("unsupported") => Self::Unsupported,
+            Some("entailed" | "supported" | "partially_entailed" | "weak") if !available => {
+                Self::Missing
+            }
+            Some("entailed" | "supported") => Self::Supported,
+            Some("partially_entailed" | "weak") => Self::Partial,
+            _ => Self::Unverified,
+        }
+    }
+
+    fn presentation(self) -> (&'static str, gpui_kit::Rgba) {
+        match self {
+            Self::Supported => ("Supported", green()),
+            Self::Partial => ("Partly supported", yellow()),
+            Self::Conflict => ("Conflicting evidence", red()),
+            Self::Missing => ("Missing citation", yellow()),
+            Self::Unsupported => ("Unsupported", red()),
+            Self::Unverified => ("Not verified", muted()),
+        }
+    }
+}
+
+impl ChatMessage {
+    fn checked_claims(&self) -> Option<&[Value]> {
+        let support = self.support.as_ref()?;
+        support["claim_validation"]["claims"]
+            .as_array()
+            .or_else(|| support["claims"].as_array())
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    pub(super) fn support_summary(&self) -> Option<String> {
+        let claims = self.checked_claims()?;
+        let verified = claims
+            .iter()
+            .filter(|claim| Verdict::for_claim(claim, &self.sources) == Verdict::Supported)
+            .count();
+        let truncated = self
+            .support
+            .as_ref()
+            .is_some_and(|s| s["claim_validation"]["truncated"].as_bool() == Some(true));
+        Some(format!(
+            "{verified}/{} supported{}",
+            claims.len(),
+            if truncated { " · partial check" } else { "" }
+        ))
+    }
+}
+
 impl NativeApp {
     pub(super) fn render_trace(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let mut list = div().flex().flex_col().gap_1();
@@ -304,26 +381,21 @@ impl NativeApp {
             return panel.child("No claim checks are available for this answer.");
         };
         let validation = &support["claim_validation"];
-        let Some(claims) = validation["claims"]
-            .as_array()
-            .or_else(|| support["claims"].as_array())
-            .filter(|c| !c.is_empty())
-        else {
+        let Some(claims) = answer.checked_claims() else {
             return panel
                 .child("No individual claims were checked.")
                 .child(diagnostic_value("Support record", support));
         };
-        let verified = claims
-            .iter()
-            .filter(|claim| {
-                matches!(
-                    value_string(claim, &["entailment_status", "status"]).as_deref(),
-                    Some("entailed" | "supported")
-                )
-            })
-            .count();
-        panel=panel.child(div().text_size(px(18.)).child(format!("{verified} of {} claims supported",claims.len())))
-            .child(div().text_size(px(12.)).text_color(muted()).child("Automated checks compare terms, numbers and citations. Inspect the excerpts before relying on a claim."));
+        panel = panel
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(answer.support_summary().unwrap_or_default()),
+            )
+            .child(div().text_size(px(13.)).text_color(muted()).child(
+                "These checks are automated. Read the cited passages to verify each claim.",
+            ));
         if validation["truncated"].as_bool() == Some(true) {
             panel = panel.child(
                 div()
@@ -332,18 +404,11 @@ impl NativeApp {
             );
         }
         for (i, claim) in claims.iter().enumerate() {
-            let status = value_string(claim, &["entailment_status", "status"])
-                .unwrap_or_else(|| "unverified".into());
-            let (label, color) = match status.as_str() {
-                "entailed" | "supported" => ("Supported", green()),
-                "partially_entailed" | "weak" => ("Partly supported", yellow()),
-                "contradicted" => ("Conflicting evidence", red()),
-                "citation_missing" | "uncited" => ("Missing citation", yellow()),
-                "unsupported" => ("Unsupported", red()),
-                _ => ("Not verified", muted()),
-            };
+            let (label, color) = Verdict::for_claim(claim, &answer.sources).presentation();
             let mut card = div()
-                .rounded_lg()
+                .border_l_2()
+                .border_color(color)
+                .rounded_md()
                 .p_3()
                 .bg(panel_2())
                 .flex()
@@ -370,6 +435,15 @@ impl NativeApp {
                 .flatten()
                 .filter_map(Value::as_str)
             {
+                if id.is_empty() || sources::citation_index(&answer.sources, id).is_none() {
+                    links = links.child(
+                        div()
+                            .text_color(yellow())
+                            .text_size(px(13.))
+                            .child(format!("{} · excerpt unavailable", clamp_text(id, 32))),
+                    );
+                    continue;
+                }
                 let marker = id.to_owned();
                 let answer_id = answer.id.clone();
                 let context =
@@ -398,5 +472,26 @@ impl NativeApp {
             panel = panel.child(card.child(links));
         }
         panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_source_ids_cannot_inflate_verified_counts() {
+        let saved = [SourceChunk {
+            source_id: Some("S1".into()),
+            ..Default::default()
+        }];
+        let mut claim = json!({"entailment_status":"entailed", "source_ids":["S1"]});
+        assert_eq!(Verdict::for_claim(&claim, &saved), Verdict::Supported);
+        assert_eq!(Verdict::for_claim(&claim, &[]), Verdict::Missing);
+        claim["invalid_source_ids"] = json!(["S2"]);
+        assert_eq!(Verdict::for_claim(&claim, &saved), Verdict::Missing);
+        claim["entailment_status"] = json!("contradicted");
+        assert_eq!(Verdict::for_claim(&claim, &saved), Verdict::Conflict);
+        assert_eq!(Verdict::for_claim(&json!({}), &saved), Verdict::Unverified);
     }
 }

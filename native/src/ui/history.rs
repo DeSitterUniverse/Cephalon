@@ -5,7 +5,23 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct History {
     pub(super) archived: bool,
-    pub(super) drafts: HashMap<String, String>,
+    pub(super) drafts: HashMap<String, Draft>,
+    unsent: Option<Draft>,
+    pub(super) loading: bool,
+    pub(super) load_failed: bool,
+    pub(super) list_failed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Draft {
+    text: String,
+    interrupted: Option<String>,
+}
+
+impl History {
+    pub(super) fn has_unsent_chat(&self) -> bool {
+        self.unsent.is_some()
+    }
 }
 
 impl NativeApp {
@@ -15,17 +31,29 @@ impl NativeApp {
         private: bool,
         cx: &mut Context<Self>,
     ) {
+        // Capture both buffers before Stop schedules an editor update. A delayed
+        // restore must never put a private question into another conversation.
+        let interrupted = self
+            .pending_turn
+            .as_mut()
+            .and_then(session::PendingTurn::take_draft)
+            .or_else(|| self.recover_draft.take());
         if self.is_typing {
             self.stop_query(cx);
         }
         self.conversation_request_generation = self.conversation_request_generation.wrapping_add(1);
+        self.history.loading = false;
+        self.history.load_failed = false;
         if !self.research.private {
-            if let Some(previous) = self.selected_conversation.take() {
-                let draft = self.input_text(InputTarget::Composer, cx);
-                if draft.is_empty() {
-                    self.history.drafts.remove(&previous);
-                } else {
+            let draft = Draft {
+                text: self.input_text(InputTarget::Composer, cx),
+                interrupted,
+            };
+            if !draft.text.is_empty() || draft.interrupted.is_some() {
+                if let Some(previous) = self.selected_conversation.take() {
                     self.history.drafts.insert(previous, draft);
+                } else {
+                    self.history.unsent = Some(draft);
                 }
             }
         }
@@ -39,18 +67,25 @@ impl NativeApp {
         self.set_input_text(InputTarget::Correction, "", cx);
         self.selected_conversation = id;
         self.messages.clear();
-        self.recover_draft = None;
         self.chat_scroll.reset(0);
-        let draft = self
-            .selected_conversation
-            .as_ref()
-            .and_then(|id| self.history.drafts.remove(id))
-            .unwrap_or_default();
-        self.set_input_text(InputTarget::Composer, draft, cx);
+        let mut draft = match &self.selected_conversation {
+            _ if private => None,
+            Some(id) => self.history.drafts.remove(id),
+            None => self.history.unsent.take(),
+        }
+        .unwrap_or_default();
+        if draft.text.is_empty() {
+            draft.text = draft.interrupted.take().unwrap_or_default();
+        }
+        self.recover_draft = draft.interrupted;
+        self.set_input_text(InputTarget::Composer, draft.text, cx);
         self.set_input_text(InputTarget::RenameChat, "", cx);
         self.panel = Panel::History;
         if self.layout == LayoutMode::Narrow {
             self.right_open = false;
+        }
+        if self.layout != LayoutMode::Wide {
+            self.left_open = false;
         }
         if self.history.archived {
             self.history.archived = false;
@@ -90,21 +125,21 @@ impl NativeApp {
 
     pub(super) fn render_history(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let archived = self.history.archived;
+        let filter = self
+            .input_text(InputTarget::ChatFilter, cx)
+            .trim()
+            .to_lowercase();
         let mut panel = div()
+            .h_full()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(
                 div()
                     .flex()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(
-                        Button::new("history-new")
-                            .primary()
-                            .label("New chat")
-                            .on_click(cx.listener(|app, _, _, cx| app.new_conversation(cx))),
-                    )
+                    .items_center()
+                    .justify_between()
                     .child(
                         Button::new("private-chat")
                             .secondary()
@@ -113,22 +148,6 @@ impl NativeApp {
                                 "Exclude this conversation from saved chats, memory and traces",
                             )
                             .on_click(cx.listener(|app, _, _, cx| app.switch_chat(None, true, cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .text_color(text())
-                            .child(if archived {
-                                "Archived chats"
-                            } else {
-                                "Recent chats"
-                            }),
                     )
                     .child(
                         Button::new("toggle-archive")
@@ -142,43 +161,138 @@ impl NativeApp {
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.history.archived = !app.history.archived;
                                 app.data.conversations.clear();
+                                app.set_input_text(InputTarget::ChatFilter, "", cx);
                                 app.refresh_conversations(cx);
                                 cx.notify();
                             })),
                     ),
+            )
+            .child(
+                Input::new(&self.inputs.get(InputTarget::ChatFilter))
+                    .id("chat-filter")
+                    .aria_label("Filter chat titles"),
             );
-        if self.data.conversations.is_empty() {
-            panel = panel.child(div().text_color(muted()).child(if archived {
-                "No archived chats."
-            } else {
-                "Your saved chats will appear here."
-            }));
+        if self.history.list_failed {
+            panel = panel.child(
+                Button::new("retry-chat-list")
+                    .secondary()
+                    .label("Chats unavailable · Retry")
+                    .on_click(cx.listener(|app, _, _, cx| app.refresh_conversations(cx))),
+            );
         }
-        for chat in &self.data.conversations {
-            let title = if chat.title.trim().is_empty() {
-                "Untitled chat".to_owned()
-            } else {
-                chat.title.clone()
-            };
-            let id = chat.id.clone();
-            let archive_id = id.clone();
-            let delete_id = id.clone();
-            let selected = self.selected_conversation.as_deref() == Some(&id);
-            let action = if archived { "Restore" } else { "Archive" };
-            let mut row = div()
+        if !archived && self.selected_conversation.is_some() {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Input::new(&self.inputs.get(InputTarget::RenameChat))
+                                .id("rename-chat")
+                                .aria_label("Current chat title"),
+                        ),
+                    )
+                    .child(
+                        Button::new("save-chat-name")
+                            .label("Rename")
+                            .compact()
+                            .secondary()
+                            .on_click(cx.listener(|app, _, _, cx| app.rename_conversation(cx))),
+                    ),
+            );
+            if self.data.conversation.as_ref().is_some_and(|c| c.has_more) {
+                panel = panel.child(
+                    Button::new("load-older-messages")
+                        .label("Load older messages")
+                        .secondary()
+                        .disabled(self.is_typing)
+                        .on_click(cx.listener(|app, _, _, cx| app.load_older_messages(cx))),
+                );
+            }
+        }
+        let chats = &self.data.conversations;
+        let filtered = (!filter.is_empty()).then(|| {
+            chats
+                .iter()
+                .enumerate()
+                .filter_map(|(i, chat)| chat.title.to_lowercase().contains(&filter).then_some(i))
+                .collect::<Vec<_>>()
+        });
+        let count = filtered.as_ref().map_or(chats.len(), Vec::len);
+        if count == 0 {
+            return panel.child(div().py_3().text_size(px(14.)).text_color(muted()).child(
+                if !filter.is_empty() {
+                    "No matching chat titles."
+                } else if archived {
+                    "No archived chats."
+                } else {
+                    "Your saved chats will appear here."
+                },
+            ));
+        }
+        let view = cx.entity();
+        let heading = if archived { "Archive" } else { "Recent" };
+        panel
+            .child(
+                div()
+                    .mt_2()
+                    .text_size(px(13.))
+                    .text_color(muted())
+                    .child(format!("{heading} · {count}")),
+            )
+            .child(
+                gpui_kit::uniform_list("chat-history", count, move |range, _, cx| {
+                    view.update(cx, |app, cx| {
+                        range
+                            .filter_map(|i| {
+                                let index = filtered.as_ref().map_or(i, |indices| indices[i]);
+                                app.data
+                                    .conversations
+                                    .get(index)
+                                    .map(|chat| app.history_row(chat, cx))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            )
+    }
+
+    fn history_row(&self, chat: &Conversation, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let archived = self.history.archived;
+        let title = if chat.title.trim().is_empty() {
+            "Untitled chat"
+        } else {
+            &chat.title
+        };
+        let id = chat.id.clone();
+        let archive_id = id.clone();
+        let delete_id = id.clone();
+        let delete_title = title.to_owned();
+        let selected = self.selected_conversation.as_deref() == Some(&id);
+        let action = if archived { "Restore" } else { "Archive" };
+        div().w_full().h(px(76.)).pb_1().child(
+            div()
                 .w_full()
-                .p_2()
+                .h_full()
+                .p_1()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(if selected { orange() } else { line() })
-                .bg(if selected { panel_3() } else { panel_2() })
+                .rounded_md()
+                .when(selected, |row| {
+                    row.bg(panel_2()).border_l_2().border_color(orange())
+                })
                 .child(
                     Button::new(format!("history-{id}"))
-                        .label(clamp_text(&title, 30))
-                        .tooltip(title.clone())
+                        .w_full()
+                        .justify_start()
+                        .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
+                        .accessibility_label(title.to_owned())
+                        .tooltip(title.to_owned())
                         .aria_selected(selected)
                         .ghost()
                         .disabled(archived)
@@ -190,13 +304,12 @@ impl NativeApp {
                     div()
                         .flex()
                         .items_center()
-                        .flex_wrap()
                         .gap_1()
                         .child(
                             Button::new(format!("archive-{archive_id}"))
                                 .label(action)
                                 .compact()
-                                .secondary()
+                                .ghost()
                                 .accessibility_label(format!("{action} {title}"))
                                 .disabled(selected && self.is_typing)
                                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -213,35 +326,13 @@ impl NativeApp {
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.ask_delete_conversation(
                                         delete_id.clone(),
-                                        title.clone(),
+                                        delete_title.clone(),
                                         window,
                                         cx,
                                     )
                                 })),
                         ),
-                );
-            if selected && !archived {
-                row = row
-                    .child(Input::new(&self.inputs.get(InputTarget::RenameChat)).id("rename-chat"))
-                    .child(
-                        Button::new("save-chat-name")
-                            .label("Rename")
-                            .compact()
-                            .secondary()
-                            .on_click(cx.listener(|this, _, _, cx| this.rename_conversation(cx))),
-                    );
-                if self.data.conversation.as_ref().is_some_and(|c| c.has_more) {
-                    row = row.child(
-                        Button::new("load-older-messages")
-                            .label("Load older messages")
-                            .secondary()
-                            .disabled(self.is_typing)
-                            .on_click(cx.listener(|app, _, _, cx| app.load_older_messages(cx))),
-                    );
-                }
-            }
-            panel = panel.child(row);
-        }
-        panel
+                ),
+        )
     }
 }

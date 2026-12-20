@@ -1,34 +1,232 @@
-//! A report is a local, user-edited document. The model never sees this text,
-//! and no file is created until the user explicitly chooses Save as.
+//! The editor holds one shared Markdown document, separate from chat state.
+//! Only unsaved edits go to recovery. Save as always creates a new file.
 use super::*;
-use gpui_kit::component::input::Textarea;
-use std::io::Read;
+use gpui_kit::component::input::{Rope, Textarea};
 use std::path::Path;
+
+mod files;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
+
+use recovery::Store;
 
 const MAX_REPORT_BYTES: usize = 1_048_576;
 
-fn open_markdown(path: &Path) -> Result<String, &'static str> {
-    if !path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
-        || !path.is_file()
-    {
-        return Err("Choose a Markdown or text file.");
+enum Autosave {
+    Ready,
+    Recovered,
+    Pending,
+    Failed(&'static str),
+}
+
+pub(super) struct ReportState {
+    _edits: Subscription,
+    quit_flush: Option<Subscription>,
+    store: Result<Arc<Store>, &'static str>,
+    task: Option<gpui_kit::Task<()>>,
+    revision: u64,
+    // Rope snapshots share storage. Typing never serializes the whole report.
+    saved: Rope,
+    draft: Option<Rope>,
+    autosave: Autosave,
+}
+
+impl ReportState {
+    pub(super) fn new(
+        editor: &Entity<TextareaState>,
+        window: &Window,
+        cx: &mut Context<NativeApp>,
+    ) -> Self {
+        let edits = cx.subscribe_in(editor, window, |app, editor, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) && !app.research.private {
+                let text = editor.read(cx).text();
+                let draft =
+                    (text.len() > 0 && text != &app.report_state.saved).then(|| text.clone());
+                app.report_state.schedule(draft, cx);
+            }
+        });
+        Self {
+            _edits: edits,
+            quit_flush: None,
+            store: Err("Local recovery is off. Save a copy before closing."),
+            task: None,
+            revision: 0,
+            saved: Rope::new(),
+            draft: None,
+            autosave: Autosave::Ready,
+        }
     }
-    let file = std::fs::File::open(path).map_err(|_| "Could not open the selected report.")?;
-    let mut bytes = Vec::new();
-    file.take(MAX_REPORT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read the selected report.")?;
-    if bytes.len() > MAX_REPORT_BYTES {
-        return Err("Choose a report of up to 1 MiB.");
+
+    fn advance(&mut self) {
+        self.task = None;
+        self.revision += 1;
     }
-    let text = String::from_utf8(bytes).map_err(|_| "Open a UTF-8 Markdown or text file.")?;
-    if text.contains('\0') {
-        return Err("This file contains binary data.");
+
+    fn schedule(&mut self, draft: Option<Rope>, cx: &mut Context<NativeApp>) {
+        self.advance();
+        self.draft = draft;
+        cx.notify();
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|text| text.len() > MAX_REPORT_BYTES)
+        {
+            self.autosave = Autosave::Failed("Over 1 MiB. Shorten the report to resume saving.");
+            return;
+        }
+        let Ok(store) = self.store.clone() else {
+            self.autosave = Autosave::Ready;
+            return;
+        };
+        self.autosave = Autosave::Pending;
+        let revision = self.revision;
+        let draft = self.draft.clone();
+        let delay = cx.background_executor().timer(Duration::from_millis(400));
+        self.task = Some(cx.spawn(async move |this, cx| {
+            if draft.is_some() {
+                delay.await;
+            }
+            let result =
+                smol::unblock(move || store.update(revision, draft.map(|text| text.to_string())))
+                    .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.report_state.revision == revision {
+                    app.report_state.autosave = match result {
+                        Ok(()) => Autosave::Ready,
+                        Err(reason) => Autosave::Failed(reason),
+                    };
+                    cx.notify();
+                }
+            });
+        }));
     }
-    Ok(text.trim_start_matches('\u{feff}').to_owned())
+
+    // Close and explicit clear are barriers. A delayed write must not resurrect
+    // a deleted draft or outrun the final edit when the window disappears.
+    fn flush(&mut self, discard: bool) -> Result<(), &'static str> {
+        self.advance();
+        let draft = if discard { None } else { self.draft.as_ref() };
+        if draft.is_some_and(|text| text.len() > MAX_REPORT_BYTES) {
+            return Err("The report exceeds 1 MiB.");
+        }
+        match &self.store {
+            Ok(store) => store.update(self.revision, draft.map(ToString::to_string)),
+            Err(reason) if draft.is_some() => Err(reason),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn status(&self) -> (&'static str, gpui_kit::Rgba) {
+        match self.autosave {
+            Autosave::Failed(reason) => (reason, red()),
+            _ if let Err(reason) = self.store => (reason, yellow()),
+            Autosave::Recovered => ("Unsaved · Recovered from this device", yellow()),
+            Autosave::Pending if self.draft.is_some() => ("Unsaved · Saving locally…", muted()),
+            _ if self.draft.is_some() => ("Unsaved · Restores on restart", muted()),
+            _ if self.saved.len() > 0 => ("No unsaved changes", green()),
+            _ => ("Drafts autosave on this device.", muted()),
+        }
+    }
+}
+
+impl NativeApp {
+    pub(super) fn report_unsaved(&self) -> bool {
+        !self.research.private && self.report_state.draft.is_some()
+    }
+
+    pub(super) fn enable_report_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Test workspaces never implicitly open the user's data directory.
+        if !cfg!(test) {
+            self.restore_report(&crate::backend::default_data_dir(), window, cx);
+        }
+
+        let app = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            app.update(cx, |app, cx| app.can_close_report(window, cx))
+                .unwrap_or(true)
+        });
+        self.report_state.quit_flush = Some(cx.on_app_quit(|app, _| {
+            let _ = app.report_state.flush(false);
+            async {}
+        }));
+    }
+
+    pub(super) fn restore_report(
+        &mut self,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match Store::open(root) {
+            Ok((store, text)) => {
+                self.report_state.store = Ok(Arc::new(store));
+                if let Some(text) = text {
+                    self.load_report(text, true, window, cx);
+                }
+            }
+            Err(reason) => self.report_state.store = Err(reason),
+        }
+    }
+
+    fn load_report(
+        &mut self,
+        text: String,
+        recovered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.inputs.report.update(cx, |editor, cx| {
+            editor.set_value(text, window, cx);
+            editor.text().clone()
+        });
+        let state = &mut self.report_state;
+        state.advance();
+        if recovered && text.len() > 0 {
+            state.saved = Rope::new();
+            state.draft = Some(text);
+            state.autosave = Autosave::Recovered;
+        } else {
+            state.saved = text;
+            state.draft = None;
+            state.autosave = Autosave::Ready;
+        }
+        cx.notify();
+    }
+
+    fn can_close_report(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Err(reason) = self.report_state.flush(false) else {
+            return true;
+        };
+        self.report_state.autosave = Autosave::Failed(reason);
+        cx.notify();
+        if self.report_state.draft.is_none() {
+            // A cleanup failure cannot endanger an already saved file.
+            return true;
+        }
+        if window.has_active_dialog(cx) {
+            return false;
+        }
+        let app = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let app = app.clone();
+            dialog
+                .title("Close without saving report edits?")
+                .description("Local recovery failed. Save a copy to keep your latest edits.")
+                .confirm()
+                .ok_text("Close anyway")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Keep editing")
+                .on_ok(move |_, window, cx| {
+                    // The user declined recovery. An app-quit callback must not
+                    // retry the rejected write after the close was confirmed.
+                    let _ = app.update(cx, |app, _| app.report_state.quit_flush = None);
+                    window.remove_window();
+                    true
+                })
+        });
+        false
+    }
 }
 
 fn source_note(source: &SourceChunk, location: &str, ocr: Option<&str>) -> String {
@@ -150,71 +348,30 @@ impl NativeApp {
         self.choose_panel(Panel::Report, cx);
     }
 
-    fn open_report(&mut self, cx: &mut Context<Self>) {
-        if self.research.private || !self.inputs.report.read(cx).value().is_empty() {
-            self.notify(
-                "Save and clear your draft before opening another report.",
-                yellow(),
-                cx,
-            );
-            return;
-        }
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Open report".into()),
-        });
-        let handle = self.window_handle;
-        cx.spawn(
-            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
-                let Some(path) = prompt
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
-                    .and_then(|paths| paths.into_iter().next())
-                else {
-                    return;
-                };
-                let result = smol::unblock(move || open_markdown(&path)).await;
-                let _ = cx.update_window(handle, |_, window, cx| {
-                    let _ = this.update(cx, |app, cx| {
-                        if app.research.private || !app.right_open || app.panel != Panel::Report {
-                            return;
-                        }
-                        if !app.inputs.report.read(cx).value().is_empty() {
-                            app.notify("The draft changed. Your edits are safe.", yellow(), cx);
-                            return;
-                        }
-                        match result {
-                            Ok(text) => app
-                                .inputs
-                                .report
-                                .update(cx, |editor, cx| editor.set_value(text, window, cx)),
-                            Err(reason) => app.notify(reason, red(), cx),
-                        }
-                    });
-                });
-            },
-        )
-        .detach();
-    }
-
     fn clear_report(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = self.inputs.report.clone();
+        let app = cx.weak_entity();
         window.open_alert_dialog(cx, move |dialog, _, _| {
-            let editor = editor.clone();
+            let app = app.clone();
             dialog
                 .title("Clear the report draft?")
-                .description(
-                    "Unsaved edits will be lost. Saved copies and original chats stay unchanged.",
-                )
+                .description("This removes the draft and its recovery copy. Saved files and chats stay unchanged.")
                 .confirm()
                 .ok_text("Clear draft")
-                .cancel_text("Cancel")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Keep draft")
                 .on_ok(move |_, window, cx| {
-                    editor.update(cx, |editor, cx| editor.set_value("", window, cx));
+                    let _ = app.update(cx, |app, cx| {
+                        if app.research.private {
+                            return;
+                        }
+                        match app.report_state.flush(true) {
+                            Ok(()) => app.load_report(String::new(), false, window, cx),
+                            Err(reason) => {
+                                app.report_state.autosave = Autosave::Failed(reason);
+                                app.notify("Could not remove the recovery file. Draft kept.", red(), cx);
+                            }
+                        }
+                    });
                     true
                 })
         });
@@ -226,30 +383,70 @@ impl NativeApp {
                 .text_color(muted())
                 .child("Leave private chat to access the shared report draft.");
         }
-        div().flex().flex_col().gap_3()
+        let (status, color) = self.report_state.status();
+        let empty = self.inputs.report.read(cx).text().len() == 0;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(div().text_size(px(16.)).child("Markdown draft"))
-            .child(div().text_size(px(12.)).text_color(muted()).child(
-                "Add answers and cited quotes across chats. The draft stays in memory until you save a copy. Closing Cephalon discards it."))
-            .child(div().flex().flex_wrap().gap_1()
-                .child(Button::new("report-save").primary().compact().label("Save as…")
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        let text = app.inputs.report.read(cx).value();
-                        if text.trim().is_empty() {
-                            app.notify("Add text to the report first.", yellow(), cx);
+            .child(
+                div()
+                    .id("report-status")
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .child(status),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("report-save")
+                            .primary()
+                            .compact()
+                            .label("Save as…")
+                            .disabled(empty)
+                            .tooltip("Save a new Markdown file (Ctrl+S)")
+                            .on_click(cx.listener(|app, _, _, cx| app.save_report(cx))),
+                    )
+                    .child(
+                        Button::new("report-open")
+                            .secondary()
+                            .compact()
+                            .label("Open…")
+                            .tooltip("Open a UTF-8 Markdown or text file up to 1 MiB")
+                            .on_click(cx.listener(|app, _, _, cx| app.open_report(cx))),
+                    )
+                    .child(
+                        Button::new("report-clear")
+                            .compact()
+                            .ghost()
+                            .label("Clear draft")
+                            .disabled(empty)
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.clear_report(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div().id("report-editor").child(
+                    Textarea::new(&self.inputs.report)
+                        .aria_label("Editable Markdown report")
+                        .h(px(if self.layout == LayoutMode::Narrow {
+                            270.
                         } else {
-                            app.save_export(text.to_string(), "Research report.md", cx);
-                        }
-                    })))
-                .child(Button::new("report-open").secondary().compact().label("Open…")
-                    .tooltip("Open a UTF-8 Markdown or text file up to 1 MiB in an empty draft")
-                    .on_click(cx.listener(|app, _, _, cx| app.open_report(cx))))
-                .child(Button::new("report-clear").compact().ghost().label("Clear draft")
-                    .on_click(cx.listener(|app, _, window, cx| app.clear_report(window, cx)))))
-            .child(div().id("report-editor").child(Textarea::new(&self.inputs.report)
-                .aria_label("Editable Markdown report")
-                .h(px(if self.layout == LayoutMode::Narrow { 270. } else { 440. }))))
-            .child(div().text_size(px(12.)).text_color(muted()).child(
-                "Review the citations after editing. Save under a new name to keep previous versions."))
+                            440.
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(muted())
+                    .child("Check citations before sharing. Saving creates a new file."),
+            )
     }
 }
 

@@ -126,6 +126,12 @@ impl Capabilities {
 
 impl NativeApp {
     pub(super) fn send_blocker(&self) -> Option<&'static str> {
+        if self.history.loading {
+            return Some("Loading this conversation…");
+        }
+        if self.history.load_failed && self.messages.is_empty() {
+            return Some("Reload this chat before continuing, or start a new one.");
+        }
         if self.data.settings.is_none() {
             return Some("Settings unavailable. Check the local service.");
         }
@@ -170,14 +176,27 @@ impl NativeApp {
 
     pub(super) fn render_welcome(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let capabilities = self.data.capabilities();
-        let (heading, detail, next) = if capabilities.embedding != RuntimeState::Ready {
+        let chat_only = self.research.scope == Scope::Chat;
+        let (heading, detail, next) = if chat_only && self.send_blocker().is_none() {
+            (
+                "Start a conversation",
+                "Chat only skips document retrieval. Choose Library or Selected for answers grounded in your papers.",
+                Button::new("first-use-chat").label("Write a message")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.inputs.composer.read(cx).focus_handle(cx).focus(window,cx);
+                    })),
+            )
+        } else if !chat_only && capabilities.embedding != RuntimeState::Ready {
             (
                 "Set up local retrieval",
                 "Your library and saved chats are available. Check the embedder in Settings to start asking questions about documents.",
                 Button::new("first-use-setup").label("Review setup")
-                    .on_click(cx.listener(|this, _, _, cx| this.choose_panel(Panel::Settings, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choose_panel(Panel::Settings, cx);
+                        this.settings_section = settings::Section::Library;
+                    })),
             )
-        } else if self.imports.active_count() > 0 && capabilities.current == 0 {
+        } else if !chat_only && self.imports.active_count() > 0 && capabilities.current == 0 {
             (
                 "Indexing your documents",
                 "Check each file’s progress, cancel an import or retry failed files.",
@@ -185,7 +204,7 @@ impl NativeApp {
                     .label("View imports")
                     .on_click(cx.listener(|app, _, _, cx| app.choose_panel(Panel::Imports, cx))),
             )
-        } else if capabilities.current == 0 && capabilities.stale > 0 {
+        } else if !chat_only && capabilities.current == 0 && capabilities.stale > 0 {
             (
                 "Refresh your library",
                 "The documents in this library need a new index before they can be cited.",
@@ -193,7 +212,7 @@ impl NativeApp {
                     .label("Reindex stale documents")
                     .on_click(cx.listener(|this, _, _, cx| this.run_reindex(true, cx))),
             )
-        } else if capabilities.current == 0 {
+        } else if !chat_only && capabilities.current == 0 {
             (
                 "Start a research library",
                 "Drop files here or choose a document. Cephalon builds a local index and keeps your original files in place.",
@@ -247,9 +266,66 @@ impl NativeApp {
                     "LOCAL RESEARCH"
                 },
             ))
-            .child(div().text_size(px(24.)).text_color(text()).child(heading))
-            .child(div().text_color(muted()).child(detail))
+            .child(
+                div()
+                    .text_size(px(26.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .line_height(px(33.))
+                    .text_color(text())
+                    .child(heading),
+            )
+            .child(
+                div()
+                    .text_color(muted())
+                    .line_height(px(self.reading_size * 1.55))
+                    .child(detail),
+            )
             .child(next.primary())
+            .when(!chat_only && capabilities.current == 0, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .mt_4()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(line())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Once your papers are ready"),
+                        )
+                        .children(
+                            [
+                                (
+                                    gpui_kit::assets::IconName::BookOpen,
+                                    "Open a citation to check the passage on the original page.",
+                                ),
+                                (
+                                    gpui_kit::assets::IconName::BookMarked,
+                                    "Select papers in Library to compare findings and gaps.",
+                                ),
+                                (
+                                    gpui_kit::assets::IconName::NotebookPen,
+                                    "Collect the evidence in an editable Markdown report.",
+                                ),
+                            ]
+                            .into_iter()
+                            .map(|(icon, tip)| {
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .items_start()
+                                    .text_color(muted())
+                                    .text_size(px(14.))
+                                    .child(icon)
+                                    .child(div().flex_1().min_w_0().child(tip))
+                            }),
+                        ),
+                )
+            })
     }
 }
 

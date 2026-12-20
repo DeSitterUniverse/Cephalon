@@ -33,6 +33,15 @@ pub(super) fn loopback(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Section {
+    #[default]
+    Chat,
+    Library,
+    Workspace,
+    Advanced,
+}
+
 impl NativeApp {
     pub(super) fn render_fixed_model(
         &mut self,
@@ -173,7 +182,152 @@ impl NativeApp {
             )
     }
 
+    pub(super) fn settings_tabs(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let mut tabs = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .pb_1()
+            .flex_none();
+        for (section, label) in [
+            (Section::Chat, "Model"),
+            (Section::Library, "Index"),
+            (Section::Workspace, "Workspace"),
+            (Section::Advanced, "Advanced"),
+        ] {
+            let selected = self.settings_section == section;
+            tabs = tabs.child(
+                Button::new(format!("settings-{}", label.to_lowercase()))
+                    .label(label)
+                    .compact()
+                    .aria_selected(selected)
+                    .with_variant(if selected {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.settings_section = section;
+                        app.details_scroll.set_offset(Default::default());
+                        cx.notify();
+                    })),
+            );
+        }
+        tabs
+    }
+
     pub(super) fn render_settings(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let content = div().flex().flex_col().gap_3();
+        match self.settings_section {
+            Section::Chat => content.child(self.render_chat_settings(cx))
+                .child(detail_line("HTTP API", self.api.base_url(), faint())),
+            Section::Workspace => content
+            .child(
+                div()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Appearance"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        Button::new("theme-black").aria_selected(!theme::graphite())
+                            .label("Black")
+                            .with_variant(if !theme::graphite() {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.set_theme(false, cx))),
+                    )
+                    .child(
+                        Button::new("theme-graphite").aria_selected(theme::graphite())
+                            .label("Graphite")
+                            .with_variant(if theme::graphite() {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.set_theme(true, cx))),
+                    ),
+            )
+            .child(div().flex().items_center().flex_wrap().gap_2()
+                .child(Button::new("smaller-type").secondary().label("A−").accessibility_label("Decrease text size").tooltip("Ctrl + minus")
+                    .on_click(cx.listener(|app,_,_,cx|app.update_text_size(-1.,cx))))
+                .child(Button::new("reset-type").ghost().label(format!("{} px",self.reading_size)).tooltip("Reset · Ctrl + 0")
+                    .on_click(cx.listener(|app,_,_,cx|app.update_text_size(0.,cx))))
+                .child(Button::new("larger-type").secondary().label("A+").accessibility_label("Increase text size").tooltip("Ctrl + plus")
+                    .on_click(cx.listener(|app,_,_,cx|app.update_text_size(1.,cx)))))
+            .child(div().text_color(muted()).text_size(px(12.)).child("Ctrl + P  All tools   ·   Ctrl + 1–5  Main panels\nCtrl + K  Search   ·   Ctrl + L  Composer\nCtrl + N  New chat   ·   Ctrl + .  Stop\nCtrl + S  Save report   ·   Esc  Close\nAlt + ← / →  Browse evidence or reviews"))
+            .child(self.storage_summary(cx)),
+            Section::Library => content
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(muted())
+                    .child("Retrieval models"),
+            )
+            .child(div().text_size(px(12.)).text_color(muted()).child(
+                "Install models explicitly using the guide in docs/rag/operations.md. Restart after setup, then reindex stale documents."))
+            .child(Button::new("refresh-runtimes").label("Check live status").secondary()
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_health(cx))))
+            .child(self.render_fixed_model("embedder", "Embedder", cx))
+            .child(self.render_fixed_model("reranker", "Reranker", cx))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        Button::new("reindex-stale")
+                            .label("Reindex stale")
+                            .secondary()
+                            .on_click(cx.listener(|this, _, _, cx| this.run_reindex(true, cx))),
+                    )
+                    .child(
+                        Button::new("reindex-all")
+                            .label("Reindex all")
+                            .secondary()
+                            .on_click(cx.listener(|this, _, _, cx| this.run_reindex(false, cx))),
+                    ),
+            )
+            .child(self.data.capabilities().summary())
+            .child(if let Some(progress) = &self.data.reindex_progress {
+                let total = progress.total.max(1);
+                let run = progress
+                    .run_id
+                    .as_deref()
+                    .map(|id| format!(" · run {id}"))
+                    .unwrap_or_default();
+                div()
+                    .text_size(px(11.))
+                    .text_color(if progress.reindex_required {
+                        yellow()
+                    } else {
+                        muted()
+                    })
+                    .child(format!(
+                        "Reindex: {} · {}/{} processed · {} succeeded · {} failed · {} stale{}",
+                        progress.status,
+                        progress.processed,
+                        total,
+                        progress.succeeded,
+                        progress.failed,
+                        progress.stale_document_count,
+                        run
+                    ))
+            } else {
+                div()
+                    .text_size(px(11.))
+                    .text_color(faint())
+                    .child("Reindex progress unavailable")
+            }),
+            Section::Advanced => self.advanced_settings(cx),
+        }
+    }
+
+    fn advanced_settings(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let settings = self.data.settings.clone().unwrap_or_default();
         let toggles = [
             (
@@ -234,61 +388,6 @@ impl NativeApp {
             .flex()
             .flex_col()
             .gap_2()
-            .flex_1()
-            .child(self.render_chat_settings(cx))
-            .child(detail_line("HTTP API", self.api.base_url(), faint()))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(muted())
-                    .child("Appearance"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        Button::new("theme-black")
-                            .label("Black")
-                            .with_variant(if !theme::graphite() {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.set_theme(false, cx))),
-                    )
-                    .child(
-                        Button::new("theme-graphite")
-                            .label("Graphite")
-                            .with_variant(if theme::graphite() {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.set_theme(true, cx))),
-                    ),
-            )
-            .child(div().flex().items_center().flex_wrap().gap_2()
-                .child(Button::new("smaller-type").secondary().label("A−").accessibility_label("Decrease text size").tooltip("Ctrl + minus")
-                    .on_click(cx.listener(|app,_,_,cx|app.update_text_size(-1.,cx))))
-                .child(Button::new("reset-type").ghost().label(format!("{} px",self.reading_size)).tooltip("Reset · Ctrl + 0")
-                    .on_click(cx.listener(|app,_,_,cx|app.update_text_size(0.,cx))))
-                .child(Button::new("larger-type").secondary().label("A+").accessibility_label("Increase text size").tooltip("Ctrl + plus")
-                    .on_click(cx.listener(|app,_,_,cx|app.update_text_size(1.,cx)))))
-            .child(div().text_color(muted()).text_size(px(12.)).child("Ctrl + K  Search   ·   Ctrl + L  Composer\nCtrl + N  New chat   ·   Ctrl + .  Stop\nAlt + ← / →  Browse evidence   ·   Esc  Close"))
-            .child(self.storage_summary(cx))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(muted())
-                    .child("Retrieval models"),
-            )
-            .child(div().text_size(px(12.)).text_color(muted()).child(
-                "Install models explicitly using the guide in docs/rag/operations.md. Restart after setup, then reindex stale documents."))
-            .child(Button::new("refresh-runtimes").label("Check live status").secondary()
-                .on_click(cx.listener(|this, _, _, cx| this.refresh_health(cx))))
-            .child(self.render_fixed_model("embedder", "Embedder", cx))
-            .child(self.render_fixed_model("reranker", "Reranker", cx))
             .child(
                 div()
                     .text_size(px(12.))
@@ -387,53 +486,5 @@ impl NativeApp {
                     .primary()
                     .on_click(cx.listener(|this, _, _, cx| this.save_rag_settings(cx))),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        Button::new("reindex-stale")
-                            .label("Reindex stale")
-                            .secondary()
-                            .on_click(cx.listener(|this, _, _, cx| this.run_reindex(true, cx))),
-                    )
-                    .child(
-                        Button::new("reindex-all")
-                            .label("Reindex all")
-                            .secondary()
-                            .on_click(cx.listener(|this, _, _, cx| this.run_reindex(false, cx))),
-                    ),
-            )
-            .child(self.data.capabilities().summary())
-            .child(if let Some(progress) = &self.data.reindex_progress {
-                let total = progress.total.max(1);
-                let run = progress
-                    .run_id
-                    .as_deref()
-                    .map(|id| format!(" · run {id}"))
-                    .unwrap_or_default();
-                div()
-                    .text_size(px(11.))
-                    .text_color(if progress.reindex_required {
-                        yellow()
-                    } else {
-                        muted()
-                    })
-                    .child(format!(
-                        "Reindex: {} · {}/{} processed · {} succeeded · {} failed · {} stale{}",
-                        progress.status,
-                        progress.processed,
-                        total,
-                        progress.succeeded,
-                        progress.failed,
-                        progress.stale_document_count,
-                        run
-                    ))
-            } else {
-                div()
-                    .text_size(px(11.))
-                    .text_color(faint())
-                    .child("Reindex progress unavailable")
-            })
     }
 }

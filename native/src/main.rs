@@ -1,6 +1,7 @@
 mod api;
 mod backend;
 mod ui;
+mod workbench_assets;
 
 use backend::BackendService;
 use gpui_kit::component::Root;
@@ -11,7 +12,7 @@ use ui::NativeApp;
 
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(workbench_assets::WorkbenchAssets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             ui::init_theme(cx);

@@ -44,8 +44,11 @@ mod kit_input_tests;
 mod layout;
 mod library;
 mod markdown;
+mod navigation;
 mod outputs;
 mod readiness;
+#[cfg(all(test, target_os = "windows"))]
+mod visual_regression;
 use readiness::{workspace_ready, RuntimeState};
 mod session;
 mod settings;
@@ -127,6 +130,7 @@ enum InputTarget {
     EvalQuestion,
     EvalDocument,
     RenameChat,
+    ChatFilter,
     RenameDocument,
     Tag,
     RagTopK,
@@ -172,6 +176,7 @@ impl InputEntities {
             (InputTarget::ContextTokens, "Context tokens"),
             (InputTarget::EvalQuestion, "Evaluation question"),
             (InputTarget::EvalDocument, "Expected document id"),
+            (InputTarget::ChatFilter, "Filter chat titles…"),
             (InputTarget::RenameChat, "Chat title"),
             (InputTarget::RenameDocument, "Document name"),
             (InputTarget::Tag, "Add a tag"),
@@ -392,6 +397,7 @@ pub struct NativeApp {
     history: history::History,
     rows: library::LibraryRows,
     panel: Panel,
+    settings_section: settings::Section,
     layout: LayoutMode,
     reading_size: f32,
     left_open: bool,
@@ -419,7 +425,9 @@ pub struct NativeApp {
     pending_turn: Option<session::PendingTurn>,
     recover_draft: Option<String>,
     inputs: InputEntities,
+    report_state: report::ReportState,
     _search_subscription: Subscription,
+    _filter_subscription: Subscription,
     documents_refresh_generation: u64,
     conversations_refresh_generation: u64,
     settings_refresh_generation: u64,
@@ -458,6 +466,7 @@ impl NativeApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut app = Self::workspace(api, backend, stop, window, cx);
+        app.enable_report_recovery(window, cx);
         app.start_boot(cx);
         app.start_event_stream(cx);
         app
@@ -472,6 +481,7 @@ impl NativeApp {
     ) -> Self {
         let window_handle = window.window_handle();
         let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let inputs = InputEntities::new(window, cx);
         let search_subscription = cx.subscribe_in(
             &inputs.get(InputTarget::Search),
@@ -480,6 +490,14 @@ impl NativeApp {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.search_text(cx);
                 }
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let filter_subscription = cx.subscribe(
+            &inputs.get(InputTarget::ChatFilter),
+            |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
@@ -501,6 +519,7 @@ impl NativeApp {
             history: history::History::default(),
             rows: library::LibraryRows::default(),
             panel: Panel::History,
+            settings_section: settings::Section::default(),
             layout,
             reading_size: 15.,
             left_open: layout == LayoutMode::Wide,
@@ -527,8 +546,10 @@ impl NativeApp {
             details_scroll: ScrollHandle::new(),
             pending_turn: None,
             recover_draft: None,
+            report_state: report::ReportState::new(&inputs.report, window, cx),
             inputs,
             _search_subscription: search_subscription,
+            _filter_subscription: filter_subscription,
             documents_refresh_generation: 0,
             conversations_refresh_generation: 0,
             settings_refresh_generation: 0,
@@ -810,6 +831,7 @@ impl NativeApp {
                 .await;
                 let _ = this.update(&mut *cx, |this, cx| {
                     if generation == this.conversations_refresh_generation {
+                        this.history.list_failed = result.is_err();
                         match result {
                             Ok(conversations) => this.data.conversations = conversations,
                             Err(err) => this.notify(err.to_string(), red(), cx),
@@ -1015,6 +1037,9 @@ impl NativeApp {
         self.data.documents = snapshot.documents;
         self.invalidate_document_views();
         self.refresh_jobs(cx);
+        if self.panel == Panel::History && snapshot.conversations.is_empty() {
+            self.right_open = false;
+        }
         self.data.conversations = snapshot.conversations;
         self.data.settings = snapshot.settings;
         if let Some(settings) = self.data.settings.clone() {
@@ -1059,6 +1084,9 @@ impl NativeApp {
         };
         self.conversation_request_generation = self.conversation_request_generation.wrapping_add(1);
         let request_generation = self.conversation_request_generation;
+        self.history.loading = self.messages.is_empty();
+        self.history.load_failed = false;
+        cx.notify();
         let expected_id = id.clone();
         let api = self.api.clone();
         cx.spawn(
@@ -1071,6 +1099,8 @@ impl NativeApp {
                         expected_id.as_str(),
                         this.selected_conversation.as_deref(),
                     ) {
+                        this.history.loading = false;
+                        this.history.load_failed = result.is_err();
                         if let Ok(conversation) = result {
                             // Retain older pages when a new answer has just been saved.
                             let mut conversation = conversation;
@@ -1172,7 +1202,11 @@ impl NativeApp {
         } else {
             NotificationType::Info
         };
-        let note = Notification::new().message(message.into()).with_type(kind);
+        // Leave the page controls reachable while a copy confirmation is visible.
+        let mut note = Notification::new().message(message.into()).with_type(kind);
+        if self.right_open && self.panel == Panel::Sources {
+            note = note.placement(gpui_kit::Anchor::BottomLeft);
+        }
         let window_handle = self.window_handle;
         cx.defer(move |cx| {
             let _ = cx.update_window(window_handle, |_, window, cx| {
@@ -1190,7 +1224,7 @@ impl NativeApp {
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
+        if window.has_active_dialog(cx) || self.review_shortcut(event, cx) {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -1214,6 +1248,7 @@ impl NativeApp {
         }
         if modifiers.control && !modifiers.alt {
             match key {
+                _ if self.panel_shortcut(key, window, cx) => {}
                 "k" => {
                     self.left_open = true;
                     if self.layout != LayoutMode::Wide {
@@ -1226,16 +1261,25 @@ impl NativeApp {
                         .focus(window, cx);
                     cx.notify();
                 }
+                "s" if self.right_open && self.panel == Panel::Report => self.save_report(cx),
                 "n" => self.new_conversation(cx),
                 "+" | "=" => self.update_text_size(1., cx),
                 "-" => self.update_text_size(-1., cx),
                 "0" => self.update_text_size(0., cx),
-                "l" => self
-                    .inputs
-                    .composer
-                    .read(cx)
-                    .focus_handle(cx)
-                    .focus(window, cx),
+                "l" => {
+                    if self.layout != LayoutMode::Wide {
+                        self.left_open = false;
+                    }
+                    if self.review_expanded() || self.layout == LayoutMode::Narrow {
+                        self.right_open = false;
+                    }
+                    self.inputs
+                        .composer
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                    cx.notify();
+                }
                 "." if self.is_typing => self.stop_query(cx),
                 _ => return,
             }
@@ -1351,6 +1395,7 @@ impl NativeApp {
         }
         match panel {
             Panel::Settings => {
+                self.settings_section = settings::Section::Chat;
                 self.refresh_retrieval_status(cx);
                 self.refresh_reindex_progress(cx);
             }

@@ -116,13 +116,14 @@ fn render_export(answer: &ChatMessage, format: Format) -> String {
     out
 }
 
-fn save_new(path: &Path, content: &str) -> std::io::Result<()> {
+pub(super) fn save_new(path: &Path, content: &str) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)?;
     file.write_all(content.as_bytes())?;
-    file.flush()
+    file.flush()?;
+    file.sync_all()
 }
 
 impl NativeApp {

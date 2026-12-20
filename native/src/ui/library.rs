@@ -98,14 +98,10 @@ impl NativeApp {
                 .gap_1()
                 .px_1()
                 .items_center()
-                .rounded_lg()
-                .bg(if focused || selected {
-                    panel_3()
-                } else {
-                    panel_2()
-                })
-                .border_1()
-                .border_color(if focused { orange() } else { line() })
+                .rounded_md()
+                .when(focused || selected, |row| row.bg(panel_3()))
+                .when(focused, |row| row.border_l_2().border_color(orange()))
+                .hover(|style| style.bg(panel_2()))
                 .child(
                     Button::new(format!("select-{scope_id}"))
                         .icon(if selected {
@@ -141,7 +137,9 @@ impl NativeApp {
                                 .compact()
                                 .ghost()
                                 .accessibility_label(format!("Inspect {} · {status}", doc.name))
-                                .label(clamp_text(&doc.name, 24))
+                                .w_full()
+                                .justify_start()
+                                .child(div().flex_1().min_w_0().truncate().child(doc.name.clone()))
                                 .tooltip(format!("{}\n{}\n{status}", doc.name, doc.path))
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     app.select_document(id.clone(), cx)
@@ -217,7 +215,7 @@ impl NativeApp {
         }
         let list = if count == 0 {
             let message = if self.data.documents.is_empty() {
-                "Drop files here, or import a document or folder."
+                "Imported papers will appear here."
             } else if self.status_filter == "notes" && !has_query {
                 "No files have extraction notes. Select All to see the library."
             } else {
@@ -258,7 +256,12 @@ impl NativeApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(16.)).child(format!("Library · {count}")))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(format!("Library · {count}")),
+                    )
                     .child(
                         Button::new("close-library")
                             .icon(IconName::X)
@@ -311,7 +314,7 @@ impl NativeApp {
                                 .label("Review")
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.set_scope(Scope::Selected, cx);
-                                    app.choose_panel(Panel::Reviews, cx);
+                                    app.open_review_selection(cx);
                                 })),
                         )
                         .child(
@@ -382,56 +385,6 @@ impl NativeApp {
                             ),
                     ),
             )
-    }
-
-    pub(super) fn render_nav(&self, compact: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let mut nav = div()
-            .w(px(if compact { 54. } else { 68. }))
-            .h_full()
-            .flex_none()
-            .py_2()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_1()
-            .bg(panel_2())
-            .border_r_1()
-            .border_color(line());
-        for (panel, icon, label) in [
-            (Panel::History, IconName::MessagesSquare, "Chats"),
-            (Panel::Document, IconName::FileText, "Document"),
-            (Panel::Imports, IconName::Import, "Imports"),
-            (Panel::Reviews, IconName::BookMarked, "Reviews"),
-            (Panel::Report, IconName::NotebookPen, "Report"),
-            (Panel::Sources, IconName::BookOpen, "Sources"),
-            (Panel::Support, IconName::ShieldCheck, "Support"),
-            (Panel::Trace, IconName::Layers, "Trace"),
-            (Panel::Health, IconName::Activity, "Health"),
-            (Panel::Evaluation, IconName::ChartColumn, "Eval"),
-            (Panel::Settings, IconName::Settings, "Settings"),
-        ] {
-            if panel == Panel::Trace {
-                nav = nav.child(div().my_1().h(px(1.)).w(px(30.)).bg(line()));
-            }
-            if panel == Panel::Settings {
-                nav = nav.child(div().flex_1());
-            }
-            let active = self.right_open && self.panel == panel;
-            nav = nav.child(
-                Button::new(format!("nav-{}", label.to_ascii_lowercase()))
-                    .icon(icon)
-                    .tooltip(panel.title())
-                    .accessibility_label(panel.title())
-                    .aria_selected(active)
-                    .with_variant(if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .on_click(cx.listener(move |app, _, _, cx| app.choose_panel(panel, cx))),
-            );
-        }
-        nav
     }
 }
 

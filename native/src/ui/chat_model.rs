@@ -513,11 +513,13 @@ impl NativeApp {
                     .active_context_tokens
                     .map(|n| format!(" · {n} context tokens"))
                     .unwrap_or_default();
-                card = card.child(
-                    div()
-                        .text_color(green())
-                        .child(format!("Connected{context}")),
-                );
+                if !self.managed_chat() || !context.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_color(green())
+                            .child(format!("Connected{context}")),
+                    );
+                }
             } else {
                 card = card.child(
                     Button::new("load-model")

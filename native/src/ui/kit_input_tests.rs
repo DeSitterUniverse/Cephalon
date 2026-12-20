@@ -1,3 +1,5 @@
+mod workflows;
+
 use super::{bind_form_keys, traverse_form_focus, FocusNext, FocusPrevious, Submit};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{theme::Theme, Root};
@@ -5,7 +7,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{div, AppContext, Context, Entity, Focusable, TestAppContext, Window, WindowHandle};
 
-fn workspace(
+pub(super) fn workspace(
     cx: &mut TestAppContext,
     width: f32,
     height: f32,
@@ -356,7 +358,7 @@ fn cloud_key_is_masked_and_scoped_to_the_confirmation(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-fn loopback_request(
+pub(super) fn loopback_request(
     cx: &mut TestAppContext,
     server: &std::net::TcpListener,
 ) -> (std::net::TcpStream, String, Vec<u8>) {
@@ -999,7 +1001,63 @@ fn narrow_viewport_keeps_drawers_reachable_and_shortcuts_work(cx: &mut TestAppCo
     .unwrap();
 }
 
-fn wait_for_button(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+#[gpui_kit::test]
+fn tool_search_respects_modal_focus_and_uses_the_filtered_destination(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt;
+    let (handle, app) = workspace(cx, 760., 540.);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-p", cx);
+        assert!(window.has_active_dialog(cx));
+        window.input("report", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    // Command dispatch is deferred until the search field releases its update lease.
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(app.read(cx).panel, super::Panel::Report);
+        window.press("ctrl-l", cx);
+        assert!(!app.read(cx).right_open);
+        window.input("My draft", cx);
+        window.click("nav-tools", cx);
+        window.input("diagnostics", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(
+            app.read(cx).input_text(super::InputTarget::Composer, cx),
+            "My draft"
+        );
+        window.press("ctrl-3", cx);
+        assert_eq!(app.read(cx).panel, super::Panel::Support);
+        assert!(app.read(cx).right_open);
+    })
+    .unwrap();
+}
+
+pub(super) fn wait_for_button(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1018,7 +1076,7 @@ fn wait_for_button(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'st
     }
 }
 
-fn send_page_png(mut stream: std::net::TcpStream, highlighted: bool) {
+pub(super) fn send_page_png(mut stream: std::net::TcpStream, highlighted: bool) {
     use std::io::{Cursor, Write};
     let mut encoded = Cursor::new(Vec::new());
     image::RgbaImage::from_pixel(60, 90, image::Rgba([250, 245, 220, 255]))
@@ -1030,7 +1088,7 @@ fn send_page_png(mut stream: std::net::TcpStream, highlighted: bool) {
     } else {
         ""
     };
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nX-Region-Highlighted: {highlighted}\r\n{bounds}Content-Length: {}\r\nConnection: close\r\n\r\n",png.len()).unwrap();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nX-Page-Count: 10\r\nX-Region-Highlighted: {highlighted}\r\n{bounds}Content-Length: {}\r\nConnection: close\r\n\r\n",png.len()).unwrap();
     stream.write_all(png).unwrap();
 }
 
@@ -1298,7 +1356,7 @@ fn research_inspection_tracks_the_claim_and_saved_pdf_version(cx: &mut TestAppCo
     .unwrap();
 }
 
-fn vision_workspace(
+pub(super) fn vision_workspace(
     cx: &mut TestAppContext,
     configure: impl FnOnce(&mut super::SourceChunk),
 ) -> (
@@ -1697,11 +1755,21 @@ fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
             .label()
             .unwrap()
             .contains("numbers, signs, exponents and units"));
-        assert_eq!(window.find("page-zoom-out").disabled(), Some(true));
-        window.click("page-zoom-in", cx);
         assert!(!window.find("page-zoom-out").disabled().unwrap_or_default());
+        assert_eq!(
+            window.find("page-zoom-level").label(),
+            Some("100% of available width")
+        );
+        window.click("page-zoom-in", cx);
+        assert_eq!(
+            window.find("page-zoom-level").label(),
+            Some("125% of available width")
+        );
         window.press("ctrl-0", cx);
-        assert_eq!(window.find("page-zoom-out").disabled(), Some(true));
+        assert_eq!(
+            window.find("page-zoom-level").label(),
+            Some("100% of available width")
+        );
         window.press("escape", cx);
         assert!(window.try_find("expand-page").is_some());
         assert_eq!(
@@ -1874,7 +1942,12 @@ fn sibling_passages_choose_their_own_page_and_exact_clipboard_text(cx: &mut Test
         window.click("expand-page", cx);
         window.click("page-jump", cx);
         window.click("page-zoom-in", cx);
+        assert_eq!(
+            window.find("page-zoom-level").label(),
+            Some("125% of available width")
+        );
         window.press("alt-down", cx);
+        assert!(window.try_find("cancel-page").is_some());
     })
     .unwrap();
     let (stream, _, body) = loopback_request(cx, &server);

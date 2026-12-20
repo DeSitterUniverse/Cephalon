@@ -171,7 +171,7 @@ impl SourceChunk {
     }
 }
 
-fn citation_index(sources: &[SourceChunk], marker: &str) -> Option<usize> {
+pub(super) fn citation_index(sources: &[SourceChunk], marker: &str) -> Option<usize> {
     let marker = marker.strip_prefix("src:").unwrap_or(marker);
     sources
         .iter()
@@ -249,7 +249,7 @@ impl NativeApp {
                 marker,
                 support_offset,
             });
-            self.request_page_preview(None, cx);
+            self.request_page_preview(cx);
         }
     }
 
@@ -276,16 +276,23 @@ impl NativeApp {
     }
 
     pub(super) fn cycle_evidence(&mut self, delta: isize, cx: &mut Context<Self>) {
-        self.clear_page_preview(cx);
         if let Some(answer) = self.selected_answer().filter(|a| !a.sources.is_empty()) {
             let count = answer.sources.len();
             let index = self.evidence.current_index(answer).unwrap_or_default();
             let next = (index as isize + delta).rem_euclid(count as isize) as usize;
+            if next == index && self.evidence.current_index(answer).is_some() {
+                return;
+            }
             let marker = answer.sources[next].label();
             self.evidence.answer_id = answer.id.clone();
             self.evidence.marker = Some(marker);
             self.evidence.passage = None;
             self.evidence.diagnostics = false;
+            if self.page_reader_open() {
+                self.refresh_passage_preview(cx);
+            } else {
+                self.clear_page_preview(cx);
+            }
             self.details_scroll
                 .set_offset(gpui_kit::point(px(0.), px(0.)));
             cx.notify();
@@ -300,6 +307,43 @@ impl NativeApp {
             self.chat_scroll.scroll_to(offset);
         }
         cx.notify();
+    }
+
+    fn source_navigation(
+        &self,
+        current: usize,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                Button::new("previous-source")
+                    .icon(gpui_kit::assets::IconName::ChevronLeft)
+                    .accessibility_label("Previous source")
+                    .tooltip("Previous source · Alt + Left")
+                    .secondary()
+                    .compact()
+                    .disabled(count == 1)
+                    .on_click(cx.listener(|app, _, _, cx| app.cycle_evidence(-1, cx))),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .child(format!("Source {} of {count}", current + 1)),
+            )
+            .child(
+                Button::new("next-source")
+                    .icon(gpui_kit::assets::IconName::ChevronRight)
+                    .accessibility_label("Next source")
+                    .tooltip("Next source · Alt + Right")
+                    .secondary()
+                    .compact()
+                    .disabled(count == 1)
+                    .on_click(cx.listener(|app, _, _, cx| app.cycle_evidence(1, cx))),
+            )
     }
 
     pub(super) fn render_sources(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -360,33 +404,7 @@ impl NativeApp {
                     )
                 })
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Button::new("previous-source")
-                            .icon(gpui_kit::assets::IconName::ChevronLeft)
-                            .accessibility_label("Previous source")
-                            .tooltip("Previous source · Alt + Left")
-                            .secondary()
-                            .compact()
-                            .disabled(count == 1)
-                            .on_click(cx.listener(|app, _, _, cx| app.cycle_evidence(-1, cx))),
-                    )
-                    .child(format!("{} of {count}", current + 1))
-                    .child(
-                        Button::new("next-source")
-                            .icon(gpui_kit::assets::IconName::ChevronRight)
-                            .accessibility_label("Next source")
-                            .tooltip("Next source · Alt + Right")
-                            .secondary()
-                            .compact()
-                            .disabled(count == 1)
-                            .on_click(cx.listener(|app, _, _, cx| app.cycle_evidence(1, cx))),
-                    ),
-            )
+            .child(self.source_navigation(current, count, cx))
             .when(passages.items.len() > 1, |list| {
                 list.child(self.passage_navigation(&passages, cx))
             })
@@ -468,6 +486,20 @@ impl NativeApp {
         self.source_card(source, key, &source.passages(None), false, cx)
     }
 
+    fn saved_excerpt(&self, id: impl Into<SharedString>, quote: String) -> impl IntoElement {
+        div()
+            .id(id.into())
+            .bg(panel_3())
+            .border_l_2()
+            .border_color(orange())
+            .p_3()
+            .text_size(px(self.reading_size))
+            .line_height(px(self.reading_size * 1.5))
+            .text_color(text())
+            .whitespace_normal()
+            .child(quote)
+    }
+
     fn source_card(
         &self,
         source: &SourceChunk,
@@ -533,18 +565,7 @@ impl NativeApp {
             .when_some(ocr.as_ref().filter(|_| !selected), |card, notice| {
                 card.child(ocr_warning(format!("{key}-ocr"), notice.clone()))
             })
-            .child(
-                div()
-                    .id(SharedString::from(format!("{key}-excerpt")))
-                    .bg(panel_3())
-                    .border_l_2()
-                    .border_color(orange())
-                    .p_3()
-                    .text_size(px(14.))
-                    .text_color(text())
-                    .whitespace_normal()
-                    .child(text_to_copy.clone()),
-            );
+            .child(self.saved_excerpt(format!("{key}-excerpt"), text_to_copy.clone()));
         if let Some(bounds) = item.region.filter(|_| show_location) {
             card = card.child(div().text_size(px(12.)).text_color(muted()).child(format!(
                 "Page region · ({:.1}, {:.1}) to ({:.1}, {:.1})",

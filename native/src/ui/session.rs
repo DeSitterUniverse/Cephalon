@@ -26,6 +26,10 @@ impl PendingTurn {
         }
     }
 
+    pub(super) fn take_draft(&mut self) -> Option<String> {
+        self.draft.take()
+    }
+
     fn for_answer(messages: &[ChatMessage], answer_id: &str) -> Option<Self> {
         let answer = messages.iter().position(|message| {
             message.id.as_deref() == Some(answer_id)

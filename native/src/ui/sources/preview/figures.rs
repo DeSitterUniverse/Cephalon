@@ -52,13 +52,25 @@ impl SourceChunk {
         target: &PreviewTarget,
     ) -> Option<PagePreviewRequest> {
         let mut request = self.page_request(document, passage)?;
-        if let PreviewTarget::Figure(id) = target {
-            let figure = self
-                .related_figures(passage)
-                .into_iter()
-                .find(|f| f.asset_id == id)?;
-            request.page_number = figure.page_number;
-            request.bounding_box = Some(figure.bounding_box);
+        match target {
+            PreviewTarget::Passage => {}
+            PreviewTarget::Page(number) => {
+                if !(1..=crate::api::MAX_PDF_PAGES).contains(number)
+                    || *number == request.page_number
+                {
+                    return None;
+                }
+                request.page_number = *number;
+                request.bounding_box = None;
+            }
+            PreviewTarget::Figure(id) => {
+                let figure = self
+                    .related_figures(passage)
+                    .into_iter()
+                    .find(|f| f.asset_id == id)?;
+                request.page_number = figure.page_number;
+                request.bounding_box = Some(figure.bounding_box);
+            }
         }
         Some(request)
     }
@@ -104,7 +116,7 @@ impl NativeApp {
                             .accessibility_label(format!("{label} · {caption}"))
                             .tooltip("Switch between the cited text and its related figure on this device")
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.request_preview(next.clone(), None, cx)
+                                app.request_preview(next.clone(), cx)
                             })),
                     )),
             );
@@ -166,6 +178,28 @@ mod tests {
         document.active_generation = Some("later".into());
         assert!(source
             .preview_request(&document, passage, &target)
+            .is_none());
+    }
+
+    #[test]
+    fn browsing_a_figure_page_never_inherits_its_crop() {
+        let (mut document, source) = linked_figure();
+        let passage = source.passages(None).selected();
+        let request = source
+            .preview_request(&document, passage, &PreviewTarget::Page(2))
+            .unwrap();
+        assert_eq!(request.page_number, 2);
+        assert_eq!(request.bounding_box, None);
+        assert_eq!(request.document_version, "v");
+        assert_eq!(request.index_generation.as_deref(), Some("g"));
+        for invalid in [-1, 0, 1, crate::api::MAX_PDF_PAGES + 1] {
+            assert!(source
+                .preview_request(&document, passage, &PreviewTarget::Page(invalid))
+                .is_none());
+        }
+        document.active_generation = Some("new".into());
+        assert!(source
+            .preview_request(&document, passage, &PreviewTarget::Page(2))
             .is_none());
     }
 

@@ -13,7 +13,7 @@ impl NativeApp {
             Panel::Imports => self.render_imports(cx),
             Panel::Search => self.render_search(cx),
             Panel::Export => self.render_export_panel(cx),
-            Panel::Reviews => self.render_reviews(cx),
+            Panel::Reviews => self.render_reviews(width, cx),
             Panel::Report => self.render_report(cx),
             Panel::Document => self.render_document(cx),
             Panel::Sources => self.render_sources(cx),
@@ -41,7 +41,8 @@ impl NativeApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(15.))
+                            .text_size(px(16.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(text())
                             .child(self.panel.title()),
                     )
@@ -58,15 +59,21 @@ impl NativeApp {
                             })),
                     ),
             )
-            .child(
+            .when(self.panel == Panel::Settings, |panel| {
+                panel.child(self.settings_tabs(cx))
+            })
+            .child(if self.panel == Panel::History {
+                content.into_any_element()
+            } else {
                 div()
                     .id("right-panel-scroll")
                     .track_scroll(&self.details_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(content),
-            )
+                    .child(content)
+                    .into_any_element()
+            })
     }
 
     pub(super) fn render_boot(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -158,7 +165,7 @@ impl NativeApp {
             } else {
                 0.
             };
-            let navigation = if compact { 54. } else { 68. };
+            let navigation = navigation::rail_width(compact);
             let available = f32::from(viewport_width) - library - navigation;
             (available * 0.44).min(available - 540.).min(720.)
         } else if viewport_width < px(1200.) {
@@ -178,22 +185,33 @@ impl NativeApp {
         if self.left_open && mode == LayoutMode::Wide {
             body = body.child(self.render_library(library_width, cx));
         }
-        body = body.child(self.render_chat(cx));
-        if self.right_open && !narrow {
-            body = body.child(self.render_right_panel(right_width, cx));
+        let comparison = self.review_expanded();
+        if comparison {
+            let library = if self.left_open && mode == LayoutMode::Wide {
+                library_width
+            } else {
+                0.
+            };
+            let width = f32::from(viewport_width) - library - navigation::rail_width(compact);
+            body = body.child(self.render_right_panel(width, cx));
+        } else {
+            body = body.child(self.render_chat(cx));
+            if self.right_open && !narrow {
+                body = body.child(self.render_right_panel(right_width, cx));
+            }
         }
         if self.left_open && mode != LayoutMode::Wide {
             body = body.child(
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(if compact { 54. } else { 68. }))
+                    .left(px(navigation::rail_width(compact)))
                     .h_full()
                     .shadow_lg()
                     .occlude()
                     .child(self.render_library(library_width, cx)),
             );
-        } else if self.right_open && narrow {
+        } else if self.right_open && narrow && !comparison {
             body = body.child(
                 div()
                     .absolute()
@@ -235,7 +253,7 @@ impl NativeApp {
         };
         let topbar = div()
             .w_full()
-            .h(px(56.))
+            .h(px(50.))
             .flex_none()
             .px_3()
             .flex()
@@ -261,7 +279,7 @@ impl NativeApp {
                     .icon(gpui_kit::assets::IconName::PanelLeft)
                     .aria_expanded(self.left_open)
                     .accessibility_label(library_label)
-                    .tooltip(format!("{library_label} · Ctrl + K"))
+                    .tooltip(format!("{library_label} · Ctrl + K to search"))
                     .ghost()
                     .when(!compact, |button| button.label("Library"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -288,19 +306,22 @@ impl NativeApp {
                     .justify_end()
                     .items_center()
                     .gap_2()
-                    .when(!compact, |status| {
-                        status.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(self.event_status.color())
-                                .child(match self.event_status {
-                                    EventStatus::Connected => "Live",
-                                    EventStatus::Reconnecting => "Reconnecting",
-                                    EventStatus::Offline => "Disconnected",
-                                    EventStatus::Connecting => "Connecting",
-                                }),
-                        )
-                    })
+                    .when(
+                        !compact && self.event_status != EventStatus::Connected,
+                        |status| {
+                            status.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(self.event_status.color())
+                                    .child(match self.event_status {
+                                        EventStatus::Connected => "Live",
+                                        EventStatus::Reconnecting => "Reconnecting",
+                                        EventStatus::Offline => "Disconnected",
+                                        EventStatus::Connecting => "Connecting",
+                                    }),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -346,7 +367,7 @@ impl NativeApp {
             .flex_col()
             .bg(bg())
             .text_color(text())
-            .text_size(px(self.reading_size))
+            .text_size(px(15.))
             .child(topbar)
             .child(body)
     }

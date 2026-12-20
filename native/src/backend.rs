@@ -199,7 +199,7 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
     env::var_os("CEPHALON_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join("cephalon-data"))

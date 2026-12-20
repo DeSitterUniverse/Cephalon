@@ -228,6 +228,11 @@ impl ApiClient {
             return Err(parse_error_response(response));
         }
         let headers = response.headers();
+        let page_count = headers
+            .get("X-Page-Count")
+            .and_then(|header| header.to_str().ok())
+            .and_then(|count| count.parse::<i64>().ok())
+            .filter(|count| (request.page_number..=MAX_PDF_PAGES).contains(count));
         let highlighted = request.bounding_box.is_some()
             && headers
                 .get("X-Region-Highlighted")
@@ -249,6 +254,7 @@ impl ApiClient {
         }
         Ok(PreviewPng {
             bytes: read_page_png(response)?,
+            page_count,
             highlighted,
             region,
         })
@@ -824,7 +830,12 @@ pub struct PagePreviewRequest {
     pub bounding_box: Option<[f64; 4]>,
 }
 
+/// Matches the page limit in the PDF parser and preview worker.
+pub const MAX_PDF_PAGES: i64 = 2000;
+
 pub struct PreviewPng {
+    /// Missing or inconsistent metadata disables page navigation.
+    pub page_count: Option<i64>,
     pub bytes: Vec<u8>,
     pub highlighted: bool,
     /// Rendered pixels, distinct from the PDF points in PagePreviewRequest.

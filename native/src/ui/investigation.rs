@@ -114,8 +114,23 @@ fn source_ids(value: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+impl Reading {
+    fn presentation(&self) -> (&'static str, gpui_kit::Rgba) {
+        match self.status.as_str() {
+            "located" if self.sources.is_empty() => ("Passage unavailable", muted()),
+            "located" => ("Passage found", link()),
+            "partial" => ("Partial match", yellow()),
+            "missing" => ("No passage found", yellow()),
+            "conflicting" => ("Possible conflict", red()),
+            _ => ("Unchecked", muted()),
+        }
+    }
 }
 
 impl Investigation {
@@ -132,7 +147,12 @@ impl Investigation {
                     .as_object()?
                     .iter()
                     .map(|(topic, cell)| Reading {
-                        topic: humanize_key(topic),
+                        topic: match topic.as_str() {
+                            "method" => "Methods".into(),
+                            "result" => "Findings".into(),
+                            "limitation" => "Limitations".into(),
+                            _ => humanize_key(topic),
+                        },
                         status: cell["status"].as_str().unwrap_or("unchecked").into(),
                         sources: source_ids(cell),
                     })
@@ -184,7 +204,30 @@ impl Investigation {
             1 => " · 1 comparison to check".into(),
             n => format!(" · {n} comparisons to check"),
         };
-        format!("{followups} · {gaps}{contrasts}")
+        let studies = match self.studies.len() {
+            1 => "1 study".into(),
+            n => format!("{n} studies"),
+        };
+        format!("{studies} · {gaps}{contrasts} · {followups}")
+    }
+
+    // Study titles survive history pruning even if a passage does not. Use
+    // them only when each marker maps unambiguously to a different study.
+    fn contrast_title(&self, contrast: &Contrast) -> Option<String> {
+        let [left, right] = contrast.sources.as_slice() else {
+            return None;
+        };
+        let identify = |id: &String| {
+            let mut matches = self
+                .studies
+                .iter()
+                .filter(|study| study.cells.iter().any(|cell| cell.sources.contains(id)));
+            let study = matches.next()?;
+            matches.next().is_none().then_some(study.title.as_str())
+        };
+        let left = identify(left)?;
+        let right = identify(right)?;
+        (left != right).then(|| format!("{left} and {right}"))
     }
 
     fn status_label(&self) -> &'static str {
@@ -303,13 +346,19 @@ impl NativeApp {
         context: &str,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
-        let mut links = div().flex().flex_wrap().gap_1();
+        let mut links = div().flex().flex_wrap().items_center().gap_1();
         for (index, id) in ids.iter().enumerate() {
             let Some(source) = answer
                 .sources
                 .iter()
                 .find(|s| s.source_id.as_ref() == Some(id))
             else {
+                links = links.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(muted())
+                        .child(format!("{id} unavailable")),
+                );
                 continue;
             };
             let marker = id.clone();
@@ -319,9 +368,15 @@ impl NativeApp {
                 Button::new(format!("{key}-{index}"))
                     .compact()
                     .secondary()
-                    .label(id.clone())
+                    .label(format!("Read {id}"))
                     .accessibility_label(format!("Read {id} for {context}"))
-                    .tooltip(format!("{} · {}", source.doc_name, source.location()))
+                    .tooltip(
+                        [source.doc_name.clone(), source.location()]
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    )
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.inspect_evidence(marker.clone(), answer_id.clone(), text.clone(), cx)
                     })),
@@ -336,11 +391,22 @@ impl NativeApp {
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::Div> {
         let report = answer.details.research.as_ref()?;
-        let mut panel = div().flex().flex_col().gap_2()
-            .child(div().text_size(px(17.)).child(format!("Research · {}", report.status_label())))
-            .child(div().text_color(muted()).text_size(px(12.)).child(report.overview()))
-            .child(div().text_size(px(12.)).text_color(muted()).child(
-                "Located passages are candidates. Check the claim below and read the original text. Chat history retains cited passages only."));
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(format!("Research · {}", report.status_label())),
+            )
+            .child(div().text_color(muted()).text_size(px(13.)).child(report.overview()))
+            .when(!report.studies.is_empty(), |panel| panel.child(
+                div().text_size(px(12.)).text_color(muted()).child(
+                    "These passages are search matches. Check the original text for support. Chat history keeps cited passages only.",
+                ),
+            ));
         for (i, contrast) in report.contrasts.iter().enumerate() {
             panel = panel.child(
                 div()
@@ -356,6 +422,13 @@ impl NativeApp {
                             .text_color(yellow())
                             .child("Check comparability"),
                     )
+                    .when_some(report.contrast_title(contrast), |card, title| {
+                        card.child(
+                            div()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                    })
                     .child(contrast.reason.clone())
                     .when(!contrast.conditions.is_empty(), |row| {
                         row.child(div().text_color(muted()).child(contrast.conditions.clone()))
@@ -381,16 +454,15 @@ impl NativeApp {
                     div()
                         .text_size(px(14.))
                         .text_color(text())
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(study.title.clone()),
-                );
+                )
+                .when(study.cells.is_empty(), |card| {
+                    card.child(div().text_color(muted()).child("No topics checked."))
+                });
             for (j, cell) in study.cells.iter().enumerate() {
                 let context = format!("{} · {}", study.title, cell.topic);
-                let (color, label) = match cell.status.as_str() {
-                    "located" => (muted(), "Located"),
-                    "missing" => (yellow(), "Missing"),
-                    "conflicting" => (red(), "Conflict"),
-                    _ => (muted(), "Unchecked"),
-                };
+                let (label, color) = cell.presentation();
                 card = card.child(
                     div()
                         .flex()
@@ -399,7 +471,7 @@ impl NativeApp {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(13.))
                                 .text_color(color)
                                 .child(format!("{} · {label}", cell.topic)),
                         )
@@ -451,6 +523,41 @@ mod tests {
         assert_eq!(report.rounds, 1);
         assert_eq!(report.contrasts[0].sources, ["S1", "S2"]);
         assert_eq!(report.studies[0].cells[0].status, "missing");
+    }
+
+    #[test]
+    fn passage_matches_and_missing_topics_are_distinct_from_claim_verdicts() {
+        let mut report = Investigation::read(&json!({
+            "status": "unresolved",
+            "studies": [
+                {"title":"Study A","cells":{"result":{"status":"located","source_ids":["S1"]}}},
+                {"title":"Study B","cells":{
+                    "method":{"status":"missing"},
+                    "result":{"status":"located","source_ids":["S2"]}
+                }}
+            ],
+            "contrasts":[{"source_ids":["S1", "S2"], "reason":"Different counts"}]
+        }))
+        .unwrap();
+        assert_eq!(report.studies[0].cells[0].presentation().0, "Passage found");
+        assert_eq!(
+            report.studies[1].cells[0].presentation().0,
+            "No passage found"
+        );
+        assert!(report
+            .overview()
+            .contains("2 studies · 1 gap · 1 comparison to check"));
+        assert_eq!(
+            report.contrast_title(&report.contrasts[0]).as_deref(),
+            Some("Study A and Study B"),
+        );
+        report.studies[0].cells[0].sources.push("S2".into());
+        assert!(report.contrast_title(&report.contrasts[0]).is_none());
+        report.studies[0].cells[0].sources.clear();
+        assert_eq!(
+            report.studies[0].cells[0].presentation().0,
+            "Passage unavailable"
+        );
     }
 
     #[test]
