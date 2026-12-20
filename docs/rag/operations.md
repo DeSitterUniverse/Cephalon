@@ -33,7 +33,7 @@ The installer checks space on the destination volume, stages a copy there and ve
 
 For a custom model root, set `CEPHALON_MODEL_DIR` for both the installer and the app. Qwen uses the `qwen3.5-4b-q5_k_m` subfolder. The installer also accepts `qwen --model-dir PATH` for staging directly into that dedicated folder. This flag does not change the app's configured model root. The runtime lives under `CEPHALON_DATA_DIR` in `runtimes/llama-b11456-vulkan`.
 
-In **Settings → Chat model → Local Qwen**, choose **Check installation** if shown, then **Start Qwen**. Cephalon verifies the GGUF and starts a dedicated llama.cpp process with a single 8,192-token context, reasoning disabled and an ephemeral API key. The context budget includes evidence, history and the answer. Qwen and EmbeddingGemma share an executable but use separate model files, processes and ports.
+In **Settings → Model → Local Qwen**, choose **Check installation** if shown, then **Start Qwen**. Cephalon verifies the GGUF and starts a dedicated llama.cpp process with a single 8,192-token context, reasoning disabled and an ephemeral API key. The context budget includes evidence, history and the answer. Qwen and EmbeddingGemma share an executable but use separate model files, processes and ports.
 
 If port 8080 is occupied, set `CEPHALON_CHAT_PORT` to an available local port before launching Cephalon. To use an existing llama.cpp service, choose **External server**, enter its URL and context limit, save the endpoint and select **Connect**. Confirm the destination before sending evidence to a remote service. Select **Local Qwen → Reset to recommended Qwen** to return to the managed model.
 
@@ -45,7 +45,7 @@ After installing all three models, run `python scripts/smoke_qwen.py` from a dev
 
 The default Qwen chat model and both optional models use the same local
 llama.cpp runtime, port and 8,192-token context. Select one profile at a time
-under **Settings → Chat model**. Cephalon never switches to a cloud provider
+under **Settings → Model**. Cephalon never switches to a cloud provider
 when a local file or model is unavailable. Stop an active answer before
 switching. The retrieval index is independent of the chat model.
 
@@ -76,7 +76,7 @@ before changing the default writer.
 
 Local Qwen is the default. Switching chat providers keeps the existing index. Import, embeddings, search, reranking and deterministic citation checks run on this computer. A cloud provider receives the question, relevant chat history and selected evidence, including filenames and excerpts. Thorough and Research modes can send evidence again with a draft, claim audit and correction request. Private chat turns off local history and traces. It still uses the selected provider. Review the destination, data policy and API charges before approving.
 
-1. In **Settings → Chat model → Cloud API**, select **OpenAI** or **Compatible API**. For OpenAI, choose Terra or Sol, or enter a [Chat Completions model ID](https://developers.openai.com/api/docs/models). The official base is fixed to `https://api.openai.com/v1`. Cephalon needs a provider API key and does not use a Codex sign-in.
+1. In **Settings → Model → Cloud API**, select **OpenAI** or **Compatible API**. For OpenAI, choose Terra or Sol, or enter a [Chat Completions model ID](https://developers.openai.com/api/docs/models). The official base is fixed to `https://api.openai.com/v1`. Cephalon needs a provider API key and does not use a Codex sign-in.
 2. For **Compatible API**, enter the base URL, such as `https://provider.example/api/v1`, and exact model ID. A bare origin defaults to `/v1`. Include the version in any custom path. Leave off `/models` and `/chat/completions`. HTTPS is required except on loopback. Keys belong in the password field only.
 3. Set a context limit the model can handle. The initial 32,768 tokens cover history, evidence and output. Cephalon estimates input size conservatively without sending tokenization requests. Small limits can leave less room for passages.
 4. Choose **Review and enter key…**. Check the model and address before entering the API key. Select **Allow and save**, then **Connect**. Connecting checks whether the model appears in the provider's list without sending a prompt. A successful check cannot guarantee generation permissions or quota.
@@ -136,7 +136,7 @@ The backend checks the local GGUF checksum and manifest before starting the embe
 
 ## Reindex and degraded behavior
 
-When upgrading an existing Q8 library, use **Settings → Reindex stale** to rebuild documents affected by the new chunking profile or table parser. Wait for indexing to finish, then choose **Resume** on paused collection reviews. Older reviews keep their selected files and question. Cephalon hides any excerpt it cannot match to the current index generation, even when the underlying file is unchanged.
+When upgrading an existing Q8 library, use **Settings → Index → Reindex stale** to rebuild documents affected by the new chunking profile or table parser. Wait for indexing to finish, then choose **Resume** on paused collection reviews. Older reviews keep their selected files and question. Cephalon hides any excerpt it cannot match to the current index generation, even when the underlying file is unchanged.
 
 After setup, restart Cephalon and run **Reindex all documents**. The new LanceDB table is `vectors_embeddinggemma2_text_270m_q8_0_768`; earlier BF16 and other model vectors remain in separate tables and are never mixed into it. The vector-space fingerprint records Q8_0, the GGUF hash/revision, runtime build, prompts, pooling, and normalization. Migration 025 marks incompatible documents stale and removes incompatible conversation retrieval memories while preserving saved messages and conversations. Reindex preserves the old document on a failed replacement. Check `/reindex/progress`, `/observability/index-health`, and `/models/status` before treating the index as current.
 

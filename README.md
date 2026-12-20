@@ -19,9 +19,9 @@ I built this originally for running LLM inference on a large corpus of scientifi
 - **Structured table reasoning:** PDF, CSV, and XLSX tables retain row, column, cell, and location data. Cephalon can run bounded lookups, filters, comparisons, and arithmetic, then cite and recheck the exact cells used. Source: [T-RAG](https://arxiv.org/abs/2203.16714) and [T²-RAGBench](https://arxiv.org/abs/2506.12071).
 - **Exact provenance and retrieval traces:** Citations point to stable source chunks with page, layout, bounding-box, table-cell, and asset details when available. The Sources and Trace views show what was retrieved, reranked, selected, and verified.
 
-![Cephalon's chat workspace with a connected local model](docs/screenshots/rag-cited-answer.png)
+![Cephalon showing a table, inline equation and page citations for a synthetic research question](docs/screenshots/workspace.png)
 
-![A cited long-form explanation with evidence and citations](docs/screenshots/long-evidence-answer.png)
+Press **Ctrl+P** to search the workspace. The [research guide](docs/rag/research-workspace.md) shows how to compare studies, check a citation against a PDF and recover a report draft. The examples use synthetic data.
 
 ## What it does
 
@@ -75,7 +75,7 @@ The desktop app supports Windows and Linux. You can open the workspace and inspe
    .\.venv\Scripts\python.exe scripts\setup_retrieval_models.py llama
    ```
 
-4. Run `cargo run` from the repository root. Choose **Start Qwen** in the workspace. Use **Settings → Chat model → Stop Qwen** to release its memory while keeping your library open.
+4. Run `cargo run` from the repository root. Choose **Start Qwen** in the workspace. Use **Settings → Model → Stop Qwen** to release its memory while keeping your library open.
 
 5. Import [the example support policy](docs/demo-files/support-policy.md) and ask “What is the target for P2 when a model fails to load?” The answer should cite the row containing **1 business day**. Open **Sources** to check the excerpt. Current PDF citations can also open the page and highlight a matching region. If upgrading, choose **Reindex stale** to rebuild older chunks with intact Markdown rows.
 
@@ -97,7 +97,7 @@ Saved conversations remain on your computer and are used only as searchable chat
 
 Local chat and embedding use separate llama.cpp processes. They share the pinned executable. Qwen starts only when requested and uses a per-launch credential.
 
-Under **Settings → Chat model**, choose **External server** for llama.cpp or **Cloud API** for OpenAI and compatible providers. [Review the connection instructions](docs/rag/operations.md#cloud-chat) before enabling remote inference. The selected provider receives your questions, relevant chat history, filenames and excerpts, including in private chat. API charges may apply. Changing chat models leaves the retrieval index usable.
+Under **Settings → Model**, choose **External server** for llama.cpp or **Cloud API** for OpenAI and compatible providers. [Review the connection instructions](docs/rag/operations.md#cloud-chat) before enabling remote inference. The selected provider receives your questions, relevant chat history, filenames and excerpts, including in private chat. API charges may apply. Changing chat models leaves the retrieval index usable.
 
 EmbeddingGemma starts after explicit installation. Jina uses an isolated NumPy and tokenizers worker with a dedicated GGUF helper. The embedding server defaults to Vulkan GPU offload. To select CPU inference:
 
