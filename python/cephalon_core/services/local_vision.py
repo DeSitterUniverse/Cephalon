@@ -133,7 +133,7 @@ def read_region(state, doc_id: str, body: RegionReadRequest) -> dict:
         preview = pdf_preview.PagePreviewRequest.model_validate(
             body.model_dump(include=set(pdf_preview.PagePreviewRequest.model_fields))
         )
-        png, _ = pdf_preview.preview(conn, doc_id, preview, crop_only=True)
+        png = pdf_preview.preview(conn, doc_id, preview, crop_only=True).png
         if managed:
             with state.model_runtime.try_exclusive() as acquired:
                 if not acquired:

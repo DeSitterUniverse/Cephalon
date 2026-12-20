@@ -97,6 +97,7 @@ def test_authentic_highlight_is_translucent_and_uses_page_coordinates(reader, ci
     assert result.headers["cache-control"] == "no-store"
     assert result.headers["x-region-highlighted"] == "true"
     assert result.headers["x-region-bounds"] == "57,57,283,111"
+    assert result.headers["x-page-count"] == "2"
     assert 0 < len(result.content) <= 8 * 1024 * 1024
     with Image.open(io.BytesIO(result.content)) as image:
         assert image.format == "PNG" and image.size == (480, 600)
@@ -108,6 +109,7 @@ def test_authentic_highlight_is_translucent_and_uses_page_coordinates(reader, ci
     plain = reader.post(ROUTE, json={**body, "bounding_box": None, "page_number": 1}, headers=AUTH)
     assert plain.status_code == 200 and plain.headers["x-region-highlighted"] == "false"
     assert "x-region-bounds" not in plain.headers
+    assert plain.headers["x-page-count"] == "2"
     with Image.open(io.BytesIO(plain.content)) as image:
         assert image.getpixel((90, 75)) == (255, 255, 255)
     assert reader.app.state.sqlite.total_changes == changes_before
@@ -171,7 +173,7 @@ def test_conflict_after_child_returns_never_leaks_old_preview(reader, citation, 
 
     def interleave(*args, **kwargs):
         response = render(*args, **kwargs)
-        assert response.startswith(b"\x89PNG", 8)
+        assert response.startswith(b"\x89PNG", pdf_preview._PREVIEW_HEADER.size)
         if change == "edit":
             path.write_bytes(path.read_bytes().replace(b"0 0 0 rg", b"1 0 0 rg"))
         elif change == "reindex":
@@ -184,6 +186,15 @@ def test_conflict_after_child_returns_never_leaks_old_preview(reader, citation, 
     monkeypatch.setattr(parser_worker, "run", interleave)
     result = reader.post(ROUTE, json=body, headers=AUTH)
     assert result.status_code == 409 and b"PNG" not in result.content
+
+
+@pytest.mark.parametrize("count", [0, 1, pdf_parser.MAX_PAGES + 1])
+def test_snapshot_count_must_cover_the_requested_page(reader, citation, monkeypatch, count):
+    _, body = citation
+    invalid = pdf_preview._PREVIEW_HEADER.pack(count, 0, 0, 0, 0) + pdf_preview._PNG
+    monkeypatch.setattr(parser_worker, "run", lambda *_a, **_kw: invalid)
+    result = reader.post(ROUTE, json=body, headers=AUTH)
+    assert result.status_code == 422 and "x-page-count" not in result.headers
 
 
 def test_bad_coordinates_missing_generation_and_caller_paths_are_refused(reader, citation):

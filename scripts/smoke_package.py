@@ -76,6 +76,7 @@ def verify(engine: Path) -> None:
         pdf = root / "preview.pdf"
         writer = PdfWriter()
         writer.add_blank_page(width=200, height=300)
+        writer.add_blank_page(width=200, height=300)
         writer.write(pdf)
         request = {
             "path": str(pdf),
@@ -88,10 +89,10 @@ def verify(engine: Path) -> None:
             [engine, "--parse-document"], env=env, cwd=root, creationflags=flags, check=True,
             input=json.dumps(request).encode(), stdout=subprocess.PIPE, timeout=60,
         )
-        expected = struct.pack(">4H", 37, 77, 243, 123)
-        if not preview.stdout.startswith(expected + b"\x89PNG") or len(preview.stdout) > 8 * 1024 * 1024 + 8:
-            raise RuntimeError("Frozen PDF preview did not return a highlighted PNG.")
-        with Image.open(io.BytesIO(preview.stdout[8:])) as image:
+        expected = struct.pack(">5H", 2, 37, 77, 243, 123)
+        if not preview.stdout.startswith(expected + b"\x89PNG") or len(preview.stdout) > 8 * 1024 * 1024 + len(expected):
+            raise RuntimeError("Frozen PDF preview returned the wrong page count, highlight or PNG.")
+        with Image.open(io.BytesIO(preview.stdout[len(expected):])) as image:
             image.verify()
     print("Verified offline startup, authentication, library APIs, XLSX parsing and PDF previews.")
 

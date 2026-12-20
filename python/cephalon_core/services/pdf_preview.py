@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 import struct
 import threading
+from typing import NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat
 
@@ -20,7 +21,7 @@ MAX_EDGE = 1600
 TIMEOUT_SECONDS = 15
 _SLOTS = threading.BoundedSemaphore(2)
 _PNG = b"\x89PNG\r\n\x1a\n"
-_PIXEL_BOUNDS = struct.Struct(">4H")
+_PREVIEW_HEADER = struct.Struct(">5H")  # snapshot page count and four pixel bounds
 _NO_HIGHLIGHT = (0, 0, 0, 0)
 _CHANGED = b"changed"
 
@@ -32,6 +33,12 @@ class PagePreviewRequest(BaseModel):
     index_generation: str | None = Field(max_length=64)
     page_number: int = Field(strict=True, ge=1, le=pdf_parser.MAX_PAGES)
     bounding_box: tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat] | None = None
+
+
+class RenderedPreview(NamedTuple):
+    png: bytes
+    bounds: tuple[int, int, int, int] | None
+    page_count: int
 
 
 class SourceChanged(Exception):
@@ -90,7 +97,7 @@ def recheck(conn, doc_id: str, request: PagePreviewRequest) -> None:
 
 def preview(
     conn, doc_id: str, request: PagePreviewRequest, *, crop_only: bool = False,
-) -> tuple[bytes, tuple[int, int, int, int] | None]:
+) -> RenderedPreview:
     path = _current_path(conn, doc_id, request)
     if crop_only and not request.bounding_box:
         raise ValueError("A crop requires an explicit region.")
@@ -103,27 +110,28 @@ def preview(
     try:
         result = parser_worker.run(
             {"path": os.fspath(path.absolute()), "page_preview": request.model_dump(), "crop_only": crop_only},
-            timeout=TIMEOUT_SECONDS, max_bytes=MAX_PNG_BYTES + _PIXEL_BOUNDS.size,
+            timeout=TIMEOUT_SECONDS, max_bytes=MAX_PNG_BYTES + _PREVIEW_HEADER.size,
         )
         if result == _CHANGED:
             raise SourceChanged
-        png = result[_PIXEL_BOUNDS.size:]
+        png = result[_PREVIEW_HEADER.size:]
         if len(png) > MAX_PNG_BYTES or not png.startswith(_PNG):
             raise ValueError("Invalid page preview.")
-        bounds = _PIXEL_BOUNDS.unpack_from(result)
+        page_count, x0, y0, x1, y1 = _PREVIEW_HEADER.unpack_from(result)
+        if not request.page_number <= page_count <= pdf_parser.MAX_PAGES:
+            raise ValueError("Invalid preview page count.")
+        bounds = x0, y0, x1, y1
         if crop_only:
-            x0, y0, x1, y1 = bounds
             if (len(png) < 24 or png[12:16] != b"IHDR" or x1 - x0 < 8 or y1 - y0 < 8
                     or struct.unpack_from(">II", png, 16) != (x1 - x0, y1 - y0)):
                 raise ValueError("The selected region cannot be mapped reliably.")
         if bounds != _NO_HIGHLIGHT:
-            x0, y0, x1, y1 = bounds
             if not request.bounding_box or not (x0 < x1 < MAX_EDGE and y0 < y1 < MAX_EDGE):
                 raise ValueError("Invalid highlight bounds.")
         _verify_current_bytes(path, request.document_version)
         if _current_path(conn, doc_id, request) != path:
             raise SourceChanged
-        return png, bounds if bounds != _NO_HIGHLIGHT else None
+        return RenderedPreview(png, bounds if bounds != _NO_HIGHLIGHT else None, page_count)
     finally:
         _SLOTS.release()
 
@@ -157,7 +165,7 @@ def _region(page, box, size, *, crop_only: bool = False):
 
 
 def render_worker(path: str, payload: dict, *, crop_only: bool = False) -> bytes:
-    """Prefix the PNG with four pixel coordinates, all zero for a plain page."""
+    """Return the page count and pixel bounds from the same snapshot as the PNG."""
     from PIL import ImageDraw
     import pypdfium2
 
@@ -176,7 +184,8 @@ def render_worker(path: str, payload: dict, *, crop_only: bool = False) -> bytes
     # Render the verified snapshot. Opening the path again here could display
     # a replacement file under an earlier citation.
     with pypdfium2.PdfDocument(data) as document:
-        if not request.page_number <= len(document) <= pdf_parser.MAX_PAGES:
+        page_count = len(document)
+        if not request.page_number <= page_count <= pdf_parser.MAX_PAGES:
             raise ValueError("Unsupported page count or index.")
         with closing(document.get_page(request.page_number - 1)) as page:
             width, height = page.get_size()
@@ -192,17 +201,17 @@ def render_worker(path: str, payload: dict, *, crop_only: bool = False) -> bytes
                         if not region:
                             raise ValueError("Ambiguous page frame.")
                         with image.crop(region) as cropped:
-                            return _encode(cropped, region)
+                            return _encode(cropped, region, page_count)
                     if region:
                         ImageDraw.Draw(image, "RGBA").rectangle(
                             region, fill=(255, 207, 32, 52), outline=(202, 95, 4, 220), width=2,
                         )
-                    return _encode(image, region)
+                    return _encode(image, region, page_count)
 
 
-def _encode(image, region) -> bytes:
+def _encode(image, region, page_count: int) -> bytes:
     with io.BytesIO() as output:
         image.save(output, format="PNG")
         if output.tell() > MAX_PNG_BYTES:
             raise ValueError("PNG exceeds the preview limit.")
-        return _PIXEL_BOUNDS.pack(*(region or _NO_HIGHLIGHT)) + output.getvalue()
+        return _PREVIEW_HEADER.pack(page_count, *(region or _NO_HIGHLIGHT)) + output.getvalue()

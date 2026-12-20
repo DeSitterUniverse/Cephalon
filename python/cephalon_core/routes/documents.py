@@ -75,10 +75,12 @@ def document_page_preview(request: Request, doc_id: str, body: pdf_preview.PageP
     """Render an authenticated citation using only the library's registered PDF path."""
     doc_id = validate_document_id(doc_id)
     with _reader_errors():
-        png, bounds = pdf_preview.preview(request.app.state.sqlite, doc_id, body)
-    return Response(png, media_type="image/png", headers={
-        "Cache-Control": "no-store", "X-Region-Highlighted": str(bounds is not None).lower(),
-        **({"X-Region-Bounds": ",".join(map(str, bounds))} if bounds else {}),
+        preview = pdf_preview.preview(request.app.state.sqlite, doc_id, body)
+    return Response(preview.png, media_type="image/png", headers={
+        "Cache-Control": "no-store",
+        "X-Page-Count": str(preview.page_count),
+        "X-Region-Highlighted": str(preview.bounds is not None).lower(),
+        **({"X-Region-Bounds": ",".join(map(str, preview.bounds))} if preview.bounds else {}),
         "X-Content-Type-Options": "nosniff",
     })
 
