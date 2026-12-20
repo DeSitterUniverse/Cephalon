@@ -267,7 +267,7 @@ fn astabrief_switch_requires_an_explicit_local_selection(cx: &mut TestAppContext
             ("GET /models/server", "200 OK", &saved),
         ],
     );
-    cx.run_until_parked();
+    wait_for_button(cx, handle, "copy-model-command");
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(app.read(cx).model_action_label(), "Set up AstaBrief");
