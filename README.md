@@ -6,7 +6,7 @@ It is designed for private research, technical documentation, notes, PDFs, and s
 
 Cephalon is particularly useful with models fine-tuned for specialised knowledge domains, tasks, writing styles, programming conventions, academic subjects, specialised knowledge bases, or creative work.
 
-- **Local-first operation:** Qwen3.5 4B runs on this device when you start it. EmbeddingGemma 2 Text 270M and Jina Reranker v3.5 retrieve and rank passages locally. You can also connect your own llama.cpp server.
+- **Local-first operation** keeps Qwen3.5 4B on this device by default. EmbeddingGemma 2 Text 270M and Jina Reranker v3.5 retrieve and rank passages locally. Optional chat providers include your own llama.cpp server, OpenAI and compatible APIs.
 
 I built this originally for running LLM inference on a large corpus of scientific and technical papers. I improved the architecture by incorporating the following RAG techniques:
 
@@ -88,7 +88,9 @@ Saved conversations remain on your computer and are used only as searchable chat
 
 ## Runtime separation
 
-Chat and embedding use separate llama.cpp processes. They share the pinned executable. Qwen starts only when requested and uses a per-launch credential. To use a different model, select **Settings → Chat model → External server**, save the endpoint and connect. Check the address before enabling remote inference. The server receives prompts and selected evidence. Changing chat models leaves the retrieval index usable.
+Local chat and embedding use separate llama.cpp processes. They share the pinned executable. Qwen starts only when requested and uses a per-launch credential.
+
+Under **Settings → Chat model**, choose **External server** for llama.cpp or **Cloud API** for OpenAI and compatible providers. [Review the connection instructions](docs/rag/operations.md#cloud-chat) before enabling remote inference. The selected provider receives your questions, relevant chat history, filenames and excerpts, including in private chat. API charges may apply. Changing chat models leaves the retrieval index usable.
 
 EmbeddingGemma starts after explicit installation. Jina uses an isolated NumPy and tokenizers worker with a dedicated GGUF helper. The embedding server defaults to Vulkan GPU offload. To select CPU inference:
 

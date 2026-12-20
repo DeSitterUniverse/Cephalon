@@ -124,7 +124,7 @@ impl NativeApp {
             if let Some(llama) = &health.llama_backend {
                 panel = panel
                     .child(detail_line(
-                        "llama.cpp",
+                        "Chat provider",
                         llama
                             .backend_label
                             .as_deref()
@@ -169,7 +169,7 @@ impl NativeApp {
                             .p_2()
                             .bg(panel_3())
                             .text_color(red())
-                            .child(format!("llama.cpp: {error}")),
+                            .child(error.clone()),
                     );
                 }
             }

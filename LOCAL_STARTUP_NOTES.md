@@ -31,6 +31,12 @@ Restart Cephalon after installing retrieval runtimes. Check each component in Se
 
 Choose **Settings → Chat model → External server**, enter your llama.cpp endpoint and context limit, select **Save external endpoint**, then **Connect**. A remote server receives the text you send for inference. Review its address before confirming. To switch back, select **Local Qwen → Reset to recommended Qwen**. Switching chat models does not require reindexing.
 
+## Use a cloud model
+
+Choose **Settings → Chat model → Cloud API**. Select **OpenAI** or **Compatible API**, enter a model ID and review the destination. Select **Review and enter key…**, enter your provider API key, then choose **Allow and save → Connect**. Enter the key again after restarting Cephalon.
+
+The provider can charge for requests and receives your questions, history, filenames and selected excerpts, including in private chats. Search stays local. See [Cloud chat](docs/rag/operations.md#cloud-chat) for requirements and troubleshooting.
+
 ## Local data
 
 Archive hides a conversation and its memories until restored. Delete removes the conversation and associated retrieval records, queues cleanup of its vectors and removes feedback linked to its messages. A regenerated branch has an independent copy of earlier messages. External exports and backups remain independent. Private sessions skip chat history storage, memory writes, diagnostics and query caches. An inference server can still log the requests it receives.

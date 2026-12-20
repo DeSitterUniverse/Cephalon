@@ -142,8 +142,32 @@ impl ApiClient {
     pub fn update_server_settings(
         &self,
         settings: &LlamaServerSettings,
+        api_key: Option<String>,
     ) -> Result<LlamaServerSettings, ApiError> {
-        self.request_json(Method::PUT, "/models/server", Some(settings.update_body()))
+        let mut body = settings.update_body();
+        if settings.cloud_api() {
+            // Keep credentials out of the shared settings type, snapshots and
+            // change events. Never surface a validation body that may echo it.
+            body["api_key"] = Value::String(api_key.ok_or_else(|| ApiError {
+                status: None,
+                message: "Enter a key for this provider.".into(),
+            })?);
+            let response = self
+                .client
+                .put(self.url("/models/server"))
+                .json(&body)
+                .send()?;
+            if !response.status().is_success() {
+                return Err(ApiError {
+                    status: Some(response.status().as_u16()),
+                    message:
+                        "Cloud settings could not be saved. Check the API base, model ID and key."
+                            .into(),
+                });
+            }
+            return response.json().map_err(ApiError::from);
+        }
+        self.request_json(Method::PUT, "/models/server", Some(body))
     }
 
     pub fn fixed_retrieval_status(&self) -> Result<FixedRetrievalStatus, ApiError> {
@@ -958,6 +982,8 @@ pub struct OcrSettings {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LlamaBackendStatus {
     #[serde(default)]
+    pub api_key_set: Option<bool>,
+    #[serde(default)]
     pub managed: Option<bool>,
     #[serde(default)]
     pub model_installed: Option<bool>,
@@ -991,11 +1017,23 @@ pub struct ModelsResponse {
     pub llama_backend: Option<LlamaBackendStatus>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatApi {
+    #[default]
+    LlamaCpp,
+    #[serde(rename = "openai")]
+    OpenAi,
+    Compatible,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlamaServerSettings {
     // Legacy backends without this field only support external endpoints.
     #[serde(default)]
     pub managed: bool,
+    #[serde(default)]
+    pub api_format: ChatApi,
     #[serde(default)]
     pub allow_remote: bool,
     #[serde(default)]
@@ -1007,6 +1045,10 @@ pub struct LlamaServerSettings {
 }
 
 impl LlamaServerSettings {
+    pub fn cloud_api(&self) -> bool {
+        !self.managed && self.api_format != ChatApi::LlamaCpp
+    }
+
     fn update_body(&self) -> Value {
         if self.managed {
             // The backend owns the pinned local endpoint, model and context.
@@ -1254,19 +1296,40 @@ mod tests {
     fn restoring_managed_qwen_does_not_resubmit_the_old_remote_endpoint() {
         let mut settings = super::LlamaServerSettings {
             managed: true,
+            api_format: super::ChatApi::OpenAi,
             server_url: "https://external.example".into(),
             allow_remote: true,
             model_name: "previous".into(),
             context_tokens: Some(65536),
         };
         assert_eq!(settings.update_body(), serde_json::json!({"managed":true}));
+        assert!(!settings.cloud_api());
         settings.managed = false;
+        assert!(settings.cloud_api());
+        assert_eq!(settings.update_body()["api_format"], "openai");
         assert_eq!(settings.update_body()["managed"], false);
         assert_eq!(
             settings.update_body()["server_url"],
             "https://external.example"
         );
     }
+    #[test]
+    fn cloud_keys_never_enter_server_settings() {
+        let restored: super::LlamaServerSettings = serde_json::from_value(json!({
+            "managed":false, "api_format":"compatible", "api_key":"mock-key"
+        }))
+        .unwrap();
+        assert!(restored.cloud_api());
+        assert!(restored.update_body().get("api_key").is_none());
+        assert!(!format!("{restored:?}").contains("mock-key"));
+        let legacy: super::LlamaServerSettings = serde_json::from_value(json!({
+            "managed":false, "server_url":"http://localhost:8080"
+        }))
+        .unwrap();
+        assert!(!legacy.cloud_api());
+        assert_eq!(legacy.update_body()["api_format"], "llama_cpp");
+    }
+
     use serde_json::json;
 
     use super::{

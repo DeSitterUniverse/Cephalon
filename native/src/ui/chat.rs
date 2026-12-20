@@ -6,7 +6,7 @@ use gpui_kit::component::{
     Disableable,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, Context, FontWeight, SharedString};
+use gpui_kit::{div, px, Context, FontWeight, SharedString, TestSupportExt};
 use pulldown_cmark::{Alignment, CodeBlockKind, HeadingLevel, Tag};
 
 use super::markdown::{
@@ -854,7 +854,7 @@ impl NativeApp {
             .map(|conversation| conversation.title.clone())
             .unwrap_or_else(|| "New conversation".into());
         let title = if self.research.private {
-            "Private chat · history and traces off".to_owned()
+            "Private chat · local history and traces off".to_owned()
         } else {
             title
         };
@@ -968,6 +968,23 @@ impl NativeApp {
                     .gap_2()
                     .border_t_1()
                     .border_color(line())
+                    .when_some(self.remote_destination(), |footer, host| {
+                        let notice = if self.research.private {
+                            format!("Private chat still sends questions and context to {host}.")
+                        } else {
+                            format!("Questions and context go to {host}.")
+                        };
+                        footer.child(
+                            div()
+                                .id("chat-destination")
+                                .test_support()
+                                .role(gpui_kit::Role::Status)
+                                .aria_label(notice.clone())
+                                .text_size(px(12.))
+                                .text_color(yellow())
+                                .child(notice),
+                        )
+                    })
                     .when_some(blocker.filter(|_| !self.is_typing), |footer, reason| {
                         footer.child(div().text_size(px(12.)).text_color(yellow()).child(reason))
                     })

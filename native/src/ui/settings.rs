@@ -2,9 +2,13 @@
 
 use super::*;
 
-pub(super) fn remote_host(url: &str) -> Result<Option<String>, &'static str> {
-    let url = reqwest::Url::parse(url).map_err(|_| "Enter a valid llama.cpp server URL.")?;
+pub(super) fn server_url(value: &str) -> Result<reqwest::Url, &'static str> {
+    if value.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+        return Err("Enter a server URL without spaces or backslashes.");
+    }
+    let url = reqwest::Url::parse(value).map_err(|_| "Enter a valid server URL.")?;
     if !matches!(url.scheme(), "http" | "https")
+        || url.port() == Some(0)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -12,8 +16,21 @@ pub(super) fn remote_host(url: &str) -> Result<Option<String>, &'static str> {
     {
         return Err("Use an HTTP or HTTPS address without credentials, a query or a fragment.");
     }
+    Ok(url)
+}
+
+pub(super) fn remote_host(url: &str) -> Result<Option<String>, &'static str> {
+    let url = server_url(url)?;
     let host = url.host_str().ok_or("Enter a server address.")?;
-    Ok((!matches!(host, "localhost" | "127.0.0.1" | "[::1]")).then(|| host.to_owned()))
+    Ok((!loopback(host)).then(|| host.to_owned()))
+}
+
+pub(super) fn loopback(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl NativeApp {

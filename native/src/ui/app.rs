@@ -203,13 +203,9 @@ impl NativeApp {
             } else {
                 "Chat model"
             });
-        let remote = self
-            .data
-            .server
-            .as_ref()
-            .and_then(|server| settings::remote_host(&server.server_url).ok().flatten());
+        let remote = self.remote_destination();
         let connection = if let Some(host) = remote.as_ref() {
-            format!("Remote · {host}")
+            format!("Remote · {host} · {model_name}")
         } else {
             format!("{model_name} · {}", self.model_status.label())
         };

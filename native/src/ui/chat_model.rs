@@ -1,6 +1,9 @@
 //! Chat engines are independent of document retrieval. Viewing the workspace
 //! or changing the preferred engine must never download or launch a model.
 use super::*;
+use crate::api::ChatApi;
+
+mod cloud;
 
 pub(super) const QWEN_NAME: &str = "Qwen3.5 4B Q5_K_M";
 const INSTALL: &str = "python scripts/setup_retrieval_models.py qwen";
@@ -21,9 +24,21 @@ enum ModelAction {
     Save,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Editor {
+    Local,
+    Server(ChatApi),
+}
+
+impl Editor {
+    fn cloud(self) -> bool {
+        matches!(self, Self::Server(ChatApi::OpenAi | ChatApi::Compatible))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ChatModel {
-    external_editor: Option<bool>,
+    editor: Option<Editor>,
     pending: Option<ModelAction>,
     error: Option<String>,
 }
@@ -55,6 +70,66 @@ impl NativeApp {
                 .as_ref()
                 .and_then(|h| h.llama_backend.as_ref())
         })
+    }
+
+    fn saved_editor(&self) -> Editor {
+        if self.managed_chat() {
+            return Editor::Local;
+        }
+        Editor::Server(
+            self.data
+                .server
+                .as_ref()
+                .map(|s| s.api_format)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn editor(&self) -> Editor {
+        self.chat_model
+            .editor
+            .unwrap_or_else(|| self.saved_editor())
+    }
+
+    pub(super) fn cloud_chat(&self) -> bool {
+        self.saved_editor().cloud()
+    }
+
+    pub(super) fn cloud_key_missing(&self) -> bool {
+        self.cloud_chat() && self.chat_backend().and_then(|s| s.api_key_set) != Some(true)
+    }
+
+    fn destination_url(&self) -> Option<&str> {
+        // A status update can precede the corresponding settings event.
+        // While connected, describe the live destination even in that gap.
+        let active = self
+            .data
+            .models
+            .active_model
+            .as_ref()
+            .and_then(|_| self.chat_backend()?.server_url.as_deref());
+        active.or_else(|| self.data.server.as_ref().map(|s| s.server_url.as_str()))
+    }
+
+    pub(super) fn remote_destination(&self) -> Option<String> {
+        settings::remote_host(self.destination_url()?)
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn destination_confirmed(&self) -> bool {
+        let Some(url) = self.destination_url() else {
+            return true;
+        };
+        match settings::remote_host(url) {
+            Ok(None) => true,
+            Ok(Some(_)) => self
+                .data
+                .server
+                .as_ref()
+                .is_some_and(|s| s.allow_remote && s.server_url == url),
+            Err(_) => false,
+        }
     }
 
     pub(super) fn qwen_missing(&self) -> bool {
@@ -91,6 +166,8 @@ impl NativeApp {
             }
         } else if self.qwen_missing() {
             "Set up Qwen"
+        } else if self.cloud_key_missing() {
+            "Add API key"
         } else if self.model_status == ModelStatus::Connected
             && self.data.models.active_model.is_some()
         {
@@ -105,6 +182,8 @@ impl NativeApp {
     pub(super) fn model_action_hint(&self) -> &'static str {
         if self.qwen_missing() {
             "View the local setup command"
+        } else if self.cloud_key_missing() {
+            "Enter the provider key for this session in Settings"
         } else if self.model_status == ModelStatus::Connected {
             "Review chat settings"
         } else if self.managed_chat() {
@@ -114,41 +193,104 @@ impl NativeApp {
         }
     }
 
-    fn choose_chat_editor(&mut self, external: bool, cx: &mut Context<Self>) {
-        if external && self.managed_chat() && self.chat_model.external_editor != Some(true) {
-            self.set_input_text(InputTarget::ModelName, "", cx);
-            self.set_input_text(InputTarget::ContextTokens, "", cx);
+    fn fill_server_inputs(&mut self, server: &LlamaServerSettings, cx: &mut Context<Self>) {
+        self.set_input_text(InputTarget::ServerUrl, server.server_url.clone(), cx);
+        self.set_input_text(InputTarget::ModelName, server.model_name.clone(), cx);
+        self.set_input_text(
+            InputTarget::ContextTokens,
+            server
+                .context_tokens
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            cx,
+        );
+    }
+
+    pub(super) fn apply_server_settings(
+        &mut self,
+        server: LlamaServerSettings,
+        cx: &mut Context<Self>,
+    ) {
+        // Status refreshes must not replace a new provider's unsaved fields.
+        if self.chat_model.editor.is_none() && self.data.server.as_ref() != Some(&server) {
+            self.fill_server_inputs(&server, cx);
         }
-        self.chat_model.external_editor = Some(external);
+        self.data.server = Some(server);
+    }
+
+    fn choose_chat_editor(&mut self, editor: Editor, cx: &mut Context<Self>) {
+        if self.editor() != editor {
+            if let Editor::Server(format) = editor {
+                let settings = self
+                    .data
+                    .server
+                    .clone()
+                    .filter(|s| !s.managed && s.api_format == format)
+                    .unwrap_or_else(|| match format {
+                        ChatApi::LlamaCpp => LlamaServerSettings {
+                            server_url: "http://127.0.0.1:8080".into(),
+                            ..Default::default()
+                        },
+                        _ => cloud::defaults(format),
+                    });
+                self.fill_server_inputs(&settings, cx);
+            }
+        }
+        self.chat_model.editor = Some(editor);
         cx.notify();
+    }
+
+    fn editor_buttons(
+        &self,
+        options: impl IntoIterator<Item = (Editor, &'static str, &'static str)>,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let mut choices = div().flex().flex_wrap().gap_1();
+        for (option, id, label) in options {
+            let selected = self.editor() == option;
+            choices = choices.child(
+                Button::new(id)
+                    .compact()
+                    .label(label)
+                    .aria_selected(selected)
+                    .disabled(busy)
+                    .with_variant(if selected {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| app.choose_chat_editor(option, cx))),
+            );
+        }
+        choices
     }
 
     pub(super) fn render_chat_settings(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let managed = self.managed_chat();
-        let external = self.chat_model.external_editor.unwrap_or(!managed);
+        let editor = self.editor();
+        let cloud = if editor.cloud() {
+            editor
+        } else if self.cloud_chat() {
+            self.saved_editor()
+        } else {
+            Editor::Server(ChatApi::OpenAi)
+        };
+        let editing_current = editor == self.saved_editor();
         let busy = self.chat_model.busy() || self.is_typing;
-        let mut choices = div().flex().flex_wrap().gap_1();
-        for (is_external, label) in [(false, "Local Qwen"), (true, "External server")] {
-            let selected = external == is_external;
-            choices = choices.child(
-                Button::new(if is_external {
-                    "choose-external"
-                } else {
-                    "choose-qwen"
-                })
-                .label(label)
-                .aria_selected(selected)
-                .disabled(busy)
-                .with_variant(if selected {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                })
-                .on_click(
-                    cx.listener(move |app, _, _, cx| app.choose_chat_editor(is_external, cx)),
+        let choices = self.editor_buttons(
+            [
+                (Editor::Local, "choose-qwen", "Local Qwen"),
+                (
+                    Editor::Server(ChatApi::LlamaCpp),
+                    "choose-external",
+                    "External server",
                 ),
-            );
-        }
+                (cloud, "choose-cloud", "Cloud API"),
+            ],
+            busy,
+            cx,
+        );
         let mut card = div()
             .p_3()
             .bg(panel_2())
@@ -158,7 +300,9 @@ impl NativeApp {
             .gap_2()
             .child(div().text_size(px(16.)).child("Chat model"))
             .child(choices);
-        if external {
+        if editor.cloud() {
+            card = card.child(self.cloud_settings(editing_current, busy, cx));
+        } else if editor == Editor::Server(ChatApi::LlamaCpp) {
             card = card
                 .child(div().text_color(muted()).text_size(px(12.)).child(
                     "Use your own llama.cpp server. Saving a remote address requires confirmation.",
@@ -177,7 +321,7 @@ impl NativeApp {
                             cx.listener(|app, _, window, cx| app.save_server_settings(window, cx)),
                         ),
                 );
-            if !managed && !self.data.models.models.is_empty() {
+            if editing_current && !self.data.models.models.is_empty() {
                 card = card.child(div().text_size(px(12.)).text_color(muted()).child(format!(
                     "Available models · {}",
                     self.data.models.models.join(", ")
@@ -201,6 +345,7 @@ impl NativeApp {
                                     managed: true,
                                     ..Default::default()
                                 },
+                                None,
                                 cx,
                             )
                         })),
@@ -263,9 +408,13 @@ impl NativeApp {
                 }
             }
         }
-        let editing_current = external != managed;
         if editing_current && !self.qwen_missing() {
-            if self.model_status == ModelStatus::Connected
+            if self.cloud_key_missing() {
+                card =
+                    card.child(div().text_size(px(12.)).text_color(yellow()).child(
+                        "Add a key to connect. Cephalon forgets it when you close the app.",
+                    ));
+            } else if self.model_status == ModelStatus::Connected
                 && self.data.models.active_model.is_some()
             {
                 let context = self
@@ -320,8 +469,10 @@ impl NativeApp {
         } else if !editing_current {
             let current = if managed {
                 "Local Qwen remains selected until you save."
+            } else if self.cloud_chat() {
+                "The saved API remains active until you switch models."
             } else {
-                "Your external server remains selected until you reset."
+                "Your llama.cpp server remains selected until you save."
             };
             card = card.child(div().text_color(muted()).text_size(px(12.)).child(current));
         }
@@ -329,6 +480,9 @@ impl NativeApp {
     }
 
     pub(super) fn save_server_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Editor::Server(api_format) = self.editor() else {
+            return;
+        };
         let value = self.input_text(InputTarget::ContextTokens, cx);
         let context_tokens = match value.trim() {
             "" => None,
@@ -336,7 +490,7 @@ impl NativeApp {
                 Ok(n @ 4096..=1_000_000) => Some(n),
                 _ => {
                     self.notify(
-                        "Enter a context between 4,096 and 1,000,000 tokens or leave it blank.",
+                        "Enter a context between 4,096 and 1,000,000 tokens.",
                         yellow(),
                         cx,
                     );
@@ -346,18 +500,23 @@ impl NativeApp {
         };
         let mut settings = LlamaServerSettings {
             managed: false,
+            api_format,
             allow_remote: false,
             server_url: self.input_text(InputTarget::ServerUrl, cx).trim().into(),
             model_name: self.input_text(InputTarget::ModelName, cx).trim().into(),
             context_tokens,
         };
+        if settings.cloud_api() {
+            self.review_cloud_settings(settings, window, cx);
+            return;
+        }
         match settings::remote_host(&settings.server_url) {
             Err(message) => self.notify(message, yellow(), cx),
-            Ok(None) => self.commit_server_settings(settings, cx),
+            Ok(None) => self.commit_server_settings(settings, None, cx),
             Ok(Some(host)) => {
                 settings.allow_remote = true;
                 let warning=format!(
-                    "Cephalon will send prompts, chat history and retrieved excerpts to {}. This includes private chats. Only continue if you trust this server.",
+                    "Cephalon will send questions, chat history, filenames and retrieved excerpts to {}. This includes private chats. Only continue if you trust this server.",
                     settings.server_url
                 );
                 self.open_confirmation(
@@ -374,6 +533,7 @@ impl NativeApp {
     pub(super) fn commit_server_settings(
         &mut self,
         settings: LlamaServerSettings,
+        api_key: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.chat_model.busy() || self.is_typing {
@@ -384,19 +544,23 @@ impl NativeApp {
         let api = self.api.clone();
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
-                let result = smol::unblock(move || api.update_server_settings(&settings)).await;
+                let result =
+                    smol::unblock(move || api.update_server_settings(&settings, api_key)).await;
                 let _ = this.update(cx, |app, cx| {
                     app.chat_model.pending = None;
                     match result {
                         Ok(settings) => {
                             let managed = settings.managed;
-                            app.data.server = Some(settings);
+                            let cloud = settings.cloud_api();
+                            app.chat_model.editor = None;
+                            app.apply_server_settings(settings, cx);
                             app.data.models = ModelsResponse::default();
                             app.model_status = ModelStatus::Offline;
-                            app.chat_model.external_editor = None;
                             app.notify(
                                 if managed {
                                     "Local Qwen selected. Start it when you are ready."
+                                } else if cloud {
+                                    "Cloud settings saved. Select Connect to check the model."
                                 } else {
                                     "External endpoint saved."
                                 },
@@ -418,7 +582,7 @@ impl NativeApp {
 
     fn stop_qwen(&mut self, cx: &mut Context<Self>) {
         if !self.qwen_running()
-            || self.chat_model.external_editor == Some(true)
+            || self.editor() != Editor::Local
             || self.chat_model.busy()
             || self.is_typing
             || self.model_status == ModelStatus::Connecting
@@ -477,12 +641,16 @@ impl NativeApp {
         if self.chat_model.busy() || self.is_typing {
             return;
         }
-        if self.qwen_missing() || self.model_status == ModelStatus::Connected {
-            self.chat_model.external_editor = None;
+        if self.qwen_missing()
+            || self.cloud_key_missing()
+            || self.model_status == ModelStatus::Connected
+        {
+            self.choose_chat_editor(self.saved_editor(), cx);
             self.choose_panel(Panel::Settings, cx);
             return;
         }
         let managed = self.managed_chat();
+        let cloud = self.cloud_chat();
         self.chat_model.pending = Some(ModelAction::Start);
         self.chat_model.error = None;
         self.data.models.active_model = None;
@@ -490,6 +658,8 @@ impl NativeApp {
         self.notify(
             if managed {
                 "Starting local Qwen…"
+            } else if cloud {
+                "Checking the API connection…"
             } else {
                 "Connecting to llama.cpp…"
             },
@@ -510,6 +680,8 @@ impl NativeApp {
                             );
                             let name = response.active_model.as_deref().unwrap_or(if managed {
                                 QWEN_NAME
+                            } else if cloud {
+                                "the cloud API"
                             } else {
                                 "llama.cpp"
                             });

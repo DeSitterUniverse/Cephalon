@@ -157,7 +157,7 @@ impl InputEntities {
             (InputTarget::Correction, "Optional correction"),
             (InputTarget::ReviewQuestion, "Optional keywords"),
             (InputTarget::Search, "Filter or press Enter to search…"),
-            (InputTarget::ServerUrl, "http://127.0.0.1:8080"),
+            (InputTarget::ServerUrl, "Server URL"),
             (InputTarget::ModelName, "Model name"),
             (InputTarget::ContextTokens, "Context tokens"),
             (InputTarget::EvalQuestion, "Evaluation question"),
@@ -951,25 +951,7 @@ impl NativeApp {
                                 this.data.health.as_ref(),
                             );
                             if let Some(server) = server {
-                                this.data.server = Some(server.clone());
-                                this.set_unfocused_input_text(
-                                    InputTarget::ServerUrl,
-                                    server.server_url,
-                                    cx,
-                                );
-                                this.set_unfocused_input_text(
-                                    InputTarget::ModelName,
-                                    server.model_name,
-                                    cx,
-                                );
-                                this.set_unfocused_input_text(
-                                    InputTarget::ContextTokens,
-                                    server
-                                        .context_tokens
-                                        .map(|tokens| tokens.to_string())
-                                        .unwrap_or_default(),
-                                    cx,
-                                );
+                                this.apply_server_settings(server, cx);
                             }
                         } else {
                             this.data.models.active_model = None;
@@ -1028,20 +1010,12 @@ impl NativeApp {
         if let Some(settings) = self.data.settings.clone() {
             self.sync_rag_inputs(&settings, cx);
         }
-        self.data.server = snapshot.server;
         self.data.retrieval = snapshot.retrieval;
         self.data.conversation = snapshot.conversation;
-        if let Some(server) = self.data.server.clone() {
-            self.set_unfocused_input_text(InputTarget::ServerUrl, server.server_url, cx);
-            self.set_unfocused_input_text(InputTarget::ModelName, server.model_name, cx);
-            self.set_unfocused_input_text(
-                InputTarget::ContextTokens,
-                server
-                    .context_tokens
-                    .map(|value| value.to_string())
-                    .unwrap_or_default(),
-                cx,
-            );
+        if let Some(server) = snapshot.server {
+            self.apply_server_settings(server, cx);
+        } else {
+            self.data.server = None;
         }
         if self.selected_conversation.is_none() {
             self.selected_conversation = first_conversation;
@@ -1811,7 +1785,7 @@ impl NativeApp {
     fn confirm_action(&mut self, action: ConfirmationAction, cx: &mut Context<Self>) {
         let api = self.api.clone();
         match action {
-            ConfirmationAction::Remote(settings) => self.commit_server_settings(settings, cx),
+            ConfirmationAction::Remote(settings) => self.commit_server_settings(settings, None, cx),
             ConfirmationAction::Review(id) => self.delete_review(id, cx),
             ConfirmationAction::Document(id) => {
                 cx.spawn(
@@ -2771,7 +2745,11 @@ fn model_status_from_data(models: &ModelsResponse, health: Option<&HealthRespons
 
 fn model_transport_error(message: &str) -> bool {
     let clean = message.to_ascii_lowercase();
-    clean.contains("could not reach llama.cpp server")
+    clean.contains("could not reach the cloud api")
+        || clean.contains("cloud api returned http 401")
+        || clean.contains("cloud api returned http 403")
+        || clean.contains("cloud api returned http 404")
+        || clean.contains("could not reach llama.cpp server")
         || clean.contains("llama.cpp server returned http 502")
         || clean.contains("llama.cpp server returned http 503")
         || clean.contains("llama.cpp server returned http 504")
@@ -2972,6 +2950,12 @@ mod tests {
 
     #[test]
     fn model_transport_errors_are_distinguished_from_output_errors() {
+        assert!(model_transport_error(
+            "Cloud API returned HTTP 401. Enter a valid API key."
+        ));
+        assert!(!model_transport_error(
+            "Cloud API returned HTTP 429. Try again later."
+        ));
         assert!(model_transport_error(
             "HTTP 503: Could not reach llama.cpp server at http://127.0.0.1:8080"
         ));

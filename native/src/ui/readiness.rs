@@ -135,6 +135,9 @@ impl NativeApp {
         if self.qwen_missing() {
             return Some("Set up Qwen in Settings to start chatting.");
         }
+        if self.cloud_key_missing() {
+            return Some("Add your provider’s API key in Settings to connect.");
+        }
         if self.model_status != ModelStatus::Connected || self.data.models.active_model.is_none() {
             return Some(if self.managed_chat() {
                 "Start Qwen to send a question."
@@ -142,9 +145,7 @@ impl NativeApp {
                 "Connect a chat model to send a question."
             });
         }
-        if self.data.server.as_ref().is_some_and(|s| {
-            !s.allow_remote && matches!(settings::remote_host(&s.server_url), Ok(Some(_)))
-        }) {
+        if !self.destination_confirmed() {
             return Some("Review the remote server in Settings before sending questions.");
         }
         if self.research.scope == Scope::Chat {
@@ -199,6 +200,14 @@ impl NativeApp {
              "Qwen3.5 4B Q5_K_M runs on this device when you start it. You can browse the library and search document text while it is offline.",
              Button::new("first-use-connect").label(self.model_action_label()).disabled(self.chat_model.busy())
                 .on_click(cx.listener(|app,_,_,cx|app.connect_model(cx))))
+        } else if self.model_status != ModelStatus::Connected && self.cloud_chat() {
+            (
+                "Connect your cloud model",
+                "Choose a model and enter your API key in Settings. Retrieval stays on this device.",
+                Button::new("first-use-connect").label(self.model_action_label())
+                    .disabled(self.chat_model.busy())
+                    .on_click(cx.listener(|app, _, _, cx| app.connect_model(cx))),
+            )
         } else if self.model_status != ModelStatus::Connected {
             (
                 "Connect a chat model",
@@ -226,12 +235,13 @@ impl NativeApp {
             .p_5()
             .gap_3()
             .max_w(px(540.))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(orange_light())
-                    .child("LOCAL RESEARCH"),
-            )
+            .child(div().text_size(px(12.)).text_color(orange_light()).child(
+                if self.remote_destination().is_some() {
+                    "REMOTE CHAT"
+                } else {
+                    "LOCAL RESEARCH"
+                },
+            ))
             .child(div().text_size(px(24.)).text_color(text()).child(heading))
             .child(div().text_color(muted()).child(detail))
             .child(next.primary())

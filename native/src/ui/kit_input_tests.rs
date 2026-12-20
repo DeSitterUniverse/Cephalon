@@ -208,6 +208,83 @@ fn qwen_setup_is_explicit_and_external_servers_are_opt_in(cx: &mut TestAppContex
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn cloud_key_is_masked_and_scoped_to_the_confirmation(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt;
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (window, app) = workspace(cx, 1360., 940.);
+    app.update(cx, |app, cx| {
+        app.data.server = Some(super::LlamaServerSettings {
+            managed: true,
+            ..Default::default()
+        });
+        app.panel = super::Panel::Settings;
+        app.right_open = true;
+        cx.notify();
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choose-cloud", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("model-name").value(), Some("gpt-6.1-terra"));
+        assert!(window.try_find("server-url").is_none());
+        window.click("preset-sol", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("model-name").value(), Some("gpt-6.2-sol"));
+        window.click("review-cloud", cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("cloud-key", cx);
+        window.input("sk-only-in-this-dialog", cx);
+        assert_eq!(
+            window.find("cloud-key").role(),
+            Some(gpui_kit::Role::PasswordInput)
+        );
+        assert_eq!(window.find("cloud-key").value(), None);
+        window.within("dialog").click("cancel", cx);
+        assert!(!window.has_active_dialog(cx));
+        assert!(app.read(cx).managed_chat());
+
+        window.click("choose-compatible", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("server-url", cx);
+        window.input("http://example.org/v1", cx);
+        window.click("model-name", cx);
+        window.input("my-model", cx);
+        window.click("review-cloud", cx);
+        assert!(!window.has_active_dialog(cx), "insecure endpoint");
+        window.click("choose-openai", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("review-cloud", cx);
+        window.within("dialog").click("ok", cx);
+        assert!(window.has_active_dialog(cx), "cancelled key must be gone");
+        assert!(!app.read(cx).chat_model.busy());
+        window.within("dialog").click("cancel", cx);
+        window.click("choose-external", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("model-name").value(), Some(""));
+        assert_eq!(
+            window.find("server-url").value(),
+            Some("http://127.0.0.1:8080")
+        );
+    })
+    .unwrap();
+}
+
 fn loopback_request(
     cx: &mut TestAppContext,
     server: &std::net::TcpListener,
@@ -279,6 +356,164 @@ fn serve_json_requests<const N: usize>(
             .unwrap_or_else(|| panic!("Unexpected {route}"));
         let body = body.to_string();
         write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn a_live_destination_change_blocks_send_until_settings_agree(cx: &mut TestAppContext) {
+    let (_, app) = workspace(cx, 760., 540.);
+    app.update(cx, |app, _| {
+        app.data.server = Some(super::LlamaServerSettings {
+            server_url: "https://original.example/v1".into(),
+            allow_remote: true,
+            ..Default::default()
+        });
+        app.data.models.active_model = Some("test-model".into());
+        app.model_status = super::ModelStatus::Connected;
+        app.research.scope = super::Scope::Chat;
+        app.data.models.llama_backend = Some(super::LlamaBackendStatus {
+            server_url: Some("https://replacement.example/v1".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.remote_destination().as_deref(),
+            Some("replacement.example")
+        );
+        assert!(app.send_blocker().unwrap().contains("remote server"));
+        app.data.server.as_mut().unwrap().server_url = "https://replacement.example/v1".into();
+        assert_eq!(app.send_blocker(), None);
+    });
+}
+
+#[gpui_kit::test]
+fn cloud_model_uses_one_session_key_and_reset_stays_local(cx: &mut TestAppContext) {
+    use serde_json::json;
+    use std::{io::Write, net::TcpListener};
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (handle, app) = workspace(cx, 1360., 940.);
+    let saved = json!({
+        "managed": false, "api_format": "openai", "server_url": "https://api.openai.com/v1",
+        "model_name": "gpt-6.1-terra", "context_tokens": 32768, "allow_remote": true,
+    });
+    let local = json!({"managed":true, "model_name":super::chat_model::QWEN_NAME});
+    let offline = json!({
+        "llama_backend": {"managed":false, "provider":"openai", "api_key_set":true,
+            "server_url":"https://api.openai.com/v1", "connection_status":"offline"}
+    });
+    let online = json!({
+        "active_model":"gpt-6.1-terra", "active_context_tokens":32768,
+        "llama_backend":{"managed":false, "provider":"openai", "api_key_set":true,
+            "server_url":"https://api.openai.com/v1", "connection_status":"connected"}
+    });
+    app.update(cx, |app, cx| {
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.apply_server_settings(serde_json::from_value(saved.clone()).unwrap(), cx);
+        app.data.models.llama_backend = Some(super::LlamaBackendStatus {
+            api_key_set: Some(false),
+            managed: Some(false),
+            ..Default::default()
+        });
+        app.panel = super::Panel::Settings;
+        app.right_open = true;
+        app.research.scope = super::Scope::Chat;
+        app.research.private = true;
+        cx.notify();
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).model_action_label(), "Add API key");
+        assert!(app.read(cx).send_blocker().unwrap().contains("API key"));
+        let notice = window.find("chat-destination");
+        assert!(notice
+            .label()
+            .is_some_and(|s| s.contains("Private chat") && s.contains("api.openai.com")));
+        assert!(window.try_find("load-model").is_none());
+        window.click("review-cloud", cx);
+        window.click("cloud-key", cx);
+        window.input("test-credential", cx);
+        assert!(server.accept().is_err(), "a key needs explicit consent");
+        window.within("dialog").click("ok", cx);
+        assert!(app.read(cx).chat_model.busy());
+    })
+    .unwrap();
+
+    for (route, expected_body, reply, config, status) in [
+        (
+            "PUT /models/server",
+            {
+                let mut body = saved.clone();
+                body["api_key"] = json!("test-credential");
+                body
+            },
+            &saved,
+            &saved,
+            &offline,
+        ),
+        (
+            "POST /models/load",
+            json!({"model":""}),
+            &online,
+            &saved,
+            &online,
+        ),
+        (
+            "PUT /models/server",
+            json!({"managed":true}),
+            &local,
+            &local,
+            &json!({
+                "llama_backend":{"managed":true,"server_status":"stopped","connection_status":"offline"}
+            }),
+        ),
+    ] {
+        let (mut stream, request, body) = loopback_request(cx, &server);
+        assert_eq!(route, request);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            expected_body
+        );
+        let response = reply.to_string();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        serve_json_requests(
+            cx,
+            &server,
+            [
+                ("GET /health", "200 OK", status),
+                ("GET /models", "200 OK", status),
+                ("GET /models/server", "200 OK", config),
+            ],
+        );
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let state = app.read(cx);
+            assert!(!state.chat_model.busy());
+            assert!(!format!("{:?}", state.data).contains("test-credential"));
+            if status == &offline {
+                assert_eq!(state.model_action_label(), "Connect");
+                assert!(state.send_blocker().is_some());
+                window.click("load-model", cx);
+            } else if status == &online {
+                assert_eq!(
+                    state.remote_destination().as_deref(),
+                    Some("api.openai.com")
+                );
+                assert_eq!(state.model_status, super::ModelStatus::Connected);
+                assert!(state.send_blocker().is_none());
+                window.click("choose-qwen", cx);
+                window.click("restore-qwen", cx);
+            } else {
+                assert!(state.managed_chat());
+                assert!(state.remote_destination().is_none());
+                assert!(window.try_find("chat-destination").is_none());
+                assert!(state.data.models.active_model.is_none());
+            }
+        })
+        .unwrap();
     }
 }
 

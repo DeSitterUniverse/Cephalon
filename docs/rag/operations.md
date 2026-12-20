@@ -41,6 +41,20 @@ Choose **Stop Qwen** to release chat memory without closing the library. Active 
 
 After installing all three models, run `python scripts/smoke_qwen.py` from a development checkout. This uses a temporary index and separate loopback ports. It checks the managed process, authentication, Balanced and Thorough answers to a Markdown table question, a missing fact, a saved citation, cancellation, private chat and restart.
 
+## Cloud chat
+
+Local Qwen is the default. Switching chat providers keeps the existing index. Import, embeddings, search, reranking and deterministic citation checks run on this computer. A cloud provider receives the question, relevant chat history and selected evidence, including filenames and excerpts. Thorough mode can send evidence again with a draft, claim audit and correction request. Private chat turns off local history and traces. It still uses the selected provider. Review the destination, data policy and API charges before approving.
+
+1. In **Settings → Chat model → Cloud API**, select **OpenAI** or **Compatible API**. For OpenAI, choose Terra or Sol, or enter a [Chat Completions model ID](https://developers.openai.com/api/docs/models). The official base is fixed to `https://api.openai.com/v1`. Cephalon needs a provider API key and does not use a Codex sign-in.
+2. For **Compatible API**, enter the base URL, such as `https://provider.example/api/v1`, and exact model ID. A bare origin defaults to `/v1`. Include the version in any custom path. Leave off `/models` and `/chat/completions`. HTTPS is required except on loopback. Keys belong in the password field only.
+3. Set a context limit the model can handle. The initial 32,768 tokens cover history, evidence and output. Cephalon estimates input size conservatively without sending tokenization requests. Small limits can leave less room for passages.
+4. Choose **Review and enter key…**. Check the model and address before entering the API key. Select **Allow and save**, then **Connect**. Connecting checks whether the model appears in the provider's list without sending a prompt. A successful check cannot guarantee generation permissions or quota.
+5. The API base, model and limit survive a restart. The key stays in the backend session and is excluded from saved settings, events and diagnostics. Re-enter the key after restart or when changing provider settings. **Local Qwen → Reset to recommended Qwen** discards the cloud configuration and key.
+
+The compatible endpoint must support bearer authentication, `GET /models` returning `data[].id` and [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) with streaming text and a final `[DONE]` event. Compatible APIs receive `max_tokens` and temperature. OpenAI requests set `store=false`, use `max_completion_tokens` and leave sampling at the model default. Providers can still apply their own retention policies. The inference client bypasses system proxies and declines redirects.
+
+**Balanced** typically makes one completion request. **Thorough** can use three, including a separate structured JSON audit and one repair. An unavailable JSON audit falls back to local checks. The answer limit applies to each draft and answer, including reasoning on providers that count it. The audit has a separate budget of up to 4,096 tokens. Some exact unit lookups and insufficient-evidence responses need no completion. An interrupted or truncated stream raises an error. Cephalon does not retry against another provider.
+
 ## Retrieval setup
 
 The embedder uses `embeddinggemma-2-Q8_0.gguf` from [Unsloth's EmbeddingGemma 2 conversion](https://huggingface.co/unsloth/embeddinggemma-2-GGUF), pinned to commit `ba3888272494be64ed88c9eb536ddc61a1be73d5` and SHA-256 `6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc`. It is the 270M text model, with 768 output dimensions and an 8192-token input limit. The source Google model revision is `914f7f89142e33e77833254d9c9b90c3cef7303b`. No multimodal projector or Transformers embedding environment is required.
