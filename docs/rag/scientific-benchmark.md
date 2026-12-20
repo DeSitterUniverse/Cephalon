@@ -1,5 +1,8 @@
 # Scientific PDF benchmark with Qwen3.5 4B
 
+The [Terra comparison](terra-comparison.md) reuses the same evidence to
+separate generation quality from local numerical lookups and abstentions.
+
 On 19 December 2026 the final build cited all requested papers in **116 of
 127 answerable requests**. It cited every required excerpt in **28**. Only
 **2** answerable requests passed every check. All nine expected refusals

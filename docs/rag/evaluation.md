@@ -4,6 +4,8 @@ The [December measurements](local-benchmarks.md) separate managed Qwen checks,
 generation on fixed excerpts, paired retrieval and synthetic vector search.
 See [the full Qwen evaluation](scientific-benchmark.md) for the rebuilt PDF
 index, complete answer schedule and citation failure analysis.
+The [paired Terra study](terra-comparison.md) explains the fixed-evidence
+comparison, alternate instructions and updated routing replay.
 
 ## Reading current reports
 
