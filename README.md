@@ -1,39 +1,72 @@
 # Cephalon
 
-Cephalon is a local-first desktop workbench for asking grounded questions about your own documents. Import a library, start Qwen3.5 4B, and get answers with stable citations such as `[[src:S1]]`.
+Cephalon is a local-first desktop app for researching your own documents. Ask a question across a collection, check each citation against the original PDF, compare papers side by side and turn verified excerpts into a Markdown report.
 
-It is designed for private research, technical documentation, notes, PDFs, and specialised collections where source traceability matters.
+Qwen3.5 4B runs locally by default. EmbeddingGemma 2 retrieves passages and Jina v3.5 reranks them on your computer. [Remote chat](#runtime-separation) is optional and can send excerpts to your provider, including in private chats.
 
-Cephalon is particularly useful with models fine-tuned for specialised knowledge domains, tasks, writing styles, programming conventions, academic subjects, specialised knowledge bases, or creative work.
-
-- **Local-first operation** keeps Qwen3.5 4B on this device by default. EmbeddingGemma 2 Text 270M and Jina Reranker v3.5 retrieve and rank passages locally. Optional chat providers include your own llama.cpp server, OpenAI and compatible APIs.
-
-I built this originally for running LLM inference on a large corpus of scientific and technical papers. I improved the architecture by incorporating the following RAG techniques:
-
-- **Hybrid retrieval:** Semantic search finds passages with similar meaning, while SQLite FTS5 finds exact terms. Cephalon keeps the result sets independent, combines their ranks, and preserves strong candidates from either path.
-- **Full-set reranking:** Jina v3.5 scores the complete fused candidate set. Cephalon then selects the final context without discarding a useful passage too early.
-- **Hierarchical context assembly:** Cephalon retrieves precise child chunks first, then adds bounded sibling or parent context when it improves completeness. The original child remains the citation anchor. Source: [HiChunk](https://arxiv.org/abs/2509.11552).
-- **Layout-aware PDF evidence:** Text can be expanded to related headings, captions, tables, figures, and cross-page continuations. This avoids treating every block as unrelated. Based on: [LAD-RAG: Layout-Aware Dynamic RAG framework](https://arxiv.org/abs/2510.07233).
-- **Coverage-aware evidence control:** Cephalon breaks a question into concrete evidence needs and selects sources that cover them. When Thorough mode is selected, it can run one targeted follow-up search for missing evidence. Source: [S2G-RAG](https://arxiv.org/abs/2604.23783).
-- **Verified answers:** Cited claims are checked for missing support, contradictions, negation errors, and incorrect numbers or units. Thorough mode can audit the draft and repair it once. Source: [OpenScholar](https://arxiv.org/abs/2411.14199) and [RAGChecker](https://arxiv.org/abs/2408.08067).
-- **Structured table reasoning:** PDF, CSV, and XLSX tables retain row, column, cell, and location data. Cephalon can run bounded lookups, filters, comparisons, and arithmetic, then cite and recheck the exact cells used. Source: [T-RAG](https://arxiv.org/abs/2203.16714) and [T²-RAGBench](https://arxiv.org/abs/2506.12071).
-- **Exact provenance and retrieval traces:** Citations point to stable source chunks with page, layout, bounding-box, table-cell, and asset details when available. The Sources and Trace views show what was retrieved, reranked, selected, and verified.
+[Quick start](#quick-start) · [Research guide](docs/rag/research-workspace.md) · [Keyboard shortcuts](docs/native-frontend.md#workspace-and-chat) · [Scientific benchmarks](docs/rag/scientific-validation.md)
 
 ![Cephalon showing a table, inline equation and page citations for a synthetic research question](docs/screenshots/workspace.png)
 
-Press **Ctrl+P** to search the workspace. The [research guide](docs/rag/research-workspace.md) shows how to compare studies, check a citation against a PDF and recover a report draft. The examples use synthetic data.
+## Quick start
+
+**Using a packaged release?** Follow the [first launch guide](LOCAL_STARTUP_NOTES.md). The package includes the backend and setup tools. Model weights are separate downloads.
+
+**Upgrading an existing library?** Update the desktop app and backend together. Under **Settings → Index**, choose **Reindex stale** to rebuild affected documents with the new PDF extraction and citation locations. Saved citations stay tied to their original document version. Switching chat models alone does not require reindexing.
+
+### Run from source
+
+The commands below use Windows PowerShell and the default data directory. Cephalon also supports Linux. See [retrieval setup](docs/rag/operations.md#retrieval-setup) for runtime requirements and custom paths.
+
+1. Install Python 3.14 and Rust via rustup. The workspace pins Rust 1.100.1. Run these commands in the repository root.
+
+   ```powershell
+   py -3.14 -m venv .venv
+   .\.venv\Scripts\python.exe scripts\setup_python.py
+   ```
+
+2. Install Qwen, the shared llama.cpp runtime and the embedding model for document questions. To browse saved chats and search indexed text without installing models, skip to step 4 and leave Qwen stopped.
+
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\setup_retrieval_models.py qwen
+   .\.venv\Scripts\python.exe scripts\setup_retrieval_models.py llama
+   .\.venv\Scripts\python.exe scripts\setup_retrieval_models.py embeddinggemma --model-dir "$env:USERPROFILE\cephalon-data\models\embeddinggemma-2-text-270m-q8_0"
+   ```
+
+3. For full reranking, follow the [Jina setup instructions](docs/rag/operations.md#retrieval-setup). The worker requires `uv`. Building its helper requires Git, CMake, a C++ compiler and the Vulkan SDK. Use `.\.venv\Scripts\python.exe` in place of `py -3.14` in those commands. Without Jina, Cephalon can still retrieve passages and shows **Without reranking**.
+
+4. Run `cargo run --locked`. Check **Settings → Index** for retrieval status, then choose **Start Qwen**. Use **Settings → Model → Stop Qwen** to release its memory while keeping the library open.
+
+5. Import [the example support policy](docs/demo-files/support-policy.md). When the document is ready, ask “What is the target for P2 when a model fails to load?” Select the citation and check that the table says **1 business day**.
+
+For a repeatable check with installed models and a temporary database, run `.\.venv\Scripts\python.exe scripts\smoke_qwen.py`.
+
+## Everyday use
+
+Press **Ctrl+P** to search all 13 panels. **Balanced** is the default effort. Choose [Research](docs/rag/adaptive-research.md) to look for missing evidence and disagreements across selected papers.
+
+| Task | Where to go |
+| --- | --- |
+| Check a claim | **Support** shows claim verdicts and individual citation checks when available. Read the original evidence before relying on an answer. |
+| Inspect a citation | In **Sources**, open the [PDF preview](docs/rag/pdf-recovery.md) and select **Expand page** for the [reader](docs/screenshots/reader.png). Page Up and Page Down browse nearby pages. Alt+J returns to the cited passage. |
+| Compare studies | Select papers in **Library**, create a review in **Reviews**, then choose **Compare** to [align methods, findings and limitations](docs/screenshots/comparison.png). A completed review can prepare a comparison question for 2–10 current papers. |
+| Write a report | Add a quote or answer to **Report**. Ctrl+S saves a new file. [Unsaved drafts](docs/rag/research-workspace.md#prepare-a-report) recover from local plaintext after a restart. |
+| Find an older chat | Open **Chats** or **View archive**. The filter searches loaded titles. **Load older chats** extends the search. |
+
+Private chat skips saved history and local traces. The shared report is unavailable in a private chat. Deleting a conversation leaves quotes already copied into a report or export intact.
 
 ## What it does
 
-- Compares up to ten selected papers in [Research mode](docs/rag/adaptive-research.md), checks for missing evidence and flags differences in study conditions.
-- Opens [PDF passages and figures](docs/rag/pdf-recovery.md) and can send a confirmed crop to a local vision model. The reading stays separate from cited evidence.
-- Collects quotes and cited answers in an editable [Markdown research report](docs/rag/research-workspace.md) and exports BibTeX for reference managers.
-- Imports common office, text, data, and PDF files into a searchable local library.
-- Preserves useful PDF provenance, including pages, layout, tables, captions, and bounding boxes when available.
-- Combines semantic and keyword search, then shows sources and retrieval diagnostics alongside answers.
-- Validates evidence and claim coverage before presenting citations.
-- Keeps chat generation separate from document retrieval, so you stay in control of the chat GGUF and llama.cpp server.
-- Provides a focused desktop workflow: library, chat, sources, trace, health, evaluations, settings, and local model management.
+I built Cephalon to research a large collection of scientific and technical papers. These retrieval and verification steps help trace an answer back to its source.
+
+- **Hybrid retrieval** — Semantic search finds passages with similar meaning, while SQLite FTS5 finds exact terms. Cephalon keeps the result sets independent, combines their ranks, and preserves strong candidates from either path.
+- **Full-set reranking** — Jina v3.5 scores the complete fused candidate set. Cephalon then selects the final context without discarding a useful passage too early.
+- **Hierarchical context assembly** — Cephalon retrieves precise child chunks first, then adds bounded sibling or parent context when it improves completeness. The original child remains the citation anchor. See [HiChunk](https://arxiv.org/abs/2509.11552).
+- **Layout-aware PDF evidence** — Text can be expanded to related headings, captions, tables, figures, and cross-page continuations. This avoids treating every block as unrelated. See [LAD-RAG: Layout-Aware Dynamic RAG framework](https://arxiv.org/abs/2510.07233).
+- **Coverage-aware evidence control** — Cephalon breaks a question into concrete evidence needs and selects sources that cover them. Thorough can run one targeted follow-up search. Research can run up to four follow-up searches. See [S2G-RAG](https://arxiv.org/abs/2604.23783).
+- **Claim checks** — Cited claims are checked for missing support, contradictions, negation errors, and incorrect numbers or units. Thorough and Research modes can audit the draft and repair it once. See [OpenScholar](https://arxiv.org/abs/2411.14199) and [RAGChecker](https://arxiv.org/abs/2408.08067).
+- **Structured table reasoning** — PDF, CSV, and XLSX tables retain row, column, cell, and location data. Cephalon can run bounded lookups, filters, comparisons, and arithmetic, then cite and recheck the exact cells used. See [T-RAG](https://arxiv.org/abs/2203.16714) and [T²-RAGBench](https://arxiv.org/abs/2506.12071).
+- **Exact provenance and retrieval traces** — Citations point to stable source chunks with page, layout, bounding-box, table-cell, and asset details when available. The Sources and Trace views show what was retrieved, reranked, selected, and verified.
 
 ## Local models
 
@@ -54,44 +87,6 @@ Qwen remains the default. See [optional model setup](docs/rag/operations.md#opti
 EmbeddingGemma 2 uses the pinned text-only Q8_0 [Unsloth GGUF conversion](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) of [Google's model](https://huggingface.co/google/embeddinggemma-2). Jina v3.5 uses a pinned [official GGUF snapshot](https://huggingface.co/jinaai/jina-reranker-v3.5-GGUF). Install manifests record immutable revisions and hashes. Queries use `task: search result | query: ` and indexed passages use `title: none | text: `. The embedder runs without a vision or audio projector.
 
 Review each model repository's license before distributing its files.
-
-## Quick start
-
-The desktop app supports Windows and Linux. You can open the workspace and inspect saved material before installing models. The commands use PowerShell. See [retrieval operations](docs/rag/operations.md) for the current model setup.
-
-1. Install Rust via rustup and Python 3.14. The workspace pins Rust 1.100.1.
-
-2. Install Cephalon dependencies:
-
-   ```powershell
-   py -3.14 -m venv .venv
-   .\.venv\Scripts\python.exe scripts\setup_python.py
-   ```
-
-3. Install the pinned chat model and runtime, then follow [retrieval setup](docs/rag/operations.md#retrieval-setup) for EmbeddingGemma and Jina.
-
-   ```powershell
-   .\.venv\Scripts\python.exe scripts\setup_retrieval_models.py qwen
-   .\.venv\Scripts\python.exe scripts\setup_retrieval_models.py llama
-   ```
-
-4. Run `cargo run` from the repository root. Choose **Start Qwen** in the workspace. Use **Settings → Model → Stop Qwen** to release its memory while keeping your library open.
-
-5. Import [the example support policy](docs/demo-files/support-policy.md) and ask “What is the target for P2 when a model fails to load?” The answer should cite the row containing **1 business day**. Open **Sources** to check the excerpt. Current PDF citations can also open the page and highlight a matching region. If upgrading, choose **Reindex stale** to rebuild older chunks with intact Markdown rows.
-
-For a repeatable check with installed models and an isolated temporary database, run `.\.venv\Scripts\python.exe scripts\smoke_qwen.py`.
-
-## Everyday use
-
-For the best results:
-
-1. Import the documents that should be treated as your reference set.
-2. Reindex after installing or changing the retrieval models, or after changing the chunking configuration or document collection.
-3. Ask focused questions when source precision matters. Request citations when the wording must be auditable.
-4. Use **Sources** or the source drawer to jump from an answer to the exact document chunk and provenance. Open **Trace** to examine the retrieval process.
-5. Treat weak or unsupported results as a prompt to refine the question or inspect the retrieved evidence rather than as a confident answer.
-
-Saved conversations remain on your computer and are used only as searchable chat history and optional conversation context, not as model training data.
 
 ## Runtime separation
 
@@ -135,7 +130,7 @@ The default model folder contains the following installations.
 
 Install models explicitly. The startup checks use local files, and Qwen’s SHA-256 digest is verified before launch.
 
-Common configuration overrides:
+The following variables override the defaults.
 
 | Variable                               | Purpose                                         | Default                   |
 | -------------------------------------- | ----------------------------------------------- | ------------------------- |
@@ -145,7 +140,7 @@ Common configuration overrides:
 | `CEPHALON_LLAMA_SERVER_URL` | Opt into an external chat server on first launch | Unset |
 | `CEPHALON_LLAMA_SERVER_CONTEXT_TOKENS` | Chat model context limit override               | Detected when available   |
 | `CEPHALON_EMBEDDER_DEVICE`             | llama.cpp device selection, e.g. `Vulkan0`     | Auto-selected GPU         |
-| `CEPHALON_EMBEDDER_GPU_LAYERS`         | Embedding layers offloaded to GPU; 0 for CPU  | `99`                      |
+| `CEPHALON_EMBEDDER_GPU_LAYERS`         | Embedding layers offloaded to GPU, 0 for CPU  | `99`                      |
 | `CEPHALON_EMBEDDER_LLAMA_SERVER_BIN`   | Shared Qwen and embedding executable  | data/runtimes/llama-b11456-vulkan/llama-server |
 | `CEPHALON_RERANKER_PYTHON_BIN`         | Isolated Jina NumPy/tokenizers executable       | `runtimes/jina35-python`         |
 | `CEPHALON_RERANKER_LLAMA_EMBEDDING_BIN` | Pinned PR #26286 Vulkan helper | Versioned Jina runtime |
@@ -153,7 +148,7 @@ Common configuration overrides:
 | `CEPHALON_RERANKER_GPU_LAYERS` | Jina GPU offload layers | `99` |
 | `CEPHALON_RERANKER_MAX_CONTEXT_TOKENS` | Maximum listwise prompt tokens | `32768` |
 
-Set environment variables before launching Cephalon. For example:
+Set environment variables in the shell that launches Cephalon.
 
 ```powershell
 $env:CEPHALON_EMBEDDER_DEVICE="Vulkan0"
@@ -180,10 +175,10 @@ See [native-frontend.md](docs/native-frontend.md) for the dependency and packagi
 | Task                                    | Windows command                                    |
 | --------------------------------------- | -------------------------------------------------- |
 | Run the native desktop application      | `cargo run`                                         |
-| Run only the Python backend             | `py -3.14 python\main.py`                          |
+| Run only the Python backend             | `.\.venv\Scripts\python.exe python\main.py`                          |
 | Check the native GPUI Kit application   | `cargo check`                                       |
 | Build the native release                | `cargo build --release`                             |
-| Build the packaged desktop directory    | `py -3.14 scripts\build_release.py`                |
+| Build the packaged desktop directory    | `.\.venv\Scripts\python.exe scripts\build_release.py`                |
 
 The packaged application includes the Python backend and setup tools. Follow the [first launch instructions](LOCAL_STARTUP_NOTES.md) to install model weights, llama.cpp and the isolated Jina environment.
 
@@ -228,12 +223,13 @@ All endpoints are local by default and are served from `http://127.0.0.1:8765`.
 
 ## Validation
 
-Run the complete validation suite before packaging or submitting substantial changes:
+Run these checks before packaging or submitting substantial changes. See [local UI checks](docs/native-frontend.md#local-ui-checks) for the Windows screenshot comparison.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest python -q
-cargo fmt --check
+cargo fmt --all --check
 cargo check --locked
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 

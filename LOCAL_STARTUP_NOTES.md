@@ -11,7 +11,7 @@ From the extracted release folder, run `cephalon-launch.cmd` on Windows or `./ce
 
 ## Scientific research
 
-Qwen text chat is the default. See [optional local models](docs/rag/operations.md#optional-local-models) for AstaBrief 8B and Qwen Vision. Both are separate downloads. Choose **Reindex stale** after this upgrade to recover PDF line locations and figure links. For a comparison, select 2–10 current papers and use [Research mode](docs/rag/research-workspace.md). Check all OCR measurements against the original scan.
+Qwen text chat is the default. See [optional local models](docs/rag/operations.md#optional-local-models) for AstaBrief 8B and Qwen Vision. Both are separate downloads. Choose **Settings → Index → Reindex stale** after this upgrade to recover PDF line locations and figure links. For a comparison, select 2–10 current papers and use [Research mode](docs/rag/research-workspace.md). Check all OCR measurements against the original scan.
 
 ## Install and start Qwen
 
@@ -23,21 +23,21 @@ python scripts/setup_retrieval_models.py qwen
 python scripts/setup_retrieval_models.py llama
 ```
 
-If you have the pinned files locally, follow the [offline installation steps](docs/rag/operations.md#install-local-qwen). Open **Settings → Chat model → Local Qwen**, choose **Check installation** if shown, then **Start Qwen**. The model loads on demand with an 8,192-token context and reasoning disabled. The context includes the question, chat history, evidence and answer.
+If you have the pinned files locally, follow the [offline installation steps](docs/rag/operations.md#install-local-qwen). Open **Settings → Model → Local Qwen**, choose **Check installation** if shown, then **Start Qwen**. The model loads on demand with an 8,192-token context and reasoning disabled. The context includes the question, chat history, evidence and answer.
 
 ## Set up document retrieval
 
 Follow the [retrieval setup guide](docs/rag/operations.md#retrieval-setup) for EmbeddingGemma and Jina. They run separately from Qwen. The isolated Jina worker needs `uv`. Building its pinned runtime also requires Git, CMake, a C++ toolchain and the Vulkan SDK.
 
-Restart Cephalon after installing retrieval runtimes. Check each component in Settings before importing a folder. If Jina fails, keyword search remains available and hybrid search can continue with reduced ranking quality. Use **Reindex stale** to check file hashes and update changed files.
+Restart Cephalon after installing retrieval runtimes. Check each component under **Settings → Index** before importing a folder. If Jina fails, keyword search remains available and hybrid search can continue with reduced ranking quality. Use **Reindex stale** to check file hashes and update changed files.
 
 ## Use your own chat server
 
-Choose **Settings → Chat model → External server**, enter your llama.cpp endpoint and context limit, select **Save external endpoint**, then **Connect**. A remote server receives the text you send for inference. Review its address before confirming. To switch back, select **Local Qwen → Reset to recommended Qwen**. Switching chat models does not require reindexing.
+Choose **Settings → Model → External server**, enter your llama.cpp endpoint and context limit, select **Save external endpoint**, then **Connect**. A remote server receives the text you send for inference. Review its address before confirming. To switch back, select **Local Qwen → Reset to recommended Qwen**. Switching chat models does not require reindexing.
 
 ## Use a cloud model
 
-Choose **Settings → Chat model → Cloud API**. Select **OpenAI** or **Compatible API**, enter a model ID and review the destination. Select **Review and enter key…**, enter your provider API key, then choose **Allow and save → Connect**. Enter the key again after restarting Cephalon.
+Choose **Settings → Model → Cloud API**. Select **OpenAI** or **Compatible API**, enter a model ID and review the destination. Select **Review and enter key…**, enter your provider API key, then choose **Allow and save → Connect**. Enter the key again after restarting Cephalon.
 
 The provider can charge for requests and receives your questions, history, filenames and selected excerpts, including in private chats. Search stays local. See [Cloud chat](docs/rag/operations.md#cloud-chat) for requirements and troubleshooting.
 
