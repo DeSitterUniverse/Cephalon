@@ -118,7 +118,7 @@ fn authenticated_offline_workspace(cx: &mut TestAppContext) {
         })
         .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while app.read_with(cx, |app, _| !app.qwen_missing())
+        while app.read_with(cx, |app, _| !app.local_model_missing())
             && std::time::Instant::now() < deadline
         {
             cx.run_until_parked();
@@ -131,9 +131,9 @@ fn authenticated_offline_workspace(cx: &mut TestAppContext) {
             assert!(server.managed && !server.allow_remote);
             assert_eq!(server.model_name, super::chat_model::QWEN_NAME);
             assert_eq!(server.context_tokens, Some(8192));
-            assert!(state.qwen_missing());
+            assert!(state.local_model_missing());
             assert!(state.data.models.active_model.is_none());
-            assert!(window.try_find("copy-qwen-command").is_some());
+            assert!(window.try_find("copy-model-command").is_some());
             assert!(window.try_find("server-url").is_none());
         })
         .unwrap();
@@ -157,9 +157,9 @@ fn qwen_setup_is_explicit_and_external_servers_are_opt_in(cx: &mut TestAppContex
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(app.read(cx).model_action_label(), "Set up Qwen");
-        assert!(window.try_find("copy-qwen-command").is_some());
+        assert!(window.try_find("copy-model-command").is_some());
         assert!(window.try_find("load-model").is_none());
-        assert!(window.try_find("stop-qwen").is_none());
+        assert!(window.try_find("stop-local-model").is_none());
         assert!(window.try_find("server-url").is_none());
         window.click("choose-external", cx);
         assert!(window.try_find("server-url").is_some());
@@ -178,9 +178,16 @@ fn qwen_setup_is_explicit_and_external_servers_are_opt_in(cx: &mut TestAppContex
         window.render_frame(cx);
         assert_eq!(app.read(cx).model_action_label(), "Start Qwen");
         assert!(window.try_find("load-model").is_some());
-        assert!(window.try_find("stop-qwen").is_none());
-        assert!(window.try_find("copy-qwen-command").is_none());
+        assert!(window.try_find("stop-local-model").is_none());
+        assert!(window.try_find("copy-model-command").is_none());
         assert!(app.read(cx).data.models.active_model.is_none());
+        window.click("qwen-vision", cx);
+        assert!(window.try_find("apply-qwen-vision").is_some());
+        assert!(window.try_find("load-model").is_none());
+        assert_eq!(app.read(cx).local_model(), crate::api::ManagedModel::Qwen);
+        window.click("qwen-vision", cx);
+        assert!(window.try_find("apply-qwen-vision").is_none());
+        assert!(window.try_find("load-model").is_some());
         app.update(cx, |app, cx| {
             app.data.server.as_mut().unwrap().managed = false;
             app.data.models.llama_backend = None;
@@ -201,9 +208,73 @@ fn qwen_setup_is_explicit_and_external_servers_are_opt_in(cx: &mut TestAppContex
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.try_find("stop-qwen").is_none());
+        assert!(window.try_find("stop-local-model").is_none());
         window.click("choose-external", cx);
-        assert!(window.try_find("stop-qwen").is_none());
+        assert!(window.try_find("stop-local-model").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn astabrief_switch_requires_an_explicit_local_selection(cx: &mut TestAppContext) {
+    use crate::api::ManagedModel;
+    use serde_json::json;
+    use std::{io::Write, net::TcpListener};
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    let (handle, app) = workspace(cx, 1440., 960.);
+    app.update(cx, |app, cx| {
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.data.server = Some(super::LlamaServerSettings {
+            managed: true,
+            ..Default::default()
+        });
+        app.panel = super::Panel::Settings;
+        app.right_open = true;
+        cx.notify();
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choose-astabrief", cx);
+        assert_eq!(app.read(cx).local_model(), ManagedModel::Qwen);
+        assert!(server.accept().is_err());
+        assert!(window.try_find("load-model").is_none());
+        window.click("use-astabrief", cx);
+    })
+    .unwrap();
+    let (mut stream, request, body) = loopback_request(cx, &server);
+    assert_eq!(request, "PUT /models/server");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({"managed":true, "managed_model":"astabrief"})
+    );
+    let saved = json!({"managed":true, "managed_model":"astabrief", "context_tokens":8192,
+        "model_name":"AstaBrief 8B Q4_K_M"});
+    let response = saved.to_string();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+    let missing = json!({"llama_backend":{"managed":true, "managed_model":"astabrief",
+        "server_status":"missing", "model_installed":false, "runtime_installed":true}});
+    serve_json_requests(
+        cx,
+        &server,
+        [
+            ("GET /health", "200 OK", &missing),
+            ("GET /models", "200 OK", &missing),
+            ("GET /models/server", "200 OK", &saved),
+        ],
+    );
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).model_action_label(), "Set up AstaBrief");
+        assert!(window.try_find("copy-model-command").is_some());
+        assert!(window.try_find("load-model").is_none());
+        window.click("choose-qwen", cx);
+        assert!(window.try_find("restore-qwen").is_some());
+        assert_eq!(app.read(cx).local_model(), ManagedModel::AstaBrief);
+        assert!(server.accept().is_err());
     })
     .unwrap();
 }
@@ -551,14 +622,14 @@ fn local_qwen_stop_waits_for_confirmation_and_allows_restart(cx: &mut TestAppCon
     });
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find("stop-qwen").disabled(), Some(true));
+        assert_eq!(window.find("stop-local-model").disabled(), Some(true));
         app.update(cx, |app, cx| {
             app.is_typing = false;
             cx.notify();
         });
         window.render_frame(cx);
         window.click("choose-external", cx);
-        assert!(window.try_find("stop-qwen").is_none());
+        assert!(window.try_find("stop-local-model").is_none());
         window.click("choose-qwen", cx);
     })
     .unwrap();
@@ -567,21 +638,21 @@ fn local_qwen_stop_waits_for_confirmation_and_allows_restart(cx: &mut TestAppCon
     let unload = "POST /models/unload";
     for (action, route, status, response, expected) in [
         (
-            "stop-qwen",
+            "stop-local-model",
             unload,
             "409 Conflict",
             &json!({"detail":"Busy"}),
             &running,
         ),
         (
-            "stop-qwen",
+            "stop-local-model",
             unload,
             "200 OK",
             &json!({"status":"unexpected"}),
             &running,
         ),
         (
-            "stop-qwen",
+            "stop-local-model",
             unload,
             "200 OK",
             &json!({"status":"stopped"}),
@@ -600,8 +671,8 @@ fn local_qwen_stop_waits_for_confirmation_and_allows_restart(cx: &mut TestAppCon
             window.click(action, cx);
             assert!(app.read(cx).chat_model.busy());
             assert_eq!(window.find("choose-external").disabled(), Some(true));
-            if action == "stop-qwen" {
-                assert_eq!(window.find("stop-qwen").disabled(), Some(true));
+            if action == "stop-local-model" {
+                assert_eq!(window.find("stop-local-model").disabled(), Some(true));
                 assert_eq!(app.read(cx).model_status, super::ModelStatus::Connected);
                 assert!(app.read(cx).data.models.active_model.is_some());
                 assert_eq!(app.read(cx).model_action_label(), "Stopping…");
@@ -629,11 +700,14 @@ fn local_qwen_stop_waits_for_confirmation_and_allows_restart(cx: &mut TestAppCon
                 assert!(state.data.models.active_model.is_none());
                 assert!(state.data.health.as_ref().unwrap().active_model.is_none());
                 assert!(state.data.models.active_context_tokens.is_none());
-                assert!(window.try_find("stop-qwen").is_none());
+                assert!(window.try_find("stop-local-model").is_none());
             } else {
                 assert_eq!(state.model_status, super::ModelStatus::Connected);
                 assert!(state.data.models.active_model.is_some());
-                assert!(!window.find("stop-qwen").disabled().unwrap_or_default());
+                assert!(!window
+                    .find("stop-local-model")
+                    .disabled()
+                    .unwrap_or_default());
             }
         })
         .unwrap();
@@ -961,6 +1035,583 @@ fn send_page_png(mut stream: std::net::TcpStream, highlighted: bool) {
 }
 
 #[gpui_kit::test]
+fn filtered_review_prepares_only_current_papers_and_never_auto_sends(cx: &mut TestAppContext) {
+    use serde_json::json;
+    use std::io::Write;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    let (handle, app) = workspace(cx, 1500., 960.);
+    let docs = ["b", "a", "c"];
+    let mut review = json!({"id":"three", "question":"throughput", "status":"completed","completed":3, "total":3});
+    let history = json!({"reviews":[review.clone()]});
+    review["rows"] = json!(docs.map(|id| json!({
+        "doc_id":id,"doc_name":id,"document_version":"v","index_generation":"g",
+        "cells":{
+            "method":{"status":"sufficient"},
+            "result":{"status":if id=="c" {"sufficient"} else {"missing"}},
+            "limitation":{"status":"missing"}
+        }
+    })));
+    app.update(cx, |app, cx| {
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.data.documents = docs
+            .map(|id| super::Document {
+                id: id.into(),
+                name: id.into(),
+                status: "ready".into(),
+                chunks: 1,
+                content_hash: Some("v".into()),
+                active_generation: Some("g".into()),
+                ..Default::default()
+            })
+            .to_vec();
+        app.invalidate_document_views();
+        app.set_input_text(super::InputTarget::Composer, "unfinished", cx);
+        app.choose_panel(super::Panel::Reviews, cx);
+    });
+    serve_json_requests(cx, &server, [("GET /reviews", "200 OK", &history)]);
+    wait_for_button(cx, handle, "review-three");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("review-three", cx)
+    })
+    .unwrap();
+    serve_json_requests(cx, &server, [("GET /reviews/three", "200 OK", &review)]);
+    wait_for_button(cx, handle, "draft-comparison");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("review-topic-Findings", cx);
+        window.click("review-filter-Gaps", cx);
+        assert_eq!(
+            window.find("draft-comparison").label(),
+            Some("Draft comparison · 2 papers")
+        );
+        window.click("draft-comparison", cx);
+        assert_eq!(
+            app.read(cx).input_text(super::InputTarget::Composer, cx),
+            "unfinished"
+        );
+        app.update(cx, |app, cx| {
+            app.set_input_text(super::InputTarget::Composer, "", cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("draft-comparison", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.response_effort, super::Effort::Research);
+        assert_eq!(app.research.scope, super::Scope::Selected);
+        assert_eq!(
+            app.research.document_ids(&app.data),
+            Ok(Some(vec!["a".into(), "b".into()]))
+        );
+        let question = app.input_text(super::InputTarget::Composer, cx);
+        assert!(question.contains("findings") && question.contains("throughput"));
+        assert!(!app.is_typing);
+        assert!(server.accept().is_err());
+    });
+
+    let edited = "Compare throughput under the same conditions.";
+    app.update(cx, |app, cx| {
+        app.data.models.active_model = Some("local".into());
+        app.model_status = super::ModelStatus::Connected;
+        app.data.retrieval = Some(
+            serde_json::from_value(json!({
+                "embedder":{"installed":true, "verified":true, "runtime":{"status":"running"}}
+            }))
+            .unwrap(),
+        );
+        app.set_input_text(super::InputTarget::Composer, edited, cx);
+    });
+    // Composer edits are deferred to a window update. Dispatch Send on the
+    // following event, just as a real edit followed by a click would be.
+    cx.run_until_parked();
+    app.update(cx, |app, cx| {
+        assert_eq!(app.input_text(super::InputTarget::Composer, cx), edited);
+        assert_eq!(app.send_blocker(), None);
+        app.data.documents[0].active_generation = Some("reindexed".into());
+        assert!(app
+            .send_blocker()
+            .unwrap()
+            .contains("Reviewed papers changed"));
+        app.send_message(cx);
+        assert!(!app.is_typing);
+        assert_eq!(app.input_text(super::InputTarget::Composer, cx), edited);
+        app.data.documents[0].active_generation = Some("g".into());
+        app.data.documents[1].content_hash = Some("replaced".into());
+        assert!(app.research.document_ids(&app.data).is_err());
+        app.data.documents[1].content_hash = Some("v".into());
+        app.send_message(cx);
+        assert!(app.is_typing);
+    });
+    // A change after the UI check can still be caught by the backend.
+    let (mut stream, route, body) = loopback_request(cx, &server);
+    assert_eq!(route, "POST /query");
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(request["prompt"], edited);
+    assert_eq!(request["document_ids"], json!(["a", "b"]));
+    assert_eq!(
+        request["expected_document_versions"],
+        json!([
+            {"document_id":"a", "content_hash":"v", "active_generation":"g"},
+            {"document_id":"b", "content_hash":"v", "active_generation":"g"}
+        ])
+    );
+    let error = json!({"detail":"Reviewed papers changed"}).to_string();
+    write!(stream, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len()).unwrap();
+    serve_json_requests(cx, &server, [("GET /conversations", "200 OK", &json!({}))]);
+    app.update(cx, |app, cx| {
+        assert!(!app.is_typing);
+        assert_eq!(app.input_text(super::InputTarget::Composer, cx), edited);
+        app.data.documents[1].content_hash = Some("replaced".into());
+        assert!(app.research.document_ids(&app.data).is_err());
+        app.research.toggle("a".into());
+        assert!(app.research.review_versions.is_none());
+        assert_eq!(
+            app.research.document_ids(&app.data),
+            Ok(Some(vec!["b".into()]))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn research_requires_documents_preserves_depth_and_streams_progress(cx: &mut TestAppContext) {
+    let (window, app) = workspace(cx, 760., 580.);
+    app.update(cx, |app, cx| {
+        app.data.models.active_model = Some("local".into());
+        app.model_status = super::ModelStatus::Connected;
+        app.research.scope = super::Scope::Chat;
+        cx.notify();
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).response_effort.key(), "balanced");
+        window.click("effort-research", cx);
+        assert_eq!(app.read(cx).response_effort.key(), "research");
+        assert_eq!(app.read(cx).retrieval_scope, "high");
+        assert!(app
+            .read(cx)
+            .send_blocker()
+            .unwrap()
+            .contains("document scope"));
+        assert_eq!(app.read(cx).research.scope, super::Scope::Chat);
+        window.click("effort-quick", cx);
+        assert!(app.read(cx).send_blocker().is_none());
+        assert_eq!(app.read(cx).retrieval_scope, "low");
+        window.click("advanced-search", cx);
+        window.click("effort-research", cx);
+        assert_eq!(app.read(cx).retrieval_scope, "low");
+        app.update(cx, |app, cx| {
+            app.messages = vec![super::ChatMessage::from(&crate::api::StoredMessage {
+                id: "answer".into(),
+                role: "assistant".into(),
+                ..Default::default()
+            })];
+            app.messages[0].streaming = true;
+            app.is_typing = true;
+            app.apply_query_event(
+                crate::api::QueryEvent::Phase(serde_json::json!({
+                    "phase":"research_searching", "round":1, "limit":3, "target":"Methods"
+                })),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(app.read(cx).response_phase.ends_with("1 of 3 · Methods"));
+        assert_eq!(window.find("effort-balanced").disabled(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn research_inspection_tracks_the_claim_and_saved_pdf_version(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    let (window, app) = workspace(cx, 1512., 960.);
+    app.update(cx, |app, cx| {
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.data.documents = vec![super::Document {
+            id:"trial".into(), name:"Trial".into(), path:"Trial.pdf".into(), status:"ready".into(),
+            chunks:1, content_hash: Some("saved".into()), active_generation: Some("idx".into()),
+            ..Default::default()
+        }];
+        app.invalidate_document_views();
+        app.messages = vec![super::ChatMessage::from(&crate::api::StoredMessage {
+            id: "answer".into(), role: "assistant".into(), content: "Estimate [[src:S2]]".into(),
+            meta: Some(json!({
+                "evidence_ledger":{"research":{"status":"budget","rounds":[{}],"studies":[
+                    {"title":"Trial","cells":{"result":{"status":"located","source_ids":["S2","S9"]}}}
+                ]}},
+                "support":{"claim_validation":{"claims":[
+                    {"text":"Estimate", "entailment_status":"entailed", "source_ids":["S2"]}
+                ]}}
+            })),
+            sources:vec![super::SourceChunk {
+                doc_id:"trial".into(), doc_name:"Trial".into(), source_id:Some("S2".into()), chunk_id:"second".into(),
+                page_number:Some(5), document_version:Some("saved".into()), provenance:json!({"index_generation":"idx"}),
+                evidence_text:Some("Estimate".into()), bounding_box:Some(vec![1.,2.,3.,4.]), ..Default::default()
+            }],
+            ..Default::default()
+        })];
+        cx.notify();
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("message-support-0", cx);
+        assert!(window.try_find("study-0-0-0").is_some());
+        assert!(window.try_find("study-0-0-1").is_none());
+        window.click("claim-0-S2", cx);
+        assert_eq!(app.read(cx).panel, super::Panel::Sources);
+    })
+    .unwrap();
+    let (stream, route, body) = loopback_request(cx, &server);
+    assert_eq!(route, "POST /documents/trial/page-preview");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({
+            "document_version":"saved","index_generation":"idx","page_number":5,"bounding_box":[1.,2.,3.,4.]
+        })
+    );
+    send_page_png(stream, true);
+    wait_for_button(cx, window, "expand-page");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("back-to-support", cx);
+        assert_eq!(app.read(cx).panel, super::Panel::Support);
+        assert!(window.try_find("claim-0-S2").is_some());
+        app.update(cx, |app, cx| {
+            app.data.documents[0].active_generation = Some("changed".into());
+            app.invalidate_document_views();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("study-0-0-0", cx);
+        assert!(window.try_find("citation-copy").is_some());
+        assert!(window.try_find("preview-page").is_none());
+        assert!(server.accept().is_err());
+    })
+    .unwrap();
+}
+
+fn vision_workspace(
+    cx: &mut TestAppContext,
+    configure: impl FnOnce(&mut super::SourceChunk),
+) -> (
+    std::net::TcpListener,
+    WindowHandle<Root>,
+    Entity<super::NativeApp>,
+) {
+    use serde_json::json;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (handle, app) = workspace(cx, 1420., 980.);
+    app.update(cx, |app, cx| {
+        app.api = super::ApiClient::new(format!("http://{}", server.local_addr().unwrap()));
+        app.data.documents = vec![super::Document {
+            id: "study".into(),
+            name: "Study".into(),
+            path: "Study.pdf".into(),
+            status: "ready".into(),
+            chunks: 1,
+            content_hash: Some("revision".into()),
+            active_generation: Some("generation".into()),
+            ..Default::default()
+        }];
+        app.invalidate_document_views();
+        app.messages = vec![super::ChatMessage::from(&crate::api::StoredMessage {
+            id: "answer".into(),
+            role: "assistant".into(),
+            content: "Text [[src:S1]]".into(),
+            sources: vec![super::SourceChunk {
+                doc_id: "study".into(),
+                doc_name: "Study".into(),
+                source_id: Some("S1".into()),
+                chunk_id: "first".into(),
+                page_number: Some(2),
+                document_version: Some("revision".into()),
+                provenance: json!({"index_generation":"generation"}),
+                evidence_text: Some("Private excerpt".into()),
+                bounding_box: Some(vec![8., 16., 28., 32.]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })];
+        configure(&mut app.messages[0].sources[0]);
+        app.show_evidence(Some("answer".into()), 0, cx);
+    });
+    (server, handle, app)
+}
+
+#[gpui_kit::test]
+fn local_vision_sends_only_the_confirmed_region_and_keeps_the_answer_unchanged(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::WindowExt;
+    use serde_json::json;
+    use std::io::Write;
+    let (server, handle, app) = vision_workspace(cx, |_| {});
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("preview-page", cx);
+    })
+    .unwrap();
+    let (stream, _, _) = loopback_request(cx, &server);
+    send_page_png(stream, true);
+    wait_for_button(cx, handle, "expand-page");
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(window.try_find("read-region").is_none());
+        app.update(cx, |app, cx| {
+            app.data.health = Some(
+                serde_json::from_value(json!({
+                    "local_vision":{"configured":true,"model":"scientific-vision","port":8177}
+                }))
+                .unwrap(),
+            );
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("read-region", cx);
+        assert!(window.has_active_dialog(cx));
+        window.within("dialog").click("cancel", cx);
+        assert!(server.accept().is_err());
+        window.click("read-region", cx);
+        assert!(server.accept().is_err());
+        window.within("dialog").click("ok", cx);
+    })
+    .unwrap();
+    let (mut stream, route, body) = loopback_request(cx, &server);
+    assert_eq!(route, "POST /documents/study/read-region");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({
+            "document_version":"revision","index_generation":"generation","page_number":2,
+            "bounding_box":[8.,16.,28.,32.],"confirm_local":true,"expected_model":"scientific-vision","expected_port":8177
+        })
+    );
+    let response=json!({"interpretation":"generated [[src:S7]]", "model":"scientific-vision", "verified":false,
+        "page_number":2, "bounding_box":[8.,16.,28.,32.]}).to_string();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+    wait_for_button(cx, handle, "discard-reading");
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(app.read(cx).messages[0].content, "Text [[src:S1]]");
+        assert_eq!(
+            app.read(cx).messages[0].sources[0].quote(),
+            "Private excerpt"
+        );
+        window.click("hide-page", cx);
+        assert!(window.try_find("discard-reading").is_none());
+        assert!(window.try_find("read-region").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn view_figure_requires_its_own_consent_and_never_replaces_the_citation(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt;
+    use serde_json::json;
+    use std::io::Write;
+
+    let (server, handle, app) = vision_workspace(cx, |source| {
+        source.provenance["evidence_spans"] = json!([{
+            "resolution":"exact", "chunk_id":"first", "page_number":2,
+            "evidence_start":0, "evidence_end":15, "bounding_box":[8,16,28,32]
+        }]);
+        source.provenance["asset_ids"] = json!(["plot"]);
+        source.assets = vec![json!({
+            "asset_id":"plot", "caption":"Figure 1. Throughput", "mime_type":"image/png",
+            "page_number":3, "bounding_box":[80,110.5,230,340], "url":"/documents/study/assets/plot"
+        })];
+    });
+    app.update(cx, |app, cx| {
+        app.data.health = Some(
+            serde_json::from_value(json!({
+                "local_vision":{"configured":true,"model":"scientific-vision","port":8177}
+            }))
+            .unwrap(),
+        );
+        cx.notify();
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("read-region").is_none());
+        assert!(server.accept().is_err());
+        window.click("view-figure-0", cx);
+    })
+    .unwrap();
+    let (stream, route, body) = loopback_request(cx, &server);
+    assert_eq!(route, "POST /documents/study/page-preview");
+    let mut figure = json!({
+        "document_version":"revision", "index_generation":"generation",
+        "page_number":3, "bounding_box":[80.,110.5,230.,340.]
+    });
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        figure
+    );
+    send_page_png(stream, true);
+    wait_for_button(cx, handle, "read-region");
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(window.try_find("view-cited-page").is_some());
+        assert!(server.accept().is_err());
+        window.click("read-region", cx);
+        assert!(window.has_active_dialog(cx));
+        assert!(server.accept().is_err());
+        window.within("dialog").click("ok", cx);
+    })
+    .unwrap();
+    let (mut stream, route, body) = loopback_request(cx, &server);
+    assert_eq!(route, "POST /documents/study/read-region");
+    figure["confirm_local"] = json!(true);
+    figure["expected_model"] = json!("scientific-vision");
+    figure["expected_port"] = json!(8177);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        figure
+    );
+    let reading = json!({"interpretation":"Unverified plot", "model":"scientific-vision",
+        "verified":false, "page_number":3, "bounding_box":figure["bounding_box"]})
+    .to_string();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reading}", reading.len()).unwrap();
+    wait_for_button(cx, handle, "discard-reading");
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(app.read(cx).messages[0].content, "Text [[src:S1]]");
+        let source = &app.read(cx).messages[0].sources[0];
+        assert_eq!(source.location(), "p. 2");
+        assert_eq!(source.quote(), "Private excerpt");
+        window.click("view-cited-page", cx);
+        assert!(window.try_find("discard-reading").is_none());
+    })
+    .unwrap();
+    let (stream, route, body) = loopback_request(cx, &server);
+    assert_eq!(route, "POST /documents/study/page-preview");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({
+            "document_version":"revision", "index_generation":"generation",
+            "page_number":2, "bounding_box":[8.,16.,28.,32.]
+        })
+    );
+    send_page_png(stream, true);
+    wait_for_button(cx, handle, "read-region");
+    assert!(server.accept().is_err());
+}
+
+#[gpui_kit::test]
+fn report_editor_exports_and_reopens_utf8_without_mutating_chat(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant, SystemTime};
+    cx.executor().allow_parking();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (handle, app) = workspace(cx, 1420., 980.);
+    let draft = app.update(cx, |app, cx| {
+        app.messages = vec![super::ChatMessage::from(&crate::api::StoredMessage {
+            id: "answer".into(),
+            role: "assistant".into(),
+            content: "Result [[src:S1]]".into(),
+            sources: vec![super::SourceChunk {
+                doc_id: "study".into(),
+                doc_name: "Study".into(),
+                source_id: Some("S1".into()),
+                page_number: Some(2),
+                block_type: Some("ocr".into()),
+                provenance: serde_json::json!({"ocr_regions":[{"page_number":2,"confidence":0.97}]}),
+                evidence_text: Some("2 μm".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })];
+        cx.notify();
+        app.inputs.report.clone()
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let warning = window.find("message-ocr-0");
+        let notice = warning.label().unwrap();
+        assert!(
+            notice.contains("OCR in S1") && notice.contains("numbers, signs, exponents and units")
+        );
+        window.click("add-report-0", cx);
+        assert_eq!(app.read(cx).panel, super::Panel::Report);
+        assert!(draft.read(cx).value().contains("2 μm"));
+        app.update(cx, |app, cx| {
+            app.show_evidence(Some("answer".into()), 0, cx)
+        });
+        window.render_frame(cx);
+        assert!(window
+            .find("citation-ocr")
+            .label()
+            .unwrap()
+            .contains("original PDF"));
+        window.click("citation-report", cx);
+        assert_eq!(app.read(cx).panel, super::Panel::Report);
+        draft.read(cx).focus_handle(cx).focus(window, cx);
+        window.input("Café · ", cx);
+        assert_eq!(app.read(cx).messages[0].content, "Result [[src:S1]]");
+        window.click("report-save", cx);
+    })
+    .unwrap();
+    let saved = draft.read_with(cx, |state, _| state.value().to_string());
+    assert!(saved.contains("Café"));
+    assert_eq!(
+        saved
+            .matches("Check numbers, signs, exponents and units against the original PDF.")
+            .count(),
+        2
+    );
+    assert!(saved.contains("[^cephalon1-1]: Study · p. 2 · Includes OCR text."));
+    assert!(saved.contains("— Study · p. 2 · Includes OCR text."));
+    assert!(cx.did_prompt_for_new_path());
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("cephalon-report-{nonce}.md"));
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while std::fs::read_to_string(&path).ok().as_ref() != Some(&saved) {
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "Save did not complete");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("report-clear", cx);
+        window.within("dialog").click("ok", cx);
+        assert!(draft.read(cx).value().is_empty());
+        window.click("report-open", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while draft.read_with(cx, |state, _| state.value().is_empty()) {
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "Open did not complete");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        draft.read_with(cx, |state, _| state.value().to_string()),
+        saved
+    );
+    app.update(cx, |app, cx| {
+        app.switch_chat(None, true, cx);
+        app.choose_panel(super::Panel::Report, cx);
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("report-save").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
     use std::io::Write;
 
@@ -993,6 +1644,7 @@ fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
                     doc_name: "Trial".into(),
                     chunk_id: format!("chunk-{page}"),
                     document_version: Some("saved".into()),
+                    block_type: (page == 2).then(|| "ocr".into()),
                     page_number: Some(page),
                     provenance: serde_json::json!({"index_generation":"idx"}),
                     evidence_text: Some(format!("saved excerpt {page}")),
@@ -1040,6 +1692,11 @@ fn pdf_preview_retries_in_place_and_drops_old_pages(cx: &mut TestAppContext) {
     wait_for_button(cx, window, "expand-page");
     click(cx, "expand-page");
     cx.update_window(window.into(), |_, window, cx| {
+        assert!(window
+            .find("reader-ocr")
+            .label()
+            .unwrap()
+            .contains("numbers, signs, exponents and units"));
         assert_eq!(window.find("page-zoom-out").disabled(), Some(true));
         window.click("page-zoom-in", cx);
         assert!(!window.find("page-zoom-out").disabled().unwrap_or_default());
@@ -1106,12 +1763,20 @@ fn ocr_follows_each_saved_excerpt_and_only_current_notes_link_to_the_library(
             .unwrap()
             .contains("low OCR confidence"));
         assert!(window.try_find("citation-extraction-notes").is_some());
+        let warning = window.find("citation-ocr");
+        let notice = warning.label().unwrap();
+        assert!(
+            notice.contains("low OCR confidence")
+                && notice.contains("numbers, signs, exponents and units")
+        );
         window.press("alt-down", cx);
         assert_eq!(window.find("citation-copy").label(), Some("Copy quote"));
+        assert!(window.try_find("citation-ocr").is_none());
         window.press("alt-down", cx);
         let copy = window.find("citation-copy");
         let label = copy.label().unwrap();
         assert!(label.contains("OCR") && !label.contains("low"));
+        assert!(label.contains("numbers, signs, exponents and units"));
         window.press("alt-c", cx);
         assert_eq!(
             cx.read_from_clipboard().unwrap().text().as_deref(),
@@ -1119,6 +1784,7 @@ fn ocr_follows_each_saved_excerpt_and_only_current_notes_link_to_the_library(
         );
         window.press("alt-down", cx);
         assert_eq!(window.find("citation-copy").label(), Some("Copy quote"));
+        assert!(window.try_find("citation-ocr").is_none());
         app.update(cx, |app, cx| {
             app.data.documents[0].active_generation = Some("new".into());
             app.invalidate_document_views();

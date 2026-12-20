@@ -129,7 +129,7 @@ impl ApiClient {
         if response["status"] != "stopped" {
             return Err(ApiError {
                 status: None,
-                message: "The local service did not confirm that Qwen stopped.".into(),
+                message: "The local service did not confirm that the model stopped.".into(),
             });
         }
         Ok(())
@@ -252,6 +252,66 @@ impl ApiClient {
             highlighted,
             region,
         })
+    }
+
+    pub fn read_region(
+        &self,
+        request: &PagePreviewRequest,
+        target: &VisionTarget,
+    ) -> Result<String, ApiError> {
+        use std::io::Read;
+        let invalid = || ApiError {
+            status: None,
+            message: "No matching region reading was returned.".into(),
+        };
+        let bounds = request.bounding_box.ok_or_else(invalid)?;
+        let mut body = json!(request);
+        body["expected_model"] = json!(target.model);
+        body["expected_port"] = json!(target.port);
+        body["confirm_local"] = json!(true);
+        let response = self
+            .client
+            .post(self.url(&format!(
+                "/documents/{}/read-region",
+                path_segment(&request.doc_id)
+            )))
+            .timeout(Duration::from_secs(75))
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
+            .json(&body)
+            .send()?;
+        if !response.status().is_success() {
+            return Err(ApiError {
+                status: Some(response.status().as_u16()),
+                ..invalid()
+            });
+        }
+        #[derive(Deserialize)]
+        struct Reading {
+            model: String,
+            verified: bool,
+            page_number: i64,
+            bounding_box: [f64; 4],
+            interpretation: String,
+        }
+        let mut bytes = Vec::new();
+        response.take(65_537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65_536 {
+            return Err(invalid());
+        }
+        let result: Reading = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if result.verified
+            || result.model != target.model
+            || result.page_number != request.page_number
+            || !result
+                .bounding_box
+                .iter()
+                .zip(bounds)
+                .all(|(a, b)| (a - b).abs() < 1e-6)
+            || result.interpretation.trim().is_empty()
+        {
+            return Err(invalid());
+        }
+        Ok(result.interpretation)
     }
 
     pub fn rename_document(&self, id: &str, display_name: &str) -> Result<Document, ApiError> {
@@ -565,13 +625,7 @@ fn unix_seconds() -> u64 {
 fn decode_query_event(event_name: &str, data: &str) -> Option<QueryEvent> {
     let value = serde_json::from_str::<Value>(data).unwrap_or_else(|_| json!({"text": data}));
     match event_name {
-        "phase" => Some(QueryEvent::Phase(
-            value
-                .get("phase")
-                .and_then(Value::as_str)
-                .unwrap_or("answering")
-                .to_string(),
-        )),
+        "phase" => Some(QueryEvent::Phase(value)),
         "token" => Some(QueryEvent::Token(
             value
                 .get("text")
@@ -631,7 +685,7 @@ fn decode_event_stream_event(event_name: &str, data: &str) -> Option<EventStream
 
 #[derive(Debug, Clone)]
 pub enum QueryEvent {
-    Phase(String),
+    Phase(Value),
     Token(String),
     Source(Box<SourceChunk>),
     Conversation(String),
@@ -681,10 +735,19 @@ pub(crate) mod reviews;
 pub(crate) mod workbench;
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ExpectedDocumentVersion {
+    pub document_id: String,
+    pub content_hash: String,
+    pub active_generation: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct QueryRequest {
     pub private: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_document_versions: Option<Vec<ExpectedDocumentVersion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regenerate_message_id: Option<String>,
     pub prompt: String,
@@ -944,6 +1007,8 @@ pub fn merge_conversation_messages(existing: &mut Vec<StoredMessage>, page: &Con
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HealthResponse {
     #[serde(default)]
+    pub local_vision: Option<LocalVision>,
+    #[serde(default)]
     pub service: String,
     #[serde(default)]
     pub api_version: u32,
@@ -972,6 +1037,32 @@ pub struct HealthResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct LocalVision {
+    configured: bool,
+    model: Option<String>,
+    port: Option<u16>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct VisionTarget {
+    pub model: String,
+    pub port: u16,
+}
+
+impl LocalVision {
+    pub fn target(&self) -> Option<VisionTarget> {
+        let model = self.model.as_deref()?.trim();
+        if !self.configured || model.is_empty() || model.chars().any(char::is_control) {
+            return None;
+        }
+        Some(VisionTarget {
+            model: model.into(),
+            port: self.port.filter(|&p| p >= 1024)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct OcrSettings {
     #[serde(default)]
     pub status: String,
@@ -981,6 +1072,8 @@ pub struct OcrSettings {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LlamaBackendStatus {
+    #[serde(default)]
+    pub provider: Option<String>,
     #[serde(default)]
     pub api_key_set: Option<bool>,
     #[serde(default)]
@@ -1027,11 +1120,23 @@ pub enum ChatApi {
     Compatible,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManagedModel {
+    #[default]
+    Qwen,
+    #[serde(rename = "qwen_vision")]
+    QwenVision,
+    AstaBrief,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlamaServerSettings {
     // Legacy backends without this field only support external endpoints.
     #[serde(default)]
     pub managed: bool,
+    #[serde(default, skip_serializing)]
+    pub managed_model: Option<ManagedModel>,
     #[serde(default)]
     pub api_format: ChatApi,
     #[serde(default)]
@@ -1052,7 +1157,10 @@ impl LlamaServerSettings {
     fn update_body(&self) -> Value {
         if self.managed {
             // The backend owns the pinned local endpoint, model and context.
-            json!({"managed":true})
+            match self.managed_model.unwrap_or_default() {
+                ManagedModel::Qwen => json!({"managed":true}),
+                model => json!({"managed":true, "managed_model": model}),
+            }
         } else {
             serde_json::to_value(self).expect("server settings serialize")
         }
@@ -1296,6 +1404,7 @@ mod tests {
     fn restoring_managed_qwen_does_not_resubmit_the_old_remote_endpoint() {
         let mut settings = super::LlamaServerSettings {
             managed: true,
+            managed_model: None,
             api_format: super::ChatApi::OpenAi,
             server_url: "https://external.example".into(),
             allow_remote: true,
@@ -1304,7 +1413,18 @@ mod tests {
         };
         assert_eq!(settings.update_body(), serde_json::json!({"managed":true}));
         assert!(!settings.cloud_api());
+        settings.managed_model = Some(super::ManagedModel::QwenVision);
+        assert_eq!(
+            settings.update_body(),
+            json!({"managed":true, "managed_model":"qwen_vision"})
+        );
+        settings.managed_model = Some(super::ManagedModel::AstaBrief);
+        assert_eq!(
+            settings.update_body(),
+            json!({"managed":true, "managed_model":"astabrief"})
+        );
         settings.managed = false;
+        assert!(settings.update_body().get("managed_model").is_none());
         assert!(settings.cloud_api());
         assert_eq!(settings.update_body()["api_format"], "openai");
         assert_eq!(settings.update_body()["managed"], false);

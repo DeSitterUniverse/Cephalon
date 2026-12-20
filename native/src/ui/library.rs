@@ -310,7 +310,7 @@ impl NativeApp {
                                 .secondary()
                                 .label("Review")
                                 .on_click(cx.listener(|app, _, _, cx| {
-                                    app.research.scope = Scope::Selected;
+                                    app.set_scope(Scope::Selected, cx);
                                     app.choose_panel(Panel::Reviews, cx);
                                 })),
                         )
@@ -320,7 +320,7 @@ impl NativeApp {
                                 .ghost()
                                 .label("Clear")
                                 .on_click(cx.listener(|app, _, _, cx| {
-                                    app.research.selected.clear();
+                                    app.research.clear_selection();
                                     cx.notify();
                                 })),
                         ),
@@ -402,6 +402,7 @@ impl NativeApp {
             (Panel::Document, IconName::FileText, "Document"),
             (Panel::Imports, IconName::Import, "Imports"),
             (Panel::Reviews, IconName::BookMarked, "Reviews"),
+            (Panel::Report, IconName::NotebookPen, "Report"),
             (Panel::Sources, IconName::BookOpen, "Sources"),
             (Panel::Support, IconName::ShieldCheck, "Support"),
             (Panel::Trace, IconName::Layers, "Trace"),

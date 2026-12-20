@@ -3,12 +3,14 @@
 use super::*;
 use std::io::Write;
 use std::path::Path;
+mod bibliography;
 
 #[derive(Copy, Clone, Default, Eq, PartialEq)]
 enum Format {
     #[default]
     Markdown,
     Bibliography,
+    BibTeX,
     Csv,
 }
 
@@ -23,6 +25,39 @@ pub(super) struct Outputs {
     pub(super) storage: Option<Value>,
 }
 
+impl ChatMessage {
+    // The live stream can include uncited candidates. Saved history normally
+    // only contains cited passages. Apply the same rule to both exports.
+    pub(super) fn cited_sources(&self) -> Vec<&SourceChunk> {
+        let citations = self
+            .support
+            .as_ref()
+            .and_then(|support| support["accounting"]["valid_source_ids"].as_array())
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<std::collections::HashSet<_>>()
+            })
+            .unwrap_or_else(|| {
+                markdown::split_citations(&self.content)
+                    .into_iter()
+                    .filter_map(|fragment| {
+                        if let markdown::InlineFragment::Citation(id) = fragment {
+                            Some(id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            });
+        self.sources
+            .iter()
+            .filter(|source| citations.contains(&source.label()))
+            .collect()
+    }
+}
+
 fn csv_field(text: &str) -> String {
     let escape = if text.trim_start().starts_with(['=', '+', '-', '@']) {
         "'"
@@ -33,6 +68,9 @@ fn csv_field(text: &str) -> String {
 }
 
 fn render_export(answer: &ChatMessage, format: Format) -> String {
+    if format == Format::BibTeX {
+        return bibliography::bibtex(answer);
+    }
     if format == Format::Csv {
         let mut csv = String::from("Citation,Document,Location,Version,Quote\r\n");
         for source in &answer.sources {
@@ -48,11 +86,13 @@ fn render_export(answer: &ChatMessage, format: Format) -> String {
         }
         return csv;
     }
-    let mut out = if format == Format::Markdown {
-        format!("{}\n\n", visible_answer(&answer.content))
-    } else {
-        String::new()
-    };
+    let mut out = String::new();
+    if format == Format::Markdown {
+        if let Some(notice) = answer.cited_ocr_notice() {
+            out.push_str(&format!("{notice}\n\n"));
+        }
+        out.push_str(&format!("{}\n\n", visible_answer(&answer.content)));
+    }
     if !answer.sources.is_empty() {
         out.push_str("## Sources\n\n");
         for source in &answer.sources {
@@ -280,6 +320,7 @@ impl NativeApp {
         for (format, label) in [
             (Format::Markdown, "Markdown"),
             (Format::Bibliography, "Sources"),
+            (Format::BibTeX, "BibTeX"),
             (Format::Csv, "CSV"),
         ] {
             formats = formats.child(
@@ -305,15 +346,32 @@ impl NativeApp {
                     .child("Export preview"),
             )
             .child(formats)
+            .when(outputs.format == Format::BibTeX, |panel| panel.child(div().text_size(px(12.)).text_color(muted()).child(
+                if outputs.preview.is_empty() {
+                    "No cited documents available to export."
+                } else {
+                    "Import this .bib file into Zotero. Entries use library titles and cited locations. Check publication details before citing."
+                }
+            )))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_1()
+                    .when(!self.research.private && outputs.format == Format::Markdown, |row| {
+                        let answer_id = answer.id.clone();
+                        row.child(Button::new("edit-report")
+                            .label("Add to report")
+                            .primary()
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.append_answer(answer_id.as_deref(), window, cx);
+                            })))
+                    })
                     .child(
                         Button::new("copy-export")
                             .label("Copy")
                             .secondary()
+                            .disabled(outputs.preview.is_empty())
                             .on_click(cx.listener(|app, _, _, cx| {
                                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
                                     app.outputs.preview.clone(),
@@ -325,19 +383,21 @@ impl NativeApp {
                         Button::new("save-export")
                             .label("Save as…")
                             .secondary()
+                            .disabled(outputs.preview.is_empty())
                             .on_click(cx.listener(|app, _, _, cx| {
                                 let filename = match app.outputs.format {
                                     Format::Markdown => "Cephalon answer.md",
                                     Format::Bibliography => "Sources.md",
+                                    Format::BibTeX => "Sources.bib",
                                     Format::Csv => "Evidence.csv",
                                 };
                                 app.save_export(app.outputs.preview.clone(), filename, cx);
                             })),
                     ),
             )
-            .child(div().text_color(muted()).text_size(px(12.)).child(
+            .when(outputs.format == Format::Markdown, |panel| panel.child(div().text_color(muted()).text_size(px(12.)).child(
                 "Review before saving. For Obsidian, choose a new Markdown file inside your vault.",
-            ))
+            )))
             .child(
                 div()
                     .p_3()

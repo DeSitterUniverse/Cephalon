@@ -2,6 +2,7 @@
 //! cell uses the same immutable evidence view as a citation in an answer.
 use super::*;
 use crate::api::reviews::{Review, ReviewAction};
+mod compare;
 
 const COLUMNS: [(&str, &str); 3] = [
     ("method", "Methods"),
@@ -16,8 +17,7 @@ pub(super) struct Reviews {
     loading: bool,
     recent: Vec<Review>,
     current: Option<Review>,
-    first: usize,
-    expanded: Option<(usize, &'static str)>,
+    view: compare::Comparison,
     error: Option<String>,
 }
 
@@ -63,8 +63,10 @@ impl NativeApp {
                     Ok(review)=>{
                         let active=review.active();
                         let id=review.id.clone();
-                        if state.current.as_ref().is_none_or(|old|old.id!=id){state.first=0;state.expanded=None;}
-                        if state.first>=review.rows.len(){state.first=0;}
+                        if state.current.as_ref().is_none_or(|old|old.id!=id) {
+                            state.view = Default::default();
+                        }
+                        state.view.refresh(&review);
                         state.current=Some(review);
                         if active {
                             cx.spawn(async move |this:gpui_kit::WeakEntity<Self>,cx:&mut gpui_kit::AsyncApp|{
@@ -200,8 +202,17 @@ impl NativeApp {
                 .on_click(cx.listener(move|app,_,_,cx|app.export_review(csv.clone(),true,cx))))
             .child(Button::new("delete-review").label("Delete").compact().ghost().disabled(active)
                 .on_click(cx.listener(move|app,_,window,cx|app.open_confirmation("Delete review?".into(),"This permanently removes the saved comparison. Original documents stay in the library.".into(),ConfirmationAction::Review(id.clone()),window,cx)))))
-        .child(div().text_color(muted()).text_size(px(12.)).child("Select a topic to inspect its excerpts. Missing topics need manual review."));
-        if review.rows.len() > PAGE {
+        .child(self.comparison_controls(review, cx));
+        let view = &state.view;
+        let count = view.visible.len();
+        if count == 0 && !review.rows.is_empty() {
+            return panel.child(
+                div()
+                    .text_color(muted())
+                    .child("No papers match this filter."),
+            );
+        }
+        if count > PAGE {
             panel = panel.child(
                 div()
                     .flex()
@@ -212,34 +223,36 @@ impl NativeApp {
                             .label("Previous")
                             .compact()
                             .secondary()
-                            .disabled(state.first == 0)
+                            .disabled(view.first == 0)
                             .on_click(cx.listener(|app, _, _, cx| {
-                                app.reviews.first = app.reviews.first.saturating_sub(PAGE);
-                                app.reviews.expanded = None;
+                                app.reviews.view.first =
+                                    app.reviews.view.first.saturating_sub(PAGE);
+                                app.reviews.view.expanded = None;
                                 cx.notify();
                             })),
                     )
                     .child(format!(
                         "{}–{} of {}",
-                        state.first + 1,
-                        (state.first + PAGE).min(review.rows.len()),
-                        review.rows.len()
+                        view.first + 1,
+                        (view.first + PAGE).min(count),
+                        count
                     ))
                     .child(
                         Button::new("review-next")
                             .label("Next")
                             .compact()
                             .secondary()
-                            .disabled(state.first + PAGE >= review.rows.len())
+                            .disabled(view.first + PAGE >= count)
                             .on_click(cx.listener(|app, _, _, cx| {
-                                app.reviews.first += PAGE;
-                                app.reviews.expanded = None;
+                                app.reviews.view.first += PAGE;
+                                app.reviews.view.expanded = None;
                                 cx.notify();
                             })),
                     ),
             );
         }
-        for (i, row) in review.rows.iter().enumerate().skip(state.first).take(PAGE) {
+        for &i in view.visible.iter().skip(view.first).take(PAGE) {
+            let row = &review.rows[i];
             let mut card = div()
                 .flex()
                 .flex_col()
@@ -249,10 +262,13 @@ impl NativeApp {
                 .bg(panel_2())
                 .child(row.doc_name.clone());
             for (column, label) in COLUMNS {
+                if view.topic.is_some_and(|topic| topic != column) {
+                    continue;
+                }
                 let Some(cell) = row.cells.get(column) else {
                     continue;
                 };
-                let open = state.expanded == Some((i, column));
+                let open = view.topic.is_some() || view.expanded == Some((i, column));
                 let status = match cell.status.as_str() {
                     "sufficient" => "Evidence found",
                     "missing" => "Missing",
@@ -260,22 +276,36 @@ impl NativeApp {
                     "partial" => "Partial",
                     _ => "Unchecked",
                 };
-                card = card.child(
-                    Button::new(format!("review-cell-{i}-{column}"))
-                        .label(format!("{label} · {status}"))
-                        .compact()
-                        .aria_expanded(open)
-                        .with_variant(if open {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .disabled(cell.evidence.is_empty())
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.reviews.expanded = (!open).then_some((i, column));
-                            cx.notify();
-                        })),
-                );
+                if view.topic.is_some() {
+                    let color = match cell.status.as_str() {
+                        "sufficient" => green(),
+                        "conflicting" => red(),
+                        _ => yellow(),
+                    };
+                    card = card.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(color)
+                            .child(format!("{label} · {status}")),
+                    );
+                } else {
+                    card = card.child(
+                        Button::new(format!("review-cell-{i}-{column}"))
+                            .label(format!("{label} · {status}"))
+                            .compact()
+                            .aria_expanded(open)
+                            .with_variant(if open {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .disabled(cell.evidence.is_empty())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.reviews.view.expanded = (!open).then_some((i, column));
+                                cx.notify();
+                            })),
+                    );
+                }
                 if open {
                     for (j, source) in cell.evidence.iter().enumerate() {
                         card = card.child(self.evidence_card(

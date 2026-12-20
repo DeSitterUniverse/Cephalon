@@ -731,6 +731,12 @@ impl NativeApp {
                     .text_color(if user { orange_light() } else { muted() })
                     .child(if user { "YOU" } else { "CEPHALON" }),
             )
+            .when_some(message.cited_ocr_notice(), |card, notice| {
+                card.child(super::sources::ocr_warning(
+                    format!("message-ocr-{index}"),
+                    notice.to_owned(),
+                ))
+            })
             .child(
                 div()
                     .mt_2()
@@ -775,11 +781,15 @@ impl NativeApp {
                     })),
             );
         }
-        if message.support.is_some() {
+        if message.support.is_some() || message.details.has_research() {
             let answer_id = message.id.clone();
             card = card.child(
                 Button::new(format!("message-support-{index}"))
-                    .label("Answer support")
+                    .label(if message.details.has_research() {
+                        "Research evidence"
+                    } else {
+                        "Answer support"
+                    })
                     .secondary()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_answer_id = answer_id.clone();
@@ -788,8 +798,18 @@ impl NativeApp {
             );
         }
         if !user && !message.streaming {
+            if let Some(summary) = message.details.summary() {
+                card = card.child(
+                    div()
+                        .mt_2()
+                        .text_size(px(12.))
+                        .text_color(muted())
+                        .child(summary),
+                );
+            }
             let copy_text = message.content.clone();
             let regenerate_id = message.id.clone();
+            let report_id = message.id.clone();
             let export_id = message.id.clone();
             card = card.child(
                 div()
@@ -797,6 +817,18 @@ impl NativeApp {
                     .gap_1()
                     .flex_wrap()
                     .mt_2()
+                    .when(!self.research.private && !message.error, |row| {
+                        row.child(
+                            Button::new(format!("add-report-{index}"))
+                                .label("Add to report")
+                                .compact()
+                                .secondary()
+                                .tooltip("Append this answer and its cited passages to an editable Markdown draft")
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.append_answer(report_id.as_deref(), window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(format!("message-copy-{index}"))
                             .label("Copy answer")
@@ -944,6 +976,8 @@ impl NativeApp {
                     .child(
                         div()
                             .flex_none()
+                            .max_w(px(300.))
+                            .truncate()
                             .ml_2()
                             .text_size(px(12.))
                             .text_color(muted())
@@ -1009,23 +1043,23 @@ impl NativeApp {
                         )
                     })
                     .child(self.render_scope(cx))
+                    .when(self.response_effort == super::Effort::Research && !self.is_typing && self.research.scope != super::Scope::Chat, |footer| {
+                        footer.child(div().text_size(px(12.)).text_color(muted()).child(
+                            if self.cloud_chat() {
+                                "Research may run follow-up searches and send evidence for multiple billed calls."
+                            } else {
+                                "Research checks for missing evidence and disagreements. Allow extra time."
+                            }
+                        ))
+                    })
                     .child(composer)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("response-effort")
-                                    .label(super::humanize_key(&self.response_effort))
-                                    .tooltip("Change answer effort")
-                                    .secondary()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.cycle_response_effort(cx)
-                                        }),
-                                    ),
-                            )
+                            .gap_1()
+                            .flex_wrap()
+                            .child(self.effort_choices(cx))
                             .child(div().flex_1())
                             .child(
                                 div()

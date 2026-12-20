@@ -6,13 +6,24 @@ use crate::api::{PagePreviewRequest, PreviewPng};
 use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis};
 use gpui_kit::{img, point, Pixels, RenderImage};
 use std::io::Cursor;
+mod figures;
+mod vision;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+enum PreviewTarget {
+    #[default]
+    Passage,
+    Figure(String),
+}
 
 pub(super) struct PagePreview {
+    target: PreviewTarget,
     request: Arc<PagePreviewRequest>,
     answer_id: Option<String>,
     chunk_id: String,
     state: PreviewState,
     reader: Option<Reader>,
+    vision: Option<vision::Reading>,
 }
 
 enum PreviewState {
@@ -142,20 +153,25 @@ fn preview_error(error: ApiError) -> String {
 }
 
 impl Page {
-    fn caption(&self, page_number: i64) -> String {
-        let region = if self.highlighted {
-            "Cited region highlighted"
-        } else {
-            "Page only · No highlight"
+    fn caption(&self, page_number: i64, target: &PreviewTarget) -> String {
+        let region = match (target, self.highlighted) {
+            (PreviewTarget::Passage, true) => "Cited region highlighted",
+            (PreviewTarget::Passage, false) => "Page only · No highlight",
+            (PreviewTarget::Figure(_), true) => "Related figure highlighted",
+            (PreviewTarget::Figure(_), false) => "Related figure · No highlight",
         };
         format!("Page {page_number} · {region}")
     }
 }
 
 impl NativeApp {
-    fn pdf_request(&self, source: &SourceChunk) -> Option<PagePreviewRequest> {
+    fn pdf_request(
+        &self,
+        source: &SourceChunk,
+        target: &PreviewTarget,
+    ) -> Option<PagePreviewRequest> {
         let passage = source.passages(self.evidence.passage).selected();
-        source.page_request(self.data.document(&source.doc_id)?, passage)
+        source.preview_request(self.data.document(&source.doc_id)?, passage, target)
     }
 
     pub(super) fn preview_source(&self) -> Option<(&ChatMessage, &SourceChunk)> {
@@ -163,7 +179,7 @@ impl NativeApp {
             return None;
         }
         let answer = self.selected_answer()?;
-        let source = answer.sources.get(self.evidence.current_index(answer))?;
+        let source = answer.sources.get(self.evidence.current_index(answer)?)?;
         Some((answer, source))
     }
 
@@ -194,32 +210,46 @@ impl NativeApp {
         }
     }
 
-    fn request_page_preview(&mut self, zoom: Option<u8>, cx: &mut Context<Self>) {
+    pub(super) fn request_page_preview(&mut self, zoom: Option<u8>, cx: &mut Context<Self>) {
+        let target = self
+            .evidence
+            .preview
+            .as_ref()
+            .map(|p| p.target.clone())
+            .unwrap_or_default();
+        self.request_preview(target, zoom, cx);
+    }
+
+    fn request_preview(&mut self, target: PreviewTarget, zoom: Option<u8>, cx: &mut Context<Self>) {
         let Some((answer, source)) = self.preview_source() else {
             return;
         };
-        let Some(request) = self.pdf_request(source) else {
+        let Some(request) = self.pdf_request(source, &target) else {
             return;
         };
         if self
             .evidence
             .preview
             .as_ref()
-            .is_some_and(|p| !matches!(p.state, PreviewState::Failed(_)))
+            .is_some_and(|p| p.target == target && !matches!(p.state, PreviewState::Failed(_)))
         {
             return;
         }
         let request = Arc::new(request);
-        self.evidence.preview = Some(PagePreview {
+        let next = PagePreview {
+            target,
             request: request.clone(),
             answer_id: answer.id.clone(),
             chunk_id: source.chunk_id.clone(),
             state: PreviewState::Loading,
+            vision: None,
             reader: zoom.map(|zoom_step| Reader {
                 zoom_step,
                 ..Default::default()
             }),
-        });
+        };
+        self.clear_page_preview(cx);
+        self.evidence.preview = Some(next);
 
         let api = self.api.clone();
         let work = request.clone();
@@ -271,7 +301,7 @@ impl NativeApp {
         let current = self.preview_source().is_some_and(|(answer, source)| {
             answer.id == preview.answer_id
                 && source.chunk_id == preview.chunk_id
-                && self.pdf_request(source).as_ref() == Some(&*preview.request)
+                && self.pdf_request(source, &preview.target).as_ref() == Some(&*preview.request)
         });
         if !current {
             self.clear_page_preview(cx);
@@ -348,9 +378,15 @@ impl NativeApp {
         passage: Passage<'_>,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::Div> {
-        let request = source.page_request(self.data.document(&source.doc_id)?, passage)?;
-        let mut pane = div().flex().flex_col().gap_2();
-        let state = self.evidence.preview.as_ref().map(|preview| &preview.state);
+        let citation = source.page_request(self.data.document(&source.doc_id)?, passage)?;
+        let preview = self.evidence.preview.as_ref();
+        let request = preview.map_or(&citation, |p| p.request.as_ref());
+        let target = preview.map_or(&PreviewTarget::Passage, |p| &p.target);
+        let mut pane = div().flex().flex_col().gap_2().when_some(
+            self.figure_controls(source, passage, target, cx),
+            |pane, controls| pane.child(controls),
+        );
+        let state = preview.map(|p| &p.state);
         let mut actions = div().flex().items_center().flex_wrap().gap_1();
         match state {
             Some(PreviewState::Ready(page)) => {
@@ -359,7 +395,7 @@ impl NativeApp {
                         div()
                             .text_color(orange_light())
                             .text_size(px(13.))
-                            .child(page.caption(request.page_number)),
+                            .child(page.caption(request.page_number, target)),
                     )
                     .child(
                         div().bg(panel_3()).rounded_lg().p_2().child(
@@ -424,7 +460,12 @@ impl NativeApp {
                     })),
             );
         }
-        Some(pane.child(actions))
+        Some(
+            pane.child(actions)
+                .when_some(self.render_local_vision(cx), |pane, vision| {
+                    pane.child(vision)
+                }),
+        )
     }
 
     pub(in crate::ui) fn render_page_reader(
@@ -461,7 +502,7 @@ impl NativeApp {
                 controls.child(
                     Button::new("page-jump")
                         .label("Jump to highlight")
-                        .tooltip("Return to the cited region · Alt + J")
+                        .tooltip("Return to the highlight · Alt + J")
                         .secondary()
                         .on_click(cx.listener(|app, _, window, cx| app.jump_to_region(window, cx))),
                 )
@@ -496,6 +537,9 @@ impl NativeApp {
                     .on_click(cx.listener(|app, _, _, cx| app.zoom_page(1, cx))),
             );
         let passages = source.passages(self.evidence.passage);
+        let ocr = passages
+            .ocr_notice(source, true)
+            .filter(|_| preview.target == PreviewTarget::Passage);
         let header = div()
             .flex()
             .items_center()
@@ -509,7 +553,7 @@ impl NativeApp {
                     div()
                         .text_color(orange_light())
                         .text_size(px(13.))
-                        .child(page.caption(preview.request.page_number)),
+                        .child(page.caption(preview.request.page_number, &preview.target)),
                 ),
             )
             .child(controls)
@@ -546,6 +590,12 @@ impl NativeApp {
                 .bg(bg())
                 .text_color(text())
                 .child(header)
+                .when_some(ocr, |view, notice| {
+                    view.child(ocr_warning("reader-ocr", notice))
+                })
+                .when_some(self.render_local_vision(cx), |view, vision| {
+                    view.child(vision)
+                })
                 .child(content),
         )
     }
@@ -722,8 +772,9 @@ mod tests {
         for flag in [true, false] {
             let page = decode_page(png(1, flag)).unwrap();
             assert_eq!(page.image.as_bytes(0), Some(&[240, 10, 7, 255][..]));
-            assert_eq!(page.caption(4).contains("Cited region highlighted"), flag);
-            assert_eq!(page.caption(4).contains("No highlight"), !flag);
+            let label = page.caption(4, &PreviewTarget::Passage);
+            assert_eq!(label.contains("Cited region highlighted"), flag);
+            assert_eq!(label.contains("No highlight"), !flag);
         }
         assert!(decode_page(png(2049, false)).is_err());
         assert!(decode_page(PreviewPng {

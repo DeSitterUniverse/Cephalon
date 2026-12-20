@@ -1,27 +1,60 @@
 //! Citations resolve inside a single answer, including after history pagination.
 //! A source excerpt is the saved evidence, never a replacement from today's index.
 use super::*;
+use gpui_kit::TestSupportExt;
 mod preview;
 mod spans;
 use spans::{Origin, Passages};
 
+pub(super) fn ocr_warning(id: impl Into<SharedString>, notice: String) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .test_support()
+        .role(gpui_kit::Role::Status)
+        .aria_label(notice.clone())
+        .text_color(yellow())
+        .text_size(px(13.))
+        .whitespace_normal()
+        .p_2()
+        .child(notice)
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
     answer_id: Option<String>,
-    index: usize,
+    marker: Option<String>,
     passage: Option<usize>,
     diagnostics: bool,
     origin: Option<gpui_kit::ListOffset>,
+    inspection: Option<Inspection>,
     preview: Option<preview::PagePreview>,
 }
 
+struct Inspection {
+    context: String,
+    marker: String,
+    support_offset: gpui_kit::Point<gpui_kit::Pixels>,
+}
+
 impl Evidence {
-    fn current_index(&self, answer: &ChatMessage) -> usize {
-        if self.answer_id == answer.id {
-            self.index.min(answer.sources.len().saturating_sub(1))
-        } else {
-            0
+    pub(super) fn persisted(&mut self, previous: &Option<String>, id: &str) {
+        if self.answer_id.is_some() && self.answer_id == *previous {
+            self.answer_id = Some(id.to_owned());
         }
+    }
+
+    fn current_index(&self, answer: &ChatMessage) -> Option<usize> {
+        // The live stream includes candidates that are omitted on reload.
+        // Never reuse the same array position to identify a compacted source.
+        if self.answer_id == answer.id {
+            if let Some(marker) = &self.marker {
+                return answer
+                    .sources
+                    .iter()
+                    .position(|source| source.label() == *marker);
+            }
+        }
+        (!answer.sources.is_empty()).then_some(0)
     }
 }
 
@@ -178,6 +211,26 @@ impl NativeApp {
         answer_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.follow_citation(citation, answer_id, None, cx);
+    }
+
+    pub(super) fn inspect_evidence(
+        &mut self,
+        citation: String,
+        answer_id: Option<String>,
+        context: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_citation(citation, answer_id, Some(context), cx);
+    }
+
+    fn follow_citation(
+        &mut self,
+        citation: String,
+        answer_id: Option<String>,
+        context: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let answer = find_selected_answer(&self.messages, answer_id.as_deref());
         let Some(index) = answer.and_then(|answer| citation_index(&answer.sources, &citation))
         else {
@@ -188,7 +241,16 @@ impl NativeApp {
             );
             return;
         };
+        let support_offset = self.details_scroll.offset();
         self.show_evidence(answer_id, index, cx);
+        if let (Some(context), Some(marker)) = (context, self.evidence.marker.clone()) {
+            self.evidence.inspection = Some(Inspection {
+                context,
+                marker,
+                support_offset,
+            });
+            self.request_page_preview(None, cx);
+        }
     }
 
     pub(super) fn show_evidence(
@@ -201,8 +263,11 @@ impl NativeApp {
         self.evidence = Evidence {
             origin: Some(self.chat_scroll.logical_scroll_top()),
             answer_id: answer_id.clone(),
-            index,
+            marker: find_selected_answer(&self.messages, answer_id.as_deref())
+                .and_then(|answer| answer.sources.get(index))
+                .map(SourceChunk::label),
             passage: None,
+            inspection: None,
             diagnostics: false,
             preview: None,
         };
@@ -214,9 +279,11 @@ impl NativeApp {
         self.clear_page_preview(cx);
         if let Some(answer) = self.selected_answer().filter(|a| !a.sources.is_empty()) {
             let count = answer.sources.len();
-            let index = self.evidence.current_index(answer);
+            let index = self.evidence.current_index(answer).unwrap_or_default();
+            let next = (index as isize + delta).rem_euclid(count as isize) as usize;
+            let marker = answer.sources[next].label();
             self.evidence.answer_id = answer.id.clone();
-            self.evidence.index = (index as isize + delta).rem_euclid(count as isize) as usize;
+            self.evidence.marker = Some(marker);
             self.evidence.passage = None;
             self.evidence.diagnostics = false;
             self.details_scroll
@@ -243,13 +310,56 @@ impl NativeApp {
                 .child("Select a citation in an answer to inspect its evidence.");
         };
         let count = answer.sources.len();
-        let current = self.evidence.current_index(answer);
+        let Some(current) = self.evidence.current_index(answer) else {
+            let id = answer.id.clone();
+            return div().flex().flex_col().gap_2()
+                .child("The selected excerpt is unavailable in saved history. Only cited passages were retained.")
+                .child(Button::new("show-saved-sources").secondary().label("View saved sources")
+                    .on_click(cx.listener(move |app, _, _, cx| app.show_evidence(id.clone(), 0, cx))));
+        };
         let source = &answer.sources[current];
         let passages = source.passages(self.evidence.passage);
+        let inspection = self
+            .evidence
+            .inspection
+            .as_ref()
+            .filter(|_| self.evidence.answer_id == answer.id);
         let mut list = div()
             .flex()
             .flex_col()
             .gap_3()
+            .when_some(inspection, |list, inspection| {
+                let offset = inspection.support_offset;
+                list.child(
+                    Button::new("back-to-support")
+                        .label("Back to answer support")
+                        .compact()
+                        .ghost()
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.clear_page_preview(cx);
+                            app.choose_panel(Panel::Support, cx);
+                            app.details_scroll.set_offset(offset);
+                        })),
+                )
+                .when(source.label() == inspection.marker, |list| {
+                    list.child(
+                        div()
+                            .rounded_lg()
+                            .p_3()
+                            .bg(panel_3())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(orange_light())
+                                    .child("Review against the source"),
+                            )
+                            .child(inspection.context.clone()),
+                    )
+                })
+            })
             .child(
                 div()
                     .flex()
@@ -279,6 +389,9 @@ impl NativeApp {
             )
             .when(passages.items.len() > 1, |list| {
                 list.child(self.passage_navigation(&passages, cx))
+            })
+            .when_some(passages.ocr_notice(source, true), |list, notice| {
+                list.child(ocr_warning("citation-ocr", notice))
             })
             .when_some(
                 self.render_page_preview(source, passages.selected(), cx),
@@ -371,6 +484,8 @@ impl NativeApp {
         let full_quote = (selected && passages.items.len() > 1).then(|| source.quote().to_owned());
         let show_location = selected || passages.items.len() == 1;
         let ocr = passages.ocr_notice(source, selected);
+        let report_quote = (!self.research.private && !text_to_copy.trim().is_empty())
+            .then(|| super::report::quote(source, &location, &text_to_copy, ocr.as_deref()));
         let notes =
             document.filter(|doc| version == "current" && doc.current() && doc.note_count() > 0);
         let id = source.doc_id.clone();
@@ -415,8 +530,8 @@ impl NativeApp {
             .when_some(item.warning().filter(|_| show_location), |card, warning| {
                 card.child(div().text_color(yellow()).text_size(px(12.)).child(warning))
             })
-            .when_some(ocr, |card, notice| {
-                card.child(div().text_color(yellow()).text_size(px(12.)).child(notice))
+            .when_some(ocr.as_ref().filter(|_| !selected), |card, notice| {
+                card.child(ocr_warning(format!("{key}-ocr"), notice.clone()))
             })
             .child(
                 div()
@@ -486,6 +601,18 @@ impl NativeApp {
                 .flex()
                 .flex_wrap()
                 .gap_1()
+                .when_some(report_quote, |row, quote| {
+                    row.child(
+                        Button::new(format!("{key}-report"))
+                            .compact()
+                            .secondary()
+                            .label("Add quote to report")
+                            .tooltip("Include this passage, document, revision and location")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.append_report(&quote, window, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new(format!("{key}-copy"))
                         .label("Copy quote")
@@ -561,6 +688,31 @@ impl NativeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_follows_citation_identity_when_history_retains_only_cited_passages() {
+        let mut answer = ChatMessage::from(&crate::api::StoredMessage {
+            id: "saved".into(),
+            sources: ["S2", "S4", "S1"]
+                .map(|id| SourceChunk {
+                    source_id: Some(id.into()),
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        });
+        let mut selection = Evidence {
+            answer_id: Some("draft".into()),
+            marker: Some("S4".into()),
+            ..Default::default()
+        };
+        selection.persisted(&Some("draft".into()), "saved");
+        assert_eq!(selection.current_index(&answer), Some(1));
+        answer.sources.remove(0);
+        assert_eq!(selection.current_index(&answer), Some(0));
+        answer.sources.remove(0);
+        assert_eq!(selection.current_index(&answer), None);
+    }
 
     #[test]
     fn explicit_source_id_has_priority_over_rank_and_other_answers() {

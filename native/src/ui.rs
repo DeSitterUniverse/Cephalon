@@ -32,9 +32,12 @@ mod diagnostics;
 mod document;
 mod extraction;
 mod history;
+mod investigation;
 mod jobs;
+mod report;
 mod research;
 mod reviews;
+use investigation::{AnswerDetails, Effort};
 use research::Scope;
 #[cfg(test)]
 mod kit_input_tests;
@@ -82,6 +85,7 @@ pub enum Panel {
     Search,
     Export,
     Reviews,
+    Report,
     Document,
     Sources,
     Settings,
@@ -99,6 +103,7 @@ impl Panel {
             Self::Search => "Search results",
             Self::Export => "Feedback and export",
             Self::Reviews => "Collection reviews",
+            Self::Report => "Research report",
             Self::Document => "Document",
             Self::Sources => "Sources",
             Self::Settings => "Settings",
@@ -142,6 +147,7 @@ enum InputTarget {
 
 struct InputEntities {
     composer: Entity<TextareaState>,
+    report: Entity<TextareaState>,
     fields: std::collections::HashMap<InputTarget, Entity<InputState>>,
 }
 
@@ -151,6 +157,10 @@ impl InputEntities {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
                 .placeholder("Ask Cephalon about your documents…")
+        });
+        let report = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Draft in Markdown, or add answers and quotations from the workspace…")
         });
         let mut fields = std::collections::HashMap::new();
         for (target, placeholder) in [
@@ -205,7 +215,11 @@ impl InputEntities {
                 }),
             );
         }
-        Self { composer, fields }
+        Self {
+            composer,
+            report,
+            fields,
+        }
     }
 
     fn get(&self, target: InputTarget) -> Entity<InputState> {
@@ -273,7 +287,9 @@ struct ChatMessage {
     content: String,
     raw_content: String,
     markdown: std::cell::OnceCell<Vec<markdown::MarkdownNode>>,
+    ocr_notice: std::cell::OnceCell<Option<String>>,
     sources: Vec<SourceChunk>,
+    details: AnswerDetails,
     support: Option<Value>,
     reranker_degraded: bool,
     streaming: bool,
@@ -289,7 +305,9 @@ impl From<&crate::api::StoredMessage> for ChatMessage {
             content: visible_answer(&message.content),
             raw_content: message.content.clone(),
             markdown: Default::default(),
+            ocr_notice: Default::default(),
             sources: message.sources.clone(),
+            details: AnswerDetails::from_meta(message.meta.as_ref(), message.model.clone()),
             reranker_degraded: message
                 .meta
                 .as_ref()
@@ -330,14 +348,6 @@ fn drain_query_tokens(rx: &Receiver<QueryEvent>, text: &mut String) -> Option<Qu
         }
     }
     None
-}
-
-fn next_response_effort(current: &str) -> &'static str {
-    match current {
-        "quick" => "balanced",
-        "balanced" => "thorough",
-        _ => "quick",
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -398,7 +408,7 @@ pub struct NativeApp {
     outputs: outputs::Outputs,
     reviews: reviews::Reviews,
     retrieval_scope: String,
-    response_effort: String,
+    response_effort: Effort,
     response_phase: String,
     messages: Vec<ChatMessage>,
     is_typing: bool,
@@ -507,7 +517,7 @@ impl NativeApp {
             outputs: outputs::Outputs::default(),
             reviews: reviews::Reviews::default(),
             retrieval_scope: "medium".into(),
-            response_effort: "balanced".into(),
+            response_effort: Effort::Balanced,
             response_phase: String::new(),
             messages: Vec::new(),
             is_typing: false,
@@ -1406,7 +1416,9 @@ impl NativeApp {
                 content: prompt.clone(),
                 raw_content: prompt.clone(),
                 markdown: Default::default(),
+                ocr_notice: Default::default(),
                 sources: Vec::new(),
+                details: Default::default(),
                 support: None,
                 reranker_degraded: false,
                 streaming: false,
@@ -1420,7 +1432,9 @@ impl NativeApp {
             content: String::new(),
             raw_content: String::new(),
             markdown: Default::default(),
+            ocr_notice: Default::default(),
             sources: Vec::new(),
+            details: AnswerDetails::from_meta(None, Some(model.clone())),
             support: None,
             reranker_degraded: false,
             streaming: true,
@@ -1448,9 +1462,10 @@ impl NativeApp {
                 .data
                 .settings
                 .as_ref()
-                .map(|s| self.research.request_settings(s)),
+                .map(|s| self.research.request_settings(s, self.response_effort)),
             private: self.research.private,
             document_ids,
+            expected_document_versions: self.research.review_versions.clone(),
             conversation_id: self
                 .selected_conversation
                 .clone()
@@ -1460,7 +1475,7 @@ impl NativeApp {
             } else {
                 self.retrieval_scope.clone()
             },
-            response_effort: self.response_effort.clone(),
+            response_effort: self.response_effort.key().into(),
         };
         smol::spawn(async move {
             smol::unblock(move || {
@@ -1536,16 +1551,18 @@ impl NativeApp {
         };
         let mut model_unavailable = false;
         match event {
-            QueryEvent::Phase(phase) => self.response_phase = phase_label(&phase).into(),
+            QueryEvent::Phase(phase) => self.response_phase = investigation::phase_label(&phase),
             QueryEvent::Token(text) => {
                 last.raw_content.push_str(&text);
                 // The backend's streaming filter has already removed hidden reasoning.
                 last.content.push_str(&text);
                 last.markdown.take();
+                last.ocr_notice.take();
             }
             QueryEvent::Source(source) => {
                 let source = *source;
                 last.sources.push(source);
+                last.ocr_notice.take();
             }
             QueryEvent::Conversation(id) => {
                 if !self.research.private {
@@ -1555,14 +1572,17 @@ impl NativeApp {
                 }
             }
             QueryEvent::Persisted(id) => {
+                self.evidence.persisted(&last.id, &id);
                 if self.selected_answer_id.is_some() && self.selected_answer_id == last.id {
                     self.selected_answer_id = Some(id.clone());
                 }
                 last.id = Some(id);
             }
             QueryEvent::AnswerMeta(meta) => {
+                last.details.update(&meta);
                 if let Some(support) = meta.get("support") {
                     last.support = Some(support.clone());
+                    last.ocr_notice.take();
                 }
                 if let Some(degraded) = meta["reranker_degraded"].as_bool() {
                     last.reranker_degraded = degraded;
@@ -1966,19 +1986,6 @@ impl NativeApp {
     fn set_theme(&mut self, graphite: bool, cx: &mut Context<Self>) {
         theme::set_graphite(graphite);
         theme::apply_to_kit(cx);
-        cx.notify();
-    }
-
-    fn cycle_response_effort(&mut self, cx: &mut Context<Self>) {
-        self.response_effort = next_response_effort(&self.response_effort).into();
-        if !self.research.advanced {
-            self.retrieval_scope = match self.response_effort.as_str() {
-                "quick" => "low",
-                "thorough" => "high",
-                _ => "medium",
-            }
-            .into();
-        }
         cx.notify();
     }
 
@@ -2686,18 +2693,6 @@ fn load_snapshot(
     })
 }
 
-fn response_phase_label(phase: &str) -> &'static str {
-    match phase {
-        "routing" => "Choosing whether to search documents…",
-        "retrieving" => "Retrieving relevant context…",
-        "drafting" => "Drafting an answer…",
-        "refining" => "Refining the answer…",
-        "answering" => "Writing the answer…",
-        "evidence_required" => "Evidence check complete",
-        _ => "Retrieving relevant context…",
-    }
-}
-
 fn model_status_from_parts(
     active_model: Option<&str>,
     backend: Option<&LlamaBackendStatus>,
@@ -2755,14 +2750,6 @@ fn model_transport_error(message: &str) -> bool {
         || clean.contains("llama.cpp server returned http 504")
 }
 
-fn phase_label(phase: &str) -> &'static str {
-    if phase == "Connecting…" {
-        "Connecting…"
-    } else {
-        response_phase_label(phase)
-    }
-}
-
 impl Render for NativeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.reconcile_page_preview(cx);
@@ -2803,8 +2790,8 @@ impl Render for NativeApp {
 mod tests {
     use super::{
         apply_rag_inputs, drain_query_tokens, find_selected_answer, model_status_from_parts,
-        model_transport_error, next_response_effort, selected_request_is_current, visible_answer,
-        ChatMessage, InputTarget, ModelStatus,
+        model_transport_error, selected_request_is_current, visible_answer, ChatMessage,
+        InputTarget, ModelStatus,
     };
     use crate::api::{LlamaBackendStatus, QueryEvent, RagSettings};
     use std::collections::HashMap;
@@ -2817,7 +2804,9 @@ mod tests {
             content: id.into(),
             raw_content: id.into(),
             markdown: Default::default(),
+            ocr_notice: Default::default(),
             sources: Vec::new(),
+            details: Default::default(),
             support: None,
             reranker_degraded: false,
             streaming: false,
@@ -2906,14 +2895,6 @@ mod tests {
         assert!(!selected_request_is_current(3, 4, "old", Some("old")));
         assert!(!selected_request_is_current(4, 4, "old", Some("new")));
         assert!(!selected_request_is_current(4, 4, "missing", None));
-    }
-
-    #[test]
-    fn response_effort_cycles_through_backend_values() {
-        assert_eq!(next_response_effort("quick"), "balanced");
-        assert_eq!(next_response_effort("balanced"), "thorough");
-        assert_eq!(next_response_effort("thorough"), "quick");
-        assert_eq!(next_response_effort("legacy"), "quick");
     }
 
     #[test]

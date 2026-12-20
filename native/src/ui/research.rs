@@ -1,6 +1,9 @@
 //! Explicit research scope. A changed or empty selection must never widen a query.
 use super::*;
+use crate::api::ExpectedDocumentVersion;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+pub(super) const COMPARISON_SIZE: std::ops::RangeInclusive<usize> = 2..=10;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) enum Scope {
@@ -15,6 +18,9 @@ pub(super) enum Scope {
 pub(super) struct Research {
     pub(super) scope: Scope,
     pub(super) selected: BTreeSet<String>,
+    /// Review snapshots survive prompt edits and retries. Never refresh them
+    /// from the live library, even if the replacement has the same ID.
+    pub(super) review_versions: Option<Vec<ExpectedDocumentVersion>>,
     pub(super) advanced: bool,
     pub(super) private: bool,
     pub(super) memory: Option<bool>,
@@ -33,6 +39,19 @@ pub(super) struct KeywordSearch {
 impl Document {
     pub(super) fn current(&self) -> bool {
         !self.stale_embedding && self.status == "ready" && self.chunks > 0
+    }
+}
+
+impl ExpectedDocumentVersion {
+    pub(super) fn matches(&self, data: &WorkspaceData) -> bool {
+        !self.document_id.trim().is_empty()
+            && !self.content_hash.trim().is_empty()
+            && !self.active_generation.trim().is_empty()
+            && data.document(&self.document_id).is_some_and(|document| {
+                document.current()
+                    && document.content_hash.as_ref() == Some(&self.content_hash)
+                    && document.active_generation.as_ref() == Some(&self.active_generation)
+            })
     }
 }
 
@@ -89,6 +108,19 @@ impl DocumentIndex {
 
 impl Research {
     pub(super) fn scope_count(&self, data: &WorkspaceData) -> Result<Option<usize>, &'static str> {
+        if let Some(versions) = &self.review_versions {
+            if self.scope != Scope::Selected
+                || !COMPARISON_SIZE.contains(&versions.len())
+                || !self
+                    .selected
+                    .iter()
+                    .eq(versions.iter().map(|v| &v.document_id))
+                || versions.iter().any(|v| !v.matches(data))
+            {
+                return Err("Reviewed papers changed. Refresh the review or change the selection.");
+            }
+            return Ok(Some(versions.len()));
+        }
         let count = match &self.scope {
             Scope::Library | Scope::Chat => return Ok(None),
             Scope::Selected => {
@@ -111,15 +143,20 @@ impl Research {
         Ok(Some(count))
     }
 
-    pub(super) fn uses_memory(&self, settings: &RagSettings) -> bool {
-        !self.private
-            && self.scope == Scope::Library
-            && self.memory.unwrap_or(settings.conversation_memory)
+    fn can_use_memory(&self, effort: Effort) -> bool {
+        !self.private && self.scope == Scope::Library && effort != Effort::Research
     }
 
-    pub(super) fn request_settings(&self, settings: &RagSettings) -> RagSettings {
+    fn uses_memory(&self, settings: &RagSettings, effort: Effort) -> bool {
+        self.can_use_memory(effort) && self.memory.unwrap_or(settings.conversation_memory)
+    }
+
+    pub(super) fn request_settings(&self, settings: &RagSettings, effort: Effort) -> RagSettings {
         let mut settings = settings.clone();
-        settings.conversation_memory = self.uses_memory(&settings);
+        settings.conversation_memory = self.uses_memory(&settings, effort);
+        if effort == Effort::Research {
+            settings.evidence_required = true;
+        }
         if self.private {
             settings.trace_persistence = false;
         }
@@ -127,10 +164,16 @@ impl Research {
     }
 
     pub(super) fn toggle(&mut self, id: String) {
+        self.review_versions = None;
         if !self.selected.remove(&id) {
             self.selected.insert(id);
         }
         self.scope = Scope::Selected;
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.review_versions = None;
+        self.selected.clear();
     }
 
     pub(super) fn document_ids(
@@ -154,6 +197,9 @@ impl Research {
 
 impl NativeApp {
     pub(super) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if self.research.scope != scope {
+            self.research.review_versions = None;
+        }
         self.research.scope = scope;
         if self.research.scope == Scope::Selected && self.research.selected.is_empty() {
             self.left_open = true;
@@ -171,7 +217,11 @@ impl NativeApp {
             (Scope::Library, "Library".to_owned()),
             (
                 Scope::Selected,
-                format!("Selected · {}", research.selected.len()),
+                if research.review_versions.is_some() {
+                    format!("Selected · {} pinned", research.selected.len())
+                } else {
+                    format!("Selected · {}", research.selected.len())
+                },
             ),
             (Scope::Chat, "Chat only".to_owned()),
         ];
@@ -190,17 +240,20 @@ impl NativeApp {
                         ButtonVariant::Ghost
                     })
                     .aria_selected(active)
+                    .when(target == Scope::Selected && research.review_versions.is_some(), |button| {
+                        button.tooltip("Using the reviewed versions. Changing scope, selection or chat releases the pins.")
+                    })
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.set_scope(target.clone(), cx)),
                     ),
             );
         }
-        let can_use_memory = !research.private && research.scope == Scope::Library;
+        let can_use_memory = research.can_use_memory(self.response_effort);
         let uses_memory = self
             .data
             .settings
             .as_ref()
-            .is_some_and(|s| research.uses_memory(s));
+            .is_some_and(|s| research.uses_memory(s, self.response_effort));
         row = row
             .child(div().flex_1())
             .child(
@@ -214,6 +267,8 @@ impl NativeApp {
                     })
                     .tooltip(if can_use_memory {
                         "Include previous conversations in library search"
+                    } else if self.response_effort == Effort::Research {
+                        "Research uses document evidence only"
                     } else {
                         "Conversation search is limited to the full library"
                     })
@@ -406,11 +461,18 @@ mod tests {
             trace_persistence: true,
             ..Default::default()
         };
-        let private = research.request_settings(&settings);
+        let private = research.request_settings(&settings, Effort::Balanced);
         assert!(!private.conversation_memory && !private.trace_persistence);
         research.private = false;
+        let study = research.request_settings(&settings, Effort::Research);
+        assert!(!study.conversation_memory && study.evidence_required);
+        assert!(
+            research
+                .request_settings(&settings, Effort::Balanced)
+                .conversation_memory
+        );
         research.scope = Scope::Selected;
-        let selected = research.request_settings(&settings);
+        let selected = research.request_settings(&settings, Effort::Balanced);
         assert!(!selected.conversation_memory && selected.trace_persistence);
         assert!(settings.conversation_memory);
     }

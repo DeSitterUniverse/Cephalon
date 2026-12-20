@@ -129,7 +129,7 @@ impl NativeApp {
                             .backend_label
                             .as_deref()
                             .unwrap_or(if self.managed_chat() {
-                                "Local Qwen"
+                                self.local_model().name()
                             } else {
                                 "External server"
                             }),
@@ -297,6 +297,9 @@ impl NativeApp {
         let Some(answer) = self.selected_answer() else {
             return panel.child("Select an answer to inspect its claims.");
         };
+        if let Some(research) = self.research_evidence(answer, cx) {
+            panel = panel.child(research);
+        }
         let Some(support) = &answer.support else {
             return panel.child("No claim checks are available for this answer.");
         };
@@ -312,7 +315,12 @@ impl NativeApp {
         };
         let verified = claims
             .iter()
-            .filter(|c| c["entailment_status"] == "entailed")
+            .filter(|claim| {
+                matches!(
+                    value_string(claim, &["entailment_status", "status"]).as_deref(),
+                    Some("entailed" | "supported")
+                )
+            })
             .count();
         panel=panel.child(div().text_size(px(18.)).child(format!("{verified} of {} claims supported",claims.len())))
             .child(div().text_size(px(12.)).text_color(muted()).child("Automated checks compare terms, numbers and citations. Inspect the excerpts before relying on a claim."));
@@ -364,13 +372,16 @@ impl NativeApp {
             {
                 let marker = id.to_owned();
                 let answer_id = answer.id.clone();
+                let context =
+                    value_string(claim, &["text"]).unwrap_or_else(|| format!("Claim {}", i + 1));
                 links = links.child(
                     Button::new(format!("claim-{i}-{id}"))
                         .compact()
                         .secondary()
                         .label(format!("Read {id}"))
+                        .tooltip("Open the saved excerpt and preview the matching PDF page when available")
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.open_source_citation(marker.clone(), answer_id.clone(), cx)
+                            app.inspect_evidence(marker.clone(), answer_id.clone(), context.clone(), cx)
                         })),
                 );
             }

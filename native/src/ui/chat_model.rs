@@ -1,19 +1,41 @@
 //! Chat engines are independent of document retrieval. Viewing the workspace
 //! or changing the preferred engine must never download or launch a model.
 use super::*;
-use crate::api::ChatApi;
+use crate::api::{ChatApi, ManagedModel};
 
 mod cloud;
 
 pub(super) const QWEN_NAME: &str = "Qwen3.5 4B Q5_K_M";
-const INSTALL: &str = "python scripts/setup_retrieval_models.py qwen";
 const INSTALL_RUNTIME: &str = "python scripts/setup_retrieval_models.py llama";
 
-fn setup_commands(backend: Option<&LlamaBackendStatus>) -> String {
-    match backend.map(|s| (s.model_installed, s.runtime_installed)) {
-        Some((Some(true), Some(false))) => INSTALL_RUNTIME.into(),
-        Some((Some(false), Some(true))) => INSTALL.into(),
-        _ => format!("{INSTALL_RUNTIME}\n{INSTALL}"),
+impl ManagedModel {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Qwen => QWEN_NAME,
+            Self::QwenVision => "Qwen3.5 4B Q5_K_M + Vision",
+            Self::AstaBrief => "AstaBrief 8B Q4_K_M",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Qwen => "Qwen",
+            Self::QwenVision => "Qwen + Vision",
+            Self::AstaBrief => "AstaBrief",
+        }
+    }
+
+    fn setup_commands(self, backend: Option<&LlamaBackendStatus>) -> String {
+        let install = match self {
+            Self::Qwen => "python scripts/setup_retrieval_models.py qwen",
+            Self::QwenVision => "python scripts/setup_retrieval_models.py qwen-vision",
+            Self::AstaBrief => "python scripts/setup_retrieval_models.py astabrief",
+        };
+        match backend.map(|s| (s.model_installed, s.runtime_installed)) {
+            Some((Some(true), Some(false))) => INSTALL_RUNTIME.into(),
+            Some((Some(false), Some(true))) => install.into(),
+            _ => format!("{INSTALL_RUNTIME}\n{install}"),
+        }
     }
 }
 
@@ -26,7 +48,7 @@ enum ModelAction {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Editor {
-    Local,
+    Local(ManagedModel),
     Server(ChatApi),
 }
 
@@ -72,9 +94,23 @@ impl NativeApp {
         })
     }
 
+    pub(super) fn local_model(&self) -> ManagedModel {
+        self.data
+            .server
+            .as_ref()
+            .and_then(|server| server.managed_model)
+            .unwrap_or_else(
+                || match self.chat_backend().and_then(|s| s.provider.as_deref()) {
+                    Some("managed_qwen_vision") => ManagedModel::QwenVision,
+                    Some("managed_astabrief") => ManagedModel::AstaBrief,
+                    _ => ManagedModel::Qwen,
+                },
+            )
+    }
+
     fn saved_editor(&self) -> Editor {
         if self.managed_chat() {
-            return Editor::Local;
+            return Editor::Local(self.local_model());
         }
         Editor::Server(
             self.data
@@ -132,7 +168,7 @@ impl NativeApp {
         }
     }
 
-    pub(super) fn qwen_missing(&self) -> bool {
+    pub(super) fn local_model_missing(&self) -> bool {
         self.managed_chat()
             && self.chat_backend().is_some_and(|s| {
                 s.managed != Some(false)
@@ -142,7 +178,7 @@ impl NativeApp {
             })
     }
 
-    fn qwen_running(&self) -> bool {
+    fn local_model_running(&self) -> bool {
         self.managed_chat()
             && self.chat_backend().is_some_and(|s| {
                 s.managed == Some(true) && s.server_status.as_deref() == Some("ok")
@@ -164,8 +200,12 @@ impl NativeApp {
             } else {
                 "Connecting…"
             }
-        } else if self.qwen_missing() {
-            "Set up Qwen"
+        } else if self.local_model_missing() {
+            match self.local_model() {
+                ManagedModel::Qwen => "Set up Qwen",
+                ManagedModel::QwenVision => "Set up Qwen + Vision",
+                ManagedModel::AstaBrief => "Set up AstaBrief",
+            }
         } else if self.cloud_key_missing() {
             "Add API key"
         } else if self.model_status == ModelStatus::Connected
@@ -173,21 +213,25 @@ impl NativeApp {
         {
             "Model"
         } else if self.managed_chat() {
-            "Start Qwen"
+            match self.local_model() {
+                ManagedModel::Qwen => "Start Qwen",
+                ManagedModel::QwenVision => "Start Qwen + Vision",
+                ManagedModel::AstaBrief => "Start AstaBrief",
+            }
         } else {
             "Connect"
         }
     }
 
     pub(super) fn model_action_hint(&self) -> &'static str {
-        if self.qwen_missing() {
+        if self.local_model_missing() {
             "View the local setup command"
         } else if self.cloud_key_missing() {
             "Enter the provider key for this session in Settings"
         } else if self.model_status == ModelStatus::Connected {
             "Review chat settings"
         } else if self.managed_chat() {
-            "Start the recommended Qwen model on this device"
+            "Start the selected model on this device"
         } else {
             "Connect to the saved server"
         }
@@ -278,9 +322,21 @@ impl NativeApp {
         };
         let editing_current = editor == self.saved_editor();
         let busy = self.chat_model.busy() || self.is_typing;
+        let qwen = match editor {
+            Editor::Local(ManagedModel::Qwen | ManagedModel::QwenVision) => editor,
+            _ if self.saved_editor() == Editor::Local(ManagedModel::QwenVision) => {
+                self.saved_editor()
+            }
+            _ => Editor::Local(ManagedModel::Qwen),
+        };
         let choices = self.editor_buttons(
             [
-                (Editor::Local, "choose-qwen", "Local Qwen"),
+                (qwen, "choose-qwen", "Local Qwen"),
+                (
+                    Editor::Local(ManagedModel::AstaBrief),
+                    "choose-astabrief",
+                    "Local AstaBrief",
+                ),
                 (
                     Editor::Server(ChatApi::LlamaCpp),
                     "choose-external",
@@ -327,22 +383,56 @@ impl NativeApp {
                     self.data.models.models.join(", ")
                 )));
             }
-        } else {
+        } else if let Editor::Local(model) = editor {
+            let (description, id, select) = match model {
+                ManagedModel::Qwen => (
+                    "Recommended for everyday questions.",
+                    "restore-qwen",
+                    "Apply text-only Qwen",
+                ),
+                ManagedModel::QwenVision => (
+                    "Uses extra memory to interpret selected PDF regions. Each image requires confirmation.",
+                    "apply-qwen-vision",
+                    "Apply Qwen + Vision",
+                ),
+                ManagedModel::AstaBrief => (
+                    "Experimental for cited literature reviews. Check the evidence behind each claim.",
+                    "use-astabrief",
+                    "Use AstaBrief",
+                ),
+            };
             card = card
-                .child(div().text_color(orange_light()).child(QWEN_NAME))
-                .child(div().text_color(muted()).text_size(px(12.)).child(
-                    "Recommended · 8,192 context tokens. Starts on demand and runs on this device.",
-                ));
-            if !managed {
+                .child(div().text_color(orange_light()).child(model.name()))
+                .child(div().text_color(muted()).text_size(px(12.)).child(format!(
+                    "{description} Runs on demand on this device · 8,192 context tokens."
+                )));
+            if matches!(model, ManagedModel::Qwen | ManagedModel::QwenVision) {
                 card = card.child(
-                    Button::new("restore-qwen")
-                        .label("Reset to recommended Qwen")
+                    Switch::new("qwen-vision")
+                        .label("Use vision projector")
+                        .checked(model == ManagedModel::QwenVision)
+                        .disabled(busy)
+                        .on_change(cx.listener(|app, checked: &bool, _, cx| {
+                            let next = if *checked {
+                                ManagedModel::QwenVision
+                            } else {
+                                ManagedModel::Qwen
+                            };
+                            app.choose_chat_editor(Editor::Local(next), cx);
+                        })),
+                );
+            }
+            if !editing_current {
+                card = card.child(
+                    Button::new(id)
+                        .label(select)
                         .primary()
                         .disabled(busy)
-                        .on_click(cx.listener(|app, _, _, cx| {
+                        .on_click(cx.listener(move |app, _, _, cx| {
                             app.commit_server_settings(
                                 LlamaServerSettings {
                                     managed: true,
+                                    managed_model: Some(model),
                                     ..Default::default()
                                 },
                                 None,
@@ -360,13 +450,13 @@ impl NativeApp {
                     &humanize_key(status),
                     self.model_status.color(),
                 ));
-                if self.qwen_missing() {
+                if self.local_model_missing() {
                     let missing = match backend.map(|s| (s.model_installed, s.runtime_installed)) {
                         Some((Some(true), Some(false))) => "Install the local runtime.",
-                        Some((Some(false), Some(true))) => "Install the Qwen model.",
-                        _ => "Install Qwen and its local runtime.",
+                        Some((Some(false), Some(true))) => "Install the model.",
+                        _ => "Install the model and its local runtime.",
                     };
-                    let commands = setup_commands(backend);
+                    let commands = model.setup_commands(backend);
                     let instructions =
                         "Run setup from the project folder, then check the installation.";
                     card = card
@@ -386,7 +476,7 @@ impl NativeApp {
                                 .child(commands.clone()),
                         )
                         .child(
-                            Button::new("copy-qwen-command")
+                            Button::new("copy-model-command")
                                 .label("Copy setup")
                                 .secondary()
                                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -397,7 +487,7 @@ impl NativeApp {
                                 })),
                         )
                         .child(
-                            Button::new("check-qwen")
+                            Button::new("check-model")
                                 .label("Check installation")
                                 .secondary()
                                 .on_click(cx.listener(|app, _, _, cx| {
@@ -408,7 +498,7 @@ impl NativeApp {
                 }
             }
         }
-        if editing_current && !self.qwen_missing() {
+        if editing_current && !self.local_model_missing() {
             if self.cloud_key_missing() {
                 card =
                     card.child(div().text_size(px(12.)).text_color(yellow()).child(
@@ -438,19 +528,19 @@ impl NativeApp {
                         .on_click(cx.listener(|app, _, _, cx| app.connect_model(cx))),
                 );
             }
-            if self.qwen_running() {
+            if self.local_model_running() {
                 card = card.child(
-                    Button::new("stop-qwen")
+                    Button::new("stop-local-model")
                         .label(if self.chat_model.stopping() {
-                            "Stopping…"
+                            "Stopping…".into()
                         } else {
-                            "Stop Qwen"
+                            format!("Stop {}", self.local_model().label())
                         })
-                        .tooltip("Free the local model’s memory. You can start Qwen again here.")
+                        .tooltip("Free the model’s memory. You can start it again here.")
                         .compact()
                         .secondary()
                         .disabled(busy || self.model_status == ModelStatus::Connecting)
-                        .on_click(cx.listener(|app, _, _, cx| app.stop_qwen(cx))),
+                        .on_click(cx.listener(|app, _, _, cx| app.stop_local_model(cx))),
                 );
             }
             if let Some(error) = self
@@ -468,7 +558,7 @@ impl NativeApp {
             }
         } else if !editing_current {
             let current = if managed {
-                "Local Qwen remains selected until you save."
+                "Your current local model stays selected until you switch."
             } else if self.cloud_chat() {
                 "The saved API remains active until you switch models."
             } else {
@@ -500,6 +590,7 @@ impl NativeApp {
         };
         let mut settings = LlamaServerSettings {
             managed: false,
+            managed_model: None,
             api_format,
             allow_remote: false,
             server_url: self.input_text(InputTarget::ServerUrl, cx).trim().into(),
@@ -558,7 +649,7 @@ impl NativeApp {
                             app.model_status = ModelStatus::Offline;
                             app.notify(
                                 if managed {
-                                    "Local Qwen selected. Start it when you are ready."
+                                    "Local model selected. Start it when you are ready."
                                 } else if cloud {
                                     "Cloud settings saved. Select Connect to check the model."
                                 } else {
@@ -580,9 +671,9 @@ impl NativeApp {
         cx.notify();
     }
 
-    fn stop_qwen(&mut self, cx: &mut Context<Self>) {
-        if !self.qwen_running()
-            || self.editor() != Editor::Local
+    fn stop_local_model(&mut self, cx: &mut Context<Self>) {
+        if !self.local_model_running()
+            || self.editor() != self.saved_editor()
             || self.chat_model.busy()
             || self.is_typing
             || self.model_status == ModelStatus::Connecting
@@ -599,8 +690,8 @@ impl NativeApp {
                     app.chat_model.pending = None;
                     match result {
                         Ok(()) => {
-                            app.mark_qwen_stopped();
-                            app.notify("Qwen stopped.", green(), cx);
+                            app.mark_local_model_stopped();
+                            app.notify("Local model stopped.", green(), cx);
                         }
                         Err(error) => {
                             app.chat_model.error = Some(error.to_string());
@@ -618,7 +709,7 @@ impl NativeApp {
         cx.notify();
     }
 
-    fn mark_qwen_stopped(&mut self) {
+    fn mark_local_model_stopped(&mut self) {
         let mut backend = self.chat_backend().cloned().unwrap_or_default();
         backend.server_status = Some("stopped".into());
         backend.server_available = Some(false);
@@ -641,7 +732,7 @@ impl NativeApp {
         if self.chat_model.busy() || self.is_typing {
             return;
         }
-        if self.qwen_missing()
+        if self.local_model_missing()
             || self.cloud_key_missing()
             || self.model_status == ModelStatus::Connected
         {
@@ -657,7 +748,7 @@ impl NativeApp {
         self.model_status = ModelStatus::Connecting;
         self.notify(
             if managed {
-                "Starting local Qwen…"
+                "Starting local model…"
             } else if cloud {
                 "Checking the API connection…"
             } else {
@@ -679,7 +770,7 @@ impl NativeApp {
                                 response.llama_backend.as_ref(),
                             );
                             let name = response.active_model.as_deref().unwrap_or(if managed {
-                                QWEN_NAME
+                                app.local_model().name()
                             } else if cloud {
                                 "the cloud API"
                             } else {
@@ -709,5 +800,29 @@ impl NativeApp {
         )
         .detach();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_uses_only_the_selected_models_download_target() {
+        let missing = LlamaBackendStatus {
+            model_installed: Some(false),
+            runtime_installed: Some(true),
+            ..Default::default()
+        };
+        for (model, key) in [
+            (ManagedModel::Qwen, "qwen"),
+            (ManagedModel::QwenVision, "qwen-vision"),
+            (ManagedModel::AstaBrief, "astabrief"),
+        ] {
+            assert_eq!(
+                model.setup_commands(Some(&missing)),
+                format!("python scripts/setup_retrieval_models.py {key}")
+            );
+        }
     }
 }

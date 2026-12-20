@@ -23,6 +23,12 @@ impl Review {
 
 #[derive(Deserialize, Debug)]
 pub(crate) struct ReviewRow {
+    #[serde(default)]
+    pub doc_id: String,
+    #[serde(default)]
+    pub document_version: Option<String>,
+    #[serde(default)]
+    pub index_generation: Option<String>,
     pub doc_name: String,
     pub cells: HashMap<String, ReviewCell>,
 }

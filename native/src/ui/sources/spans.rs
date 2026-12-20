@@ -3,6 +3,8 @@
 //! string and must never be applied to the saved quote.
 use super::*;
 
+const OCR_CHECK: &str = "Check numbers, signs, exponents and units against the original PDF.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
     Exact,
@@ -32,7 +34,7 @@ impl<'a> Passages<'a> {
         self.items[self.current]
     }
 
-    pub fn ocr_notice(&self, source: &SourceChunk, selected: bool) -> Option<&'static str> {
+    pub fn ocr_notice(&self, source: &SourceChunk, selected: bool) -> Option<String> {
         let shown = if selected {
             std::slice::from_ref(&self.items[self.current])
         } else {
@@ -46,11 +48,12 @@ impl<'a> Passages<'a> {
         // parser's low-confidence threshold without scoring the quote itself.
         let low =
             shown.iter().any(|item| item.ocr && item.anchor) && source.has_low_confidence_ocr();
-        Some(if low {
-            "Some lines have low OCR confidence. Verify the text against the PDF."
+        let origin = if low {
+            "Some lines have low OCR confidence."
         } else {
-            "Includes OCR text. Check the PDF for recognition errors."
-        })
+            "Includes OCR text."
+        };
+        Some(format!("{origin} {OCR_CHECK}"))
     }
 
     /// Keep pages in reading order. Two passages on one page can still have
@@ -67,13 +70,17 @@ impl<'a> Passages<'a> {
     }
 }
 
-fn valid_region(bounds: Option<&[f64]>) -> Option<[f64; 4]> {
+pub(super) fn valid_region(bounds: Option<&[f64]>) -> Option<[f64; 4]> {
     let region: [f64; 4] = bounds?.try_into().ok()?;
     let [x0, y0, x1, y1] = region;
     (region.iter().all(|v| v.is_finite() && *v >= 0.) && x1 > x0 && y1 > y0).then_some(region)
 }
 
 impl SourceChunk {
+    pub(in crate::ui) fn quote_ocr_notice(&self) -> Option<String> {
+        self.passages(None).ocr_notice(self, false)
+    }
+
     fn has_low_confidence_ocr(&self) -> bool {
         let Some(page) = self.page_number.filter(|&p| p > 0) else {
             return false;
@@ -215,7 +222,13 @@ impl<'a> Passage<'a> {
             page,
             region,
             anchor,
-            ocr: origin == Origin::Exact && span["block_type"].as_str() == Some("ocr"),
+            // An exact sibling can come from a different kind of block. Only
+            // inherit missing block metadata on the original retrieval hit.
+            ocr: origin == Origin::Exact
+                && match span["block_type"].as_str() {
+                    Some(kind) => kind == "ocr",
+                    None => anchor && source.block_type.as_deref() == Some("ocr"),
+                },
         }
     }
 
@@ -227,6 +240,44 @@ impl<'a> Passage<'a> {
             Origin::Unresolved => Some("No exact location was found for this saved text."),
             _ => None,
         }
+    }
+}
+
+impl ChatMessage {
+    pub(in crate::ui) fn cited_ocr_notice(&self) -> Option<&str> {
+        self.ocr_notice
+            .get_or_init(|| self.compute_ocr_notice())
+            .as_deref()
+    }
+
+    fn compute_ocr_notice(&self) -> Option<String> {
+        // Deterministic numeric answers already carry their own scan warning.
+        if self.role != "assistant"
+            || self.sources.is_empty()
+            || self.content.is_empty()
+            || self
+                .content
+                .contains("Check the OCR readings against the scan")
+        {
+            return None;
+        }
+        // Most streamed answers contain no OCR. Avoid reparsing the growing
+        // answer and walking all of its Unicode quote offsets for each token.
+        if !self.sources.iter().any(|source| {
+            source.block_type.as_deref() == Some("ocr")
+                || source.provenance["evidence_spans"]
+                    .as_array()
+                    .is_some_and(|spans| spans.iter().any(|span| span["block_type"] == "ocr"))
+        }) {
+            return None;
+        }
+        let ids = self
+            .cited_sources()
+            .into_iter()
+            .filter(|source| source.passages(None).items.iter().any(|item| item.ocr))
+            .map(SourceChunk::label)
+            .collect::<Vec<_>>();
+        (!ids.is_empty()).then(|| format!("OCR in {}. {OCR_CHECK}", ids.join(", ")))
     }
 }
 
@@ -353,6 +404,53 @@ mod tests {
             ]}),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ocr_warnings_follow_visible_citations_without_inheriting_a_siblings_origin() {
+        let answer = |source: SourceChunk, text: &str, meta: Option<Value>| {
+            ChatMessage::from(&crate::api::StoredMessage {
+                role: "assistant".into(),
+                content: text.into(),
+                sources: vec![source],
+                meta,
+                ..Default::default()
+            })
+        };
+        let mut source = packed();
+        source.source_id = Some("S1".into());
+        source.block_type = Some("ocr".into());
+        let cited = "Result [[src:S1]]";
+        // Only the anchor can inherit its source's missing OCR block type.
+        source.provenance["evidence_spans"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("block_type");
+        assert!(answer(source.clone(), cited, None)
+            .cited_ocr_notice()
+            .is_some());
+        assert!(answer(source.clone(), "Result [[src:S2]]", None)
+            .cited_ocr_notice()
+            .is_none());
+        assert!(answer(
+            source.clone(),
+            cited,
+            Some(json!({"support":{"accounting":{"valid_source_ids":[]}}}))
+        )
+        .cited_ocr_notice()
+        .is_none());
+        assert!(answer(source.clone(), "Result [[src:S1]]\n\nCheck the OCR readings against the scan, especially signs, exponents and units.", None).cited_ocr_notice().is_none());
+        source.provenance["evidence_spans"][1]["block_type"] = json!("paragraph");
+        assert!(answer(source.clone(), cited, None)
+            .cited_ocr_notice()
+            .is_none());
+        source.block_type = Some("paragraph".into());
+        source.provenance["evidence_spans"][0]["block_type"] = json!("ocr");
+        assert!(answer(source.clone(), cited, None)
+            .cited_ocr_notice()
+            .is_some());
+        source.provenance["evidence_spans"][0]["resolution"] = json!("ambiguous");
+        assert!(answer(source, cited, None).cited_ocr_notice().is_none());
     }
 
     #[test]

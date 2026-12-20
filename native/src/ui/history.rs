@@ -29,6 +29,7 @@ impl NativeApp {
                 }
             }
         }
+        self.research.review_versions = None;
         self.research.private = private;
         self.data.conversation = None;
         self.selected_answer_id = None;

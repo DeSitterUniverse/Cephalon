@@ -14,6 +14,7 @@ impl NativeApp {
             Panel::Search => self.render_search(cx),
             Panel::Export => self.render_export_panel(cx),
             Panel::Reviews => self.render_reviews(cx),
+            Panel::Report => self.render_report(cx),
             Panel::Document => self.render_document(cx),
             Panel::Sources => self.render_sources(cx),
             Panel::Settings => self.render_settings(cx),
@@ -147,7 +148,20 @@ impl NativeApp {
         let compact = compact_navigation(viewport_width);
         let narrow = mode == LayoutMode::Narrow;
         let library_width = if compact { 276. } else { 298. };
-        let right_width = if viewport_width < px(1200.) {
+        let right_width = if !narrow
+            && matches!(
+                self.panel,
+                Panel::Sources | Panel::Support | Panel::Reviews | Panel::Export | Panel::Report
+            ) {
+            let library = if self.left_open && mode == LayoutMode::Wide {
+                library_width
+            } else {
+                0.
+            };
+            let navigation = if compact { 54. } else { 68. };
+            let available = f32::from(viewport_width) - library - navigation;
+            (available * 0.44).min(available - 540.).min(720.)
+        } else if viewport_width < px(1200.) {
             342.
         } else if viewport_width < px(1640.) {
             372.
@@ -199,7 +213,7 @@ impl NativeApp {
             .or_else(|| self.data.server.as_ref().map(|s| s.model_name.as_str()))
             .filter(|name| !name.trim().is_empty())
             .unwrap_or(if self.managed_chat() {
-                chat_model::QWEN_NAME
+                self.local_model().name()
             } else {
                 "Chat model"
             });

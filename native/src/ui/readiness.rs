@@ -132,15 +132,15 @@ impl NativeApp {
         if self.chat_model.busy() {
             return Some("Waiting for the chat model…");
         }
-        if self.qwen_missing() {
-            return Some("Set up Qwen in Settings to start chatting.");
+        if self.local_model_missing() {
+            return Some("Set up the local model in Settings to start chatting.");
         }
         if self.cloud_key_missing() {
             return Some("Add your provider’s API key in Settings to connect.");
         }
         if self.model_status != ModelStatus::Connected || self.data.models.active_model.is_none() {
             return Some(if self.managed_chat() {
-                "Start Qwen to send a question."
+                "Start your local model to send a question."
             } else {
                 "Connect a chat model to send a question."
             });
@@ -149,6 +149,11 @@ impl NativeApp {
             return Some("Review the remote server in Settings before sending questions.");
         }
         if self.research.scope == Scope::Chat {
+            if self.response_effort == Effort::Research {
+                return Some(
+                    "Choose a document scope for Research, or use another mode for chat only.",
+                );
+            }
             return self
                 .data
                 .settings
@@ -196,8 +201,8 @@ impl NativeApp {
                     .on_click(cx.listener(|this, _, _, cx| this.select_and_ingest(false, false, cx))),
             )
         } else if self.model_status != ModelStatus::Connected && self.managed_chat() {
-            (if self.qwen_missing() {"Set up local Qwen"} else {"Start your local chat model"},
-             "Qwen3.5 4B Q5_K_M runs on this device when you start it. You can browse the library and search document text while it is offline.",
+            (if self.local_model_missing() {"Set up your local model"} else {"Start your local chat model"},
+             "Your chosen chat model runs on this device. You can browse the library and search document text while it is offline.",
              Button::new("first-use-connect").label(self.model_action_label()).disabled(self.chat_model.busy())
                 .on_click(cx.listener(|app,_,_,cx|app.connect_model(cx))))
         } else if self.model_status != ModelStatus::Connected && self.cloud_chat() {
