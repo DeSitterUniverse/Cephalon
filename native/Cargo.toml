@@ -1,6 +1,6 @@
 [package]
 name = "cephalon"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2021"
 rust-version = "1.100"
 description = "Native GPUI desktop client for the Cephalon local RAG workbench"
