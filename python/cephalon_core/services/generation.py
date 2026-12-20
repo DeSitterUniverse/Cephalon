@@ -62,7 +62,9 @@ RESEARCH_INSTRUCTION = (
     "conditions, endpoints, uncertainty and limitations. Before comparing outcomes, check "
     "that measurements and methods are comparable. Distinguish reported findings from "
     "interpretation. Cite both sides of a difference and leave its cause open unless "
-    "the evidence explains it. Identify gaps without extrapolating."
+    "the evidence explains it. Different values alone establish neither disagreement nor "
+    "statistical significance. Use a short bullet for each study, then cite any comparison "
+    "in a separate sentence. Identify gaps without extrapolating."
 )
 REPAIR_INSTRUCTION = (
     "Repair the supplied candidate once. Remove unsupported claims, fix contradictions, numbers, units and "

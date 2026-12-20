@@ -227,16 +227,20 @@ def _wrong_study(claim: str, cited: list[SourceChunk], studies: dict[str, str] |
     if not studies or not cited:
         return False
     text = " ".join(claim.split()).casefold()
-    intro = re.match(r"^(?:in|according to) (?:the )?", text)
+    intro = re.match(r"^(?:in|according to) ", text)
     start = (text[intro.end():] if intro else text).lstrip("\"'“‘*_`")
-    for name in sorted(studies, key=len, reverse=True):
-        if len(name) < 4 or not start.startswith(name):
-            continue
-        rest = start[len(name):].lstrip("\"'”’*_`")
-        if (intro and rest.startswith(",")) or re.match(
-            r"^(?::|\s+(?:report(?:s|ed)?|found|shows?|showed|observed|measured)\b)", rest,
-        ):
-            return all(source.doc_id != studies[name] for source in cited)
+    # Try the literal title first. Only fall back to an optional article
+    # when it is not part of a longer study name.
+    names = sorted(studies, key=len, reverse=True)
+    for subject in dict.fromkeys((start, start.removeprefix("the ").lstrip("\"'“‘*_`"))):
+        for name in names:
+            if len(name) < 4 or not subject.startswith(name):
+                continue
+            rest = subject[len(name):].lstrip("\"'”’*_`")
+            if (intro and rest.startswith(",")) or re.match(
+                r"^(?::|\s+(?:report(?:s|ed)?|found|shows?|showed|observed|measured)\b)", rest,
+            ):
+                return all(source.doc_id != studies[name] for source in cited)
     return False
 
 

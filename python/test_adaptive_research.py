@@ -184,7 +184,10 @@ def test_ledger_switch_disables_study_map_and_all_extra_searches(monkeypatch):
     assert "research" not in meta["evidence_ledger"]
 
 
-@pytest.mark.parametrize("subject", ["Boreal Trial reports that", "In Boreal Trial,", "According to “Boreal Trial”,"])
+@pytest.mark.parametrize("subject", [
+    "Boreal Trial reports that", "The Boreal Trial reported that", "In Boreal Trial,",
+    "In the Boreal Trial,", "According to “Boreal Trial”,",
+])
 def test_same_metric_and_value_cannot_lend_a_different_paper_its_claim(subject):
     _, sources, meta = run(
         QUESTION, [paper(1, "Boreal", BOREAL), paper(2, "Delta", DELTA)], RagSettings(gap_retrieval=False),
