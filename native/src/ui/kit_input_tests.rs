@@ -560,7 +560,20 @@ fn cloud_model_uses_one_session_key_and_reset_stays_local(cx: &mut TestAppContex
                 ("GET /models/server", "200 OK", config),
             ],
         );
-        cx.run_until_parked();
+        // Saving clears the model status. GPUI can park before the HTTP
+        // workers deliver the refreshed status to the UI.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if app.read_with(cx, |app, _| app.data.models.llama_backend.is_some()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Model refresh timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let state = app.read(cx);
