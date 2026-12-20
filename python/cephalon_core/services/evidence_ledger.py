@@ -162,7 +162,7 @@ def build_evidence_ledger(
                 matched_needs = ["value"] if qualifying else []
                 score = float(qualifying)
             elif named and requirement.get("fact_query") and not structured:
-                score = _fact_coverage(requirement["fact_query"], text)
+                score = evidence_need_coverage(requirement, text)
                 qualifying = score >= SUFFICIENT_TERM_COVERAGE
             elif named and not structured:
                 substantive = is_qualifying_evidence(text)
@@ -308,6 +308,10 @@ def _without_excluded_titles(query: str) -> tuple[str, list[str]]:
     return " ".join([*parts, query[cursor:]]), excluded
 
 
+def _quoted_title(match: re.Match) -> str:
+    return match[0][1:-1].strip(" \t\r\n.,;:!?()[]")
+
+
 def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[dict[str, Any]]:
     """Return bounded requirements, giving each explicitly named paper its own slot.
 
@@ -322,9 +326,11 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
     if named_targets:
         # A title identifies the source, never the fact. In particular, a
         # title containing "results" must not turn a lookup into a synthesis.
-        question = TARGET_CLAUSE.sub(" ", scoped)
-        for title in named_targets:
-            question = re.sub(rf'["“‘\x27]{re.escape(title)}["”’\x27]', " ", question, flags=re.IGNORECASE)
+        titles = {title.casefold() for title in named_targets}
+        question = QUOTED_TARGET_RE.sub(
+            lambda match: " " if _quoted_title(match).casefold() in titles else match[0],
+            TARGET_CLAUSE.sub(" ", scoped),
+        )
         question = " ".join(question.split()).strip(" .;,")
         if excluded:
             question = _DOCUMENT_PREAMBLE.sub("", question)
@@ -392,7 +398,7 @@ def extract_named_document_targets(raw_query: str, *, has_exclusions: bool = Fal
         # Keep every positive title after the source preposition.
         titles = raw_query[unit_source.start():]
     for match in QUOTED_TARGET_RE.finditer(titles or ""):
-        value = next((group for group in match.groups() if group), "").strip(" \t\r\n.,;:!?()[]")
+        value = _quoted_title(match)
         if len(value) < 2 or value.casefold() in {"paper", "study", "source"}:
             continue
         if value.casefold() not in {item.casefold() for item in targets}:
@@ -443,6 +449,18 @@ def requires_bound_title(requirement: dict[str, Any]) -> bool:
         requirement.get("requested_unit") or requirement.get("excluded_titles")
         or _FILE_EXT.search(requirement.get("requested_title") or "")
     ))
+
+
+def numbered_title_forms(title: str) -> set[str]:
+    """Allow a filename to join a single name and version, e.g. Helios 2."""
+    main, _, subtitle = title.partition(":")
+    match = re.fullmatch(r"([^\W\d_]{4,})\s*(\d+)", main.strip())
+    if not match:
+        return set()
+    name, number = match.groups()
+    stems = {name.casefold() + join + number for join in (" ", "")}
+    full = {_normalized_identifier(f"{stem} {subtitle}") for stem in stems}
+    return full if _EDITION.search(subtitle) else full | stems
 
 
 def resolve_answer_title(title: str, documents: list[dict[str, Any]]) -> str | None:
@@ -654,7 +672,7 @@ def evidence_need_coverage(requirement: dict[str, Any], evidence: str) -> float:
     """
 
     if requirement.get("fact_query"):
-        return _fact_coverage(requirement["fact_query"], evidence)
+        return _fact_coverage(requirement["fact_query"], evidence, named=True)
     if requirement.get("requested_unit"):
         return float(_contains_unit(requirement["requested_unit"], _factual_lines(evidence)))
     needs = [str(value).casefold() for value in requirement.get("evidence_need", [])]
@@ -712,7 +730,7 @@ def _factual_lines(evidence: str) -> str:
     )
 
 
-def _fact_coverage(question: str, evidence: str) -> float:
+def _fact_coverage(question: str, evidence: str, *, named: bool = False) -> float:
     """Conservative lexical check, excluding scope labels and question echoes."""
     question = SCOPE_SUFFIX.sub("", SCOPE_PREFIX.sub("", question))
     if section := section_overview.requested(question):
@@ -733,6 +751,10 @@ def _fact_coverage(question: str, evidence: str) -> float:
     # For example, a response deadline cannot establish a refund deadline.
     topic = required - {"many", "business", "day", "days", "hour", "week", "month", "year", "minute", "second"}
     if topic and not topic.intersection(available):
+        return 0.0
+    # For a two-term subject, one shared word already hits the 50% cut.
+    # A passage reporting helium pressure cannot establish neon pressure.
+    if named and len(required) == len(topic) == 2 and not required <= available:
         return 0.0
     if not available.difference(required):
         return 0.0

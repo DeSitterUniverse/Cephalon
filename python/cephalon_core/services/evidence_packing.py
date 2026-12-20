@@ -7,11 +7,13 @@ import re
 import time
 from typing import Any
 
+from .. import storage
 from ..schemas import RagSettings, SourceChunk
 from . import document_scope, evidence_spans, pdf_evidence, prompt_budget, retrieval, support
 from .evidence_ledger import (
-    MAX_LEDGER_SOURCES, UNIT_REQUEST, _contains_unit, build_evidence_ledger, document_identity_matches,
-    plan_requirements, requires_bound_title, resolve_answer_title,
+    MAX_LEDGER_SOURCES, UNIT_REQUEST, _EDITION, _contains_unit, _identifier_tokens, _normalized_identifier,
+    build_evidence_ledger, document_identity_matches, numbered_title_forms, plan_requirements,
+    requires_bound_title, resolve_answer_title,
 )
 from .table_retrieval import requested_unit_values
 
@@ -22,6 +24,7 @@ DOCUMENT_REQUEST = re.compile(
     r"(?:in|from)\s+(?:my|our|the|these|those|this)\s+(?:files?|reports?|documents?|papers?|notes|studies))\b",
     re.IGNORECASE,
 )
+MAX_TITLE_CATALOG = 256
 CONTROL_MARKER = re.compile(r"<\|[^<>|\n]{1,80}\|>|\[/?INST\]", re.IGNORECASE)
 # Narrow defense in depth. Exclude direct attempts to replace the instruction
 # hierarchy, without treating technical descriptions of such phrases as orders.
@@ -69,6 +72,74 @@ def _format(source: SourceChunk) -> str:
     return retrieval.format_source_context(
         source.source_id, _plain_data(" ".join(label.splitlines())), _plain_data(source.chunk_id), source.evidence_text,
     )
+
+
+def _published_title(conn, item: dict, sources: list[SourceChunk]) -> str | None:
+    """Check an opaque PDF name against two readings of its title page.
+
+    The independent reading must begin with the requested full title, and
+    the layout reader must also put it on standalone lines in the first
+    parent. A mention inside the article never names its containing PDF.
+    """
+    title = " ".join(item["requested_title"].split())
+    if len(_identifier_tokens(title)) < 3 or _EDITION.search(title):
+        return None
+    if any(document_identity_matches(item, source) for source in sources):
+        return None
+    predicate, params = document_scope.current_filter()
+    rows = storage.fetchall(
+        conn, f"""SELECT documents.id AS doc_id, documents.content_hash, documents.active_generation,
+                         documents.display_name AS document_name, documents.path AS document_path,
+                         substr(p.text, 1, 512) AS opening, substr(layout.text, 1, 1024) AS layout
+                  FROM documents
+                  LEFT JOIN pdf_page_texts p ON p.doc_id = documents.id AND p.page_number = 1
+                  LEFT JOIN chunks c ON c.doc_id = documents.id AND c.chunk_index = 0 AND c.page_number = 1
+                  LEFT JOIN parent_chunks layout ON layout.id = c.parent_id
+                       AND layout.doc_id = documents.id AND layout.parent_index = 0
+                  WHERE {predicate} LIMIT ?""",
+        (*params, MAX_TITLE_CATALOG + 1),
+    )
+    if len(rows) > MAX_TITLE_CATALOG or any(document_identity_matches(item, dict(row)) for row in rows):
+        return None
+    prefix = title.casefold() + " "
+    matches = [row for row in rows if " ".join((row["opening"] or "").split()).casefold().startswith(prefix)]
+    if len(matches) != 1:
+        return None
+    row, = matches
+    filename = re.split(r"[\\/]", row["document_path"])[-1]
+    if not filename.lower().endswith(".pdf") or not row["active_generation"] or not row["content_hash"]:
+        return None
+    # A wrapped subtitle can carry an edition qualifier on its own line.
+    tail = " ".join((row["opening"] or "").split()).casefold()[len(prefix):]
+    if any(_EDITION.search(_normalized_identifier(name))
+           for name in (filename, row["document_name"], " ".join(tail.split()[:2])) if name):
+        return None
+    heading = r"\s+".join(map(re.escape, title.split()))
+    if not re.search(rf"^[ \t]*{heading}[ \t]*\r?\n", row["layout"] or "", re.I | re.M):
+        return None
+    anchors = [s for s in sources if s.doc_id == row["doc_id"]]
+    if not anchors or any(
+        s.document_version != row["content_hash"] or s.provenance.get("index_generation") != row["active_generation"]
+        for s in anchors
+    ):
+        return None
+    return row["doc_id"]
+
+
+def _bind_overview_title(conn, item: dict, sources: list[SourceChunk], *, layout: bool) -> None:
+    """Resolve narrow title variants only for a single narrative request."""
+    if not item.get("named_document") or not (item.get("evidence_need") or item.get("requested_section")):
+        return
+    if forms := numbered_title_forms(item["requested_title"]):
+        catalog = document_scope.named_catalog(conn)
+        matches = {
+            row["doc_id"] for row in catalog or []
+            if any(_normalized_identifier(re.split(r"[\\/]", name)[-1]) in forms
+                   for name in (row["document_name"], row["document_path"]) if name)
+        }
+        item["resolved_doc_id"] = next(iter(matches)) if len(matches) == 1 else None
+    elif layout and (doc_id := _published_title(conn, item, sources)):
+        item["resolved_doc_id"] = doc_id
 
 
 def _checklist(ledger: dict) -> str:
@@ -153,6 +224,9 @@ def prepare(
         ]
         for item in requirements:
             item["resolved_doc_id"] = resolve_answer_title(item["requested_title"], catalog or [])
+    elif conn is not None and eligible and len(requirements) == 1:
+        _bind_overview_title(conn, requirements[0], eligible, layout=settings.layout_evidence)
+    if any("resolved_doc_id" in item for item in requirements):
         eligible = [
             source for source in eligible
             if any(document_identity_matches(item, source) for item in requirements)
