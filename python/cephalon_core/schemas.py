@@ -1,7 +1,7 @@
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field, field_validator
-from urllib.parse import urlparse
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, field_validator, model_validator
+from urllib.parse import urlparse, urlsplit
 
 
 class Message(BaseModel):
@@ -12,6 +12,7 @@ class Message(BaseModel):
 class RagSettings(BaseModel):
     top_k: int = 20
     rerank_top_n: int = 3
+    rerank_candidate_limit: int | None = Field(default=None, ge=1, le=256)
     max_tokens: int = 4096
     temperature: float = 0.4
     parent_target_tokens: int = 520
@@ -108,34 +109,113 @@ class IngestRequest(BaseModel):
     force_text: bool = False
 
 
+class ExpectedDocumentVersion(BaseModel):
+    document_id: str = Field(pattern=r"\S")
+    content_hash: str = Field(pattern=r"\S")
+    active_generation: str = Field(pattern=r"\S")
+
+
 class QueryRequest(BaseModel):
     prompt: str
+    document_ids: list[str] | None = Field(default=None, max_length=2000)
+    expected_document_versions: list[ExpectedDocumentVersion] | None = Field(
+        default=None, min_length=2, max_length=10,
+    )
+    private: bool = False
+    regenerate_message_id: str | None = None
     request_id: str | None = None
     model: str = ""
     conversation_id: str | None = None
     retrieval_scope: Literal["auto", "off", "low", "medium", "high"] = "medium"
-    response_effort: Literal["quick", "balanced", "thorough"] = "balanced"
+    response_effort: Literal["quick", "balanced", "thorough", "research"] = "balanced"
     history: list[Message] = Field(default_factory=list)
     settings: RagSettings | None = None
+
+    @model_validator(mode="after")
+    def validate_review_selection(self) -> Self:
+        versions = self.expected_document_versions
+        if versions is not None:
+            selected = self.document_ids or []
+            reviewed = {version.document_id for version in versions}
+            if len(reviewed) != len(versions) or len(reviewed) != len(selected) or reviewed != set(selected):
+                raise ValueError("Each selected document must have exactly one reviewed version.")
+        return self
 
 
 class LoadModelRequest(BaseModel):
     model: str = ""
 
 
-class LlamaServerSettings(BaseModel):
+class LlamaServerSettings(BaseModel, frozen=True):
+    managed: bool = False
+    managed_model: Literal["qwen", "qwen_vision", "astabrief"] = "qwen"
+    api_format: Literal["llama_cpp", "openai", "compatible"] = "llama_cpp"
+    # A credential belongs to this immutable destination for one process only.
+    # Settings, API responses and event payloads all use Pydantic serialization.
+    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     server_url: str = "http://127.0.0.1:8080"
+    allow_remote: bool = False
     model_name: str = "External llama.cpp server"
     context_tokens: int | None = None
+
+    @property
+    def cloud(self) -> bool:
+        return self.api_format != "llama_cpp"
 
     @field_validator("server_url")
     @classmethod
     def validate_server_url(cls, value: str) -> str:
         clean = value.strip().rstrip("/")
         parsed = urlparse(clean)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError("server_url must be a complete http:// or https:// URL, including its port.")
+        if parsed.username is not None or parsed.password is not None or "?" in clean or "#" in clean:
+            raise ValueError("Server URLs cannot include credentials, a query or fragment.")
+        if any(char.isspace() or char == "\\" for char in clean) or parsed.port == 0:
+            raise ValueError("Invalid server URL.")
         return clean
+
+    @model_validator(mode="after")
+    def validate_provider(self) -> Self:
+        if not self.managed and self.managed_model != "qwen":
+            raise ValueError("Choose a managed model only for a local managed server.")
+        if not self.cloud:
+            if self.api_key is not None:
+                raise ValueError("Only Cloud API settings accept a key.")
+            return self
+        if self.managed or not self.context_tokens or self.model_name == "External llama.cpp server":
+            raise ValueError("Choose a cloud model ID and its context limit.")
+        if self.api_format == "openai" and self.server_url != "https://api.openai.com/v1":
+            raise ValueError("Use the official OpenAI API base URL.")
+        endpoint = urlsplit(self.server_url)
+        if not self.local and endpoint.scheme != "https":
+            raise ValueError("Remote cloud APIs require HTTPS.")
+        if not self.server_url.isascii() or not self.server_url.isprintable():
+            raise ValueError("Use a printable ASCII API base URL.")
+        if any(part in {".", ".."} for part in endpoint.path.split("/")) or "%" in self.server_url:
+            raise ValueError("Use a plain API base URL without path traversal or URL escapes.")
+        if endpoint.path.lower().endswith(("/chat/completions", "/responses", "/models")):
+            raise ValueError("Enter the API base URL, excluding the operation name.")
+        return self
+
+    @property
+    def api_base(self) -> str:
+        """Cloud settings name a versioned base. Bare server origins default to v1."""
+        if self.cloud and urlsplit(self.server_url).path:
+            return self.server_url
+        return self.server_url + "/v1"
+
+    @property
+    def local(self) -> bool:
+        from ipaddress import ip_address
+
+        host = urlparse(self.server_url).hostname
+        if host == "localhost":
+            return True
+        try:
+            return ip_address(host).is_loopback
+        except ValueError:
+            return False
 
     @field_validator("model_name")
     @classmethod
@@ -189,6 +269,7 @@ class SourceChunk(BaseModel):
     rank: int
     source_id: str | None = None
     doc_id: str
+    document_version: str | None = None
     doc_name: str
     chunk_id: str
     parent_id: str | None = None
@@ -248,6 +329,7 @@ class GoldEvidence(BaseModel):
     id: str
     source_kind: Literal["text", "table", "cell", "asset"] = "text"
     doc_id: str | None = None
+    document_version: str | None = None
     chunk_id: str | None = None
     text_contains: list[str] = Field(default_factory=list)
     page_number: int | None = None
@@ -282,6 +364,11 @@ class EvalItem(BaseModel):
     id: str
     question: str
     expected_doc_ids: list[str] = Field(default_factory=list)
+    document_id_map: dict[str, str] = Field(
+        default_factory=dict, exclude=True,
+        validation_alias=AliasChoices("document_id_map", "_resolved_doc_ids_by_key"),
+        description="Manifest keys mapped to the indexed document IDs in expected_doc_ids.",
+    )
     expected_chunk_ids: list[str] = Field(default_factory=list)
     reference_answer: str | None = None
     tags: list[str] = Field(default_factory=list)
@@ -303,13 +390,34 @@ class EvalItem(BaseModel):
         description="Execute this case three times for latency variance without duplicate grading.",
     )
 
+    @model_validator(mode="after")
+    def resolve_evidence_documents(self) -> Self:
+        """Store gold labels in the same ID space as the captured sources."""
+        if not self.document_id_map:
+            return self
+        expected = set(self.expected_doc_ids)
+        resolved = []
+        for target in self.gold_evidence:
+            key = target.doc_id
+            if key is None:
+                resolved.append(target)
+                continue
+            doc_id = self.document_id_map.get(key, key)
+            if not doc_id or doc_id not in expected:
+                raise ValueError("Gold evidence must resolve to an expected document.")
+            if key in expected and key != doc_id:
+                raise ValueError("A manifest key cannot override an indexed document ID.")
+            resolved.append(target.model_copy(update={"doc_id": doc_id}))
+        self.gold_evidence = resolved
+        return self
+
 
 class EvalRunRequest(BaseModel):
     """Request a retrieval evaluation, optionally grading captured answers."""
 
     evals: list[EvalItem]
     pipeline: str = "hybrid_rerank"
-    top_k: int = 10
+    top_k: int = Field(default=10, ge=1, le=100)
     answers: dict[str, str] = Field(default_factory=dict)
     sources: dict[str, list[dict[str, Any]]] = Field(
         default_factory=dict,

@@ -25,7 +25,8 @@ def main() -> None:
     require_python_314()
     os.environ["PYTHONNOUSERSITE"] = "1"
     run(sys.executable, "-m", "pip", "install", "--upgrade", "pip")
-    run(sys.executable, "-m", "pip", "install", "--upgrade", "-r", "requirements.txt")
+    run(sys.executable, "-m", "pip", "install", "--upgrade", "-r", "requirements-dev.txt")
+    run(sys.executable, "-m", "pip", "check")
     run(sys.executable, "scripts/preflight_runtime.py")
 
 

@@ -17,16 +17,15 @@ def build():
     
     hidden_imports = [
         "lancedb",
-        "tokenizers",
         "numpy",
-        "huggingface_hub",
         "uvicorn",
         "docx",
+        "pptx",
+        "pypdfium2",
         "openpyxl",
         "pypdf",
         "pdfplumber",
         "pdfminer",
-        "cephalon_core.services.jina_reranker_worker",
     ]
     excluded_modules = [
         "transformers",
@@ -36,6 +35,12 @@ def build():
         "flax",
         "optimum",
         "accelerate",
+        "sentence_transformers",
+        "tokenizers",
+        "huggingface_hub",
+        "langchain",
+        "langchain_core",
+        "langchain_text_splitters",
     ]
     
     cmd = [
@@ -45,8 +50,6 @@ def build():
         "--onedir",
         "--name", "engine",
         "--add-data", add_data_arg("AI_SYSTEM_AWARENESS.md", "."),
-        "--add-data", add_data_arg("CEPHALON_ARCHITECTURE_DEEP_DIVE.html", "."),
-        "--runtime-hook", "python/cephalon_core/frozen_worker_hook.py",
         "python/main.py",
     ]
     
@@ -63,8 +66,8 @@ def build():
     target_dir = REPO_ROOT / "backend"
     destination_dir = target_dir / "engine"
     
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
+    if destination_dir.exists():
+        shutil.rmtree(destination_dir)
         
     shutil.copytree(source_dir, destination_dir)
     

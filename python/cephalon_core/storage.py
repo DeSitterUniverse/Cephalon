@@ -1,4 +1,3 @@
-import datetime as dt
 import json
 import os
 import sqlite3
@@ -9,11 +8,13 @@ from typing import Any
 import lancedb
 import pyarrow as pa
 
-from .config import ACTIVE_VECTOR_TABLE, EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID, Settings
+from .config import ACTIVE_VECTOR_TABLE, EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID, Settings, embedding_config_hash
 from .schemas import LlamaServerSettings, RagSettings
+from .services import import_warnings
 
 
 SQLITE_LOCK = threading.RLock()
+MAX_CONVERSATION_TITLES = 200
 
 VECTOR_SCHEMA = pa.schema([
     pa.field("vector", pa.list_(pa.float32(), EMBEDDING_DIMENSION)),
@@ -602,6 +603,139 @@ def run_migrations(conn: sqlite3.Connection, settings: Settings) -> None:
         """)
         mark_migration(conn, "020_deferred_conversation_memory")
 
+    if not migration_applied(conn, "021_embedding_vector_space"):
+        add_column_if_missing(conn, "documents", "embedding_vector_space_json", "TEXT")
+        mark_migration(conn, "021_embedding_vector_space")
+    if not migration_applied(conn, "022_conversation_memory_vector_space"):
+        add_column_if_missing(conn, "conversation_memory", "text", "TEXT")
+        add_column_if_missing(conn, "conversation_memory", "embedding_config_hash", "TEXT")
+        # Legacy memories refer to the retired embedding space. The source
+        # conversations remain available, but their old retrieval memories
+        # and queued memory work are intentionally discarded on upgrade.
+        execute(conn, "DELETE FROM conversation_memory")
+        execute(conn, "DELETE FROM memory_jobs")
+        mark_migration(conn, "022_conversation_memory_vector_space")
+    if not migration_applied(conn, "023_retrieval_model_diagnostics"):
+        add_column_if_missing(conn, "retrieval_queries", "model_stack_json", "TEXT NOT NULL DEFAULT '{}'")
+        mark_migration(conn, "023_retrieval_model_diagnostics")
+
+    if not migration_applied(conn, "024_embeddinggemma2_vector_space"):
+        # A 768d legacy model is still incompatible with Gemma's 768d space.
+        execute(conn, "UPDATE documents SET stale_embedding = 1 WHERE type = 'file' AND COALESCE(embedding_config_hash, '') != ?", (embedding_config_hash(),))
+        # Saved messages survive; retrieval memories from prior models do not.
+        execute(conn, "DELETE FROM memory_jobs WHERE message_id IN (SELECT message_id FROM conversation_memory WHERE COALESCE(embedding_config_hash, '') != ?)", (embedding_config_hash(),))
+        execute(conn, "DELETE FROM conversation_memory WHERE COALESCE(embedding_config_hash, '') != ?", (embedding_config_hash(),))
+        mark_migration(conn, "024_embeddinggemma2_vector_space")
+
+    if not migration_applied(conn, "025_embeddinggemma2_q8_vector_space"):
+        execute(conn, "UPDATE documents SET stale_embedding = 1 WHERE type = 'file' AND COALESCE(embedding_config_hash, '') != ?", (embedding_config_hash(),))
+        execute(conn, "DELETE FROM memory_jobs WHERE message_id IN (SELECT message_id FROM conversation_memory WHERE COALESCE(embedding_config_hash, '') != ?)", (embedding_config_hash(),))
+        execute(conn, "DELETE FROM conversation_memory WHERE COALESCE(embedding_config_hash, '') != ?", (embedding_config_hash(),))
+        mark_migration(conn, "025_embeddinggemma2_q8_vector_space")
+
+    if not migration_applied(conn, "026_document_observations"):
+        for column, definition in (
+            ("indexed_mtime_ns", "INTEGER"),
+            ("observed_size_bytes", "INTEGER"),
+            ("observed_mtime_ns", "INTEGER"),
+            ("observed_content_hash", "TEXT"),
+        ):
+            add_column_if_missing(conn, "documents", column, definition)
+        mark_migration(conn, "026_document_observations")
+
+    if not migration_applied(conn, "027_index_publications"):
+        add_column_if_missing(conn, "documents", "active_generation", "TEXT")
+        execute(conn, """
+            CREATE TABLE IF NOT EXISTS index_publications (
+                generation TEXT PRIMARY KEY,
+                doc_id TEXT NOT NULL,
+                previous_generation TEXT,
+                state TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+        """)
+        mark_migration(conn, "027_index_publications")
+
+    if not migration_applied(conn, "028_memory_cleanup"):
+        execute(conn, "CREATE TABLE IF NOT EXISTS memory_cleanup (id TEXT PRIMARY KEY)")
+        execute(conn, "CREATE INDEX IF NOT EXISTS idx_answer_message ON answer_records(message_id)")
+        mark_migration(conn, "028_memory_cleanup")
+
+    if not migration_applied(conn, "029_job_checkpoints"):
+        executescript(conn, """
+            CREATE TABLE IF NOT EXISTS job_files (
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                error TEXT,
+                doc_id TEXT,
+                PRIMARY KEY(job_id, position)
+            );
+            CREATE INDEX IF NOT EXISTS idx_jobs_run_status ON jobs(reindex_run_id, status);
+            CREATE INDEX IF NOT EXISTS idx_jobs_queued ON jobs(created_at) WHERE status = 'queued';
+        """)
+        mark_migration(conn, "029_job_checkpoints")
+
+    if not migration_applied(conn, "030_collection_reviews"):
+        executescript(conn, """
+            CREATE TABLE IF NOT EXISTS collection_reviews (
+                id TEXT PRIMARY KEY,
+                question TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS review_documents (
+                review_id TEXT NOT NULL REFERENCES collection_reviews(id) ON DELETE CASCADE,
+                doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                document_version TEXT NOT NULL,
+                row_json TEXT,
+                PRIMARY KEY(review_id, doc_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_review_documents_doc ON review_documents(doc_id);
+            CREATE INDEX IF NOT EXISTS idx_reviews_status ON collection_reviews(status, created_at);
+        """)
+        mark_migration(conn, "030_collection_reviews")
+
+    if not migration_applied(conn, "031_pending_reviews"):
+        execute(conn, """
+            CREATE INDEX IF NOT EXISTS idx_review_pending ON review_documents(review_id, position)
+            WHERE row_json IS NULL
+        """)
+        mark_migration(conn, "031_pending_reviews")
+
+    if not migration_applied(conn, "032_review_generations"):
+        # A NULL generation is a valid snapshot of a legacy index. Pre-upgrade
+        # reviews never recorded one, so keep their selections and require a
+        # refresh before showing excerpts, even if the file bytes still match.
+        add_column_if_missing(conn, "review_documents", "index_generation", "TEXT DEFAULT 'unverified'")
+        mark_migration(conn, "032_review_generations")
+
+    if not migration_applied(conn, "033_pdf_page_texts"):
+        # Store the independent text layer once per page. Page offsets belong
+        # to the same generation as the chunks published in this transaction.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pdf_page_texts (
+                doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                page_number INTEGER NOT NULL CHECK (page_number > 0),
+                text TEXT NOT NULL,
+                PRIMARY KEY (doc_id, page_number)
+            ) WITHOUT ROWID
+        """)
+        mark_migration(conn, "033_pdf_page_texts")
+
+    if not migration_applied(conn, "034_conversation_title_pages"):
+        executescript(conn, """
+            CREATE INDEX IF NOT EXISTS idx_conversation_titles
+                ON conversations(archived, updated_at DESC, id DESC);
+            DROP INDEX IF EXISTS idx_conversations_updated;
+        """)
+        mark_migration(conn, "034_conversation_title_pages")
+
     execute(
         conn,
         "INSERT OR IGNORE INTO documents (id, path, display_name, content_hash, chunk_count, status, type) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -644,24 +778,6 @@ def upsert_chunk_fts(conn: sqlite3.Connection, chunk_id: str, doc_id: str, text:
         conn.commit()
 
 
-def delete_document_fts(conn: sqlite3.Connection, doc_id: str) -> None:
-    ensure_chunks_fts(conn)
-    execute(conn, "DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
-
-
-def delete_document_hierarchy(conn: sqlite3.Connection, doc_id: str) -> None:
-    with SQLITE_LOCK:
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM summary_nodes WHERE doc_id = ?", (doc_id,))
-        cursor.execute("DELETE FROM parent_chunks WHERE doc_id = ?", (doc_id,))
-        conn.commit()
-
-
-def clean_generated_vector_state(_settings: Settings, _lance_conn, _active_table: str = ACTIVE_VECTOR_TABLE) -> None:
-    """Compatibility hook: never back up or delete vector tables at startup."""
-    return None
-
-
 def ensure_default_settings(conn: sqlite3.Connection, settings: Settings) -> None:
     existing = fetchone(conn, "SELECT value FROM app_settings WHERE key = 'rag'")
     if existing:
@@ -671,9 +787,14 @@ def ensure_default_settings(conn: sqlite3.Connection, settings: Settings) -> Non
 
 
 def get_llama_server_settings(conn: sqlite3.Connection, settings: Settings) -> LlamaServerSettings:
+    from .services import managed_chat
+
     row = fetchone(conn, "SELECT value FROM app_settings WHERE key = 'llama_server'")
-    if row:
-        return LlamaServerSettings(**json.loads(row["value"]))
+    stored = json.loads(row["value"]) if row else {}
+    if stored.get("managed") is False:
+        return LlamaServerSettings(**stored)
+    if stored.get("managed") or not settings.external_chat_configured:
+        return managed_chat.defaults(settings, stored.get("managed_model", "qwen"))
     return LlamaServerSettings(
         server_url=settings.llama_server_url,
         model_name=settings.llama_server_model,
@@ -717,18 +838,25 @@ def get_document_tags(conn: sqlite3.Connection, doc_id: str) -> list[str]:
     return [row["tag"] for row in rows]
 
 
-def document_payload(conn: sqlite3.Connection, row: sqlite3.Row, tags: list[str] | None = None) -> dict[str, Any]:
+def document_payload(
+    conn: sqlite3.Connection, row: sqlite3.Row, tags: list[str] | None = None, *, detail: bool = False,
+) -> dict[str, Any]:
     display_name = row["display_name"] or os.path.basename(row["path"])
+    warnings = import_warnings.from_record(row["parse_warnings"])
     return {
         "id": row["id"],
         "name": display_name if display_name != row["path"] else os.path.basename(row["path"]),
         "path": row["path"],
+        "content_hash": row["content_hash"],
+        "active_generation": row["active_generation"],
         "status": row["status"],
         "chunks": row["chunk_count"] or 0,
         "type": row["type"],
         "size_bytes": row["size_bytes"] or 0,
         "modified_at": row["modified_at"],
         "last_error": row["last_error"],
+        "parse_warning_count": len(warnings),
+        **({"parse_warnings": warnings[:import_warnings.PREVIEW_LIMIT]} if detail else {}),
         "last_indexed_at": row["last_indexed_at"],
         "embedding_model_id": row["embedding_model_id"] if "embedding_model_id" in row.keys() else None,
         "embedding_dim": row["embedding_dim"] if "embedding_dim" in row.keys() else None,
@@ -751,24 +879,26 @@ def list_document_payloads(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def get_document_payload(conn: sqlite3.Connection, doc_id: str, preview_limit: int = 20) -> dict[str, Any] | None:
-    row = fetchone(conn, "SELECT * FROM documents WHERE id = ? AND type = 'file'", (doc_id,))
-    if not row:
-        return None
-    tags = get_document_tags(conn, doc_id)
-    chunks = fetchall(
-        conn,
-        """
-        SELECT id, chunk_index, text, block_type, section_heading, heading_path,
-               page_number, page_end, block_index, bounding_box, token_count,
-               char_count, chunking_profile, embedding_status
-        FROM chunks
-        WHERE doc_id = ?
-        ORDER BY chunk_index
-        LIMIT ?
-        """,
-        (doc_id, preview_limit),
-    )
-    payload = document_payload(conn, row, tags)
+    # Read warnings and preview rows from the same published generation.
+    with SQLITE_LOCK:
+        row = fetchone(conn, "SELECT * FROM documents WHERE id = ? AND type = 'file'", (doc_id,))
+        if not row:
+            return None
+        tags = get_document_tags(conn, doc_id)
+        chunks = fetchall(
+            conn,
+            """
+            SELECT id, chunk_index, text, block_type, section_heading, heading_path,
+                   page_number, page_end, block_index, bounding_box, token_count,
+                   char_count, chunking_profile, embedding_status
+            FROM chunks
+            WHERE doc_id = ?
+            ORDER BY chunk_index
+            LIMIT ?
+            """,
+            (doc_id, preview_limit),
+        )
+    payload = document_payload(conn, row, tags, detail=True)
     payload["chunk_preview"] = [
         {
             "id": chunk["id"],
@@ -811,7 +941,9 @@ def active_embedding_metadata(app_state=None) -> dict[str, int | str]:
     }
 
 
-def create_reindex_run(conn: sqlite3.Connection, mode: str, total_documents: int) -> dict[str, Any]:
+def create_reindex_run(
+    conn: sqlite3.Connection, mode: str, total_documents: int, *, commit: bool = True,
+) -> dict[str, Any]:
     import uuid
 
     now = int(time.time())
@@ -824,6 +956,7 @@ def create_reindex_run(conn: sqlite3.Connection, mode: str, total_documents: int
         VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (run_id, mode, status, total_documents, now, now, now if total_documents == 0 else None),
+        commit=commit,
     )
     return get_reindex_run(conn, run_id) or {}
 
@@ -834,7 +967,7 @@ def get_reindex_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | N
 
 
 def latest_reindex_run(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    row = fetchone(conn, "SELECT * FROM reindex_runs ORDER BY created_at DESC LIMIT 1")
+    row = fetchone(conn, "SELECT * FROM reindex_runs ORDER BY created_at DESC, rowid DESC LIMIT 1")
     return row_to_dict(row)
 
 
@@ -842,8 +975,11 @@ def refresh_reindex_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any]
     run = get_reindex_run(conn, run_id)
     if not run:
         return None
-    rows = fetchall(conn, "SELECT status FROM jobs WHERE reindex_run_id = ?", (run_id,))
-    counts = {status: sum(1 for row in rows if row["status"] == status) for status in ("queued", "running", "succeeded", "failed", "cancelled")}
+    rows = fetchall(
+        conn, "SELECT status, count(*) AS n FROM jobs WHERE reindex_run_id = ? GROUP BY status", (run_id,),
+    )
+    counts = dict.fromkeys(("queued", "running", "succeeded", "failed", "cancelled"), 0)
+    counts.update({row["status"]: row["n"] for row in rows})
     processed = counts["succeeded"] + counts["failed"] + counts["cancelled"]
     total = int(run["total_documents"])
     terminal = processed >= total
@@ -881,18 +1017,23 @@ def create_conversation(conn: sqlite3.Connection, title: str | None = None) -> d
     return {"id": conversation_id, "title": clean_title, "created_at": now, "updated_at": now}
 
 
-def list_conversations(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
-    rows = fetchall(
-        conn,
-        """
-        SELECT id, title, created_at, updated_at
-        FROM conversations
-        WHERE archived = 0
-        ORDER BY updated_at DESC
-        LIMIT ?
-        """,
-        (limit,),
-    )
+def list_conversations(
+    conn: sqlite3.Connection,
+    limit: int = 50,
+    *,
+    archived: bool = False,
+    before: tuple[int, str] | None = None,
+) -> list[dict[str, Any]]:
+    # Timestamps use whole seconds. Seek by the full sort key, even if the
+    # last chat on the previous page was deleted or moved to another list.
+    query = "SELECT id, title, created_at, updated_at FROM conversations WHERE archived = ?"
+    params = (int(archived),)
+    if before is not None:
+        query += " AND (updated_at, id) < (?, ?)"
+        params += before
+    query += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+    # The API reads one extra title to tell whether another page exists.
+    rows = fetchall(conn, query, (*params, min(max(limit, 0), MAX_CONVERSATION_TITLES + 1)))
     return [row_to_dict(row) for row in rows]
 
 
@@ -987,8 +1128,9 @@ def get_conversation(
         source_rows = fetchall(
             conn,
             f"""
-            SELECT message_id, source_json
-            FROM message_sources
+            SELECT message_id, source_json, d.content_hash, d.status, d.stale_embedding
+            FROM message_sources s
+            LEFT JOIN documents d ON d.id = json_extract(s.source_json, '$.doc_id')
             WHERE message_id IN ({placeholders})
             ORDER BY message_id, source_rank
             """,
@@ -996,7 +1138,14 @@ def get_conversation(
         )
     sources_by_message: dict[str, list[dict[str, Any]]] = {}
     for source in source_rows:
-        sources_by_message.setdefault(source["message_id"], []).append(json.loads(source["source_json"]))
+        saved = json.loads(source["source_json"])
+        if saved.get("document_version"):
+            saved["version_status"] = (
+                "unavailable" if source["status"] != "ready"
+                else "changed" if source["stale_embedding"] or source["content_hash"] != saved["document_version"]
+                else "current"
+            )
+        sources_by_message.setdefault(source["message_id"], []).append(saved)
     messages = []
     for row in message_rows:
         messages.append({
@@ -1028,10 +1177,15 @@ def archive_conversation(conn: sqlite3.Connection, conversation_id: str) -> None
     execute(conn, "UPDATE conversations SET archived = 1, updated_at = ? WHERE id = ?", (int(time.time()), conversation_id))
 
 
-def save_retrieval_trace(conn: sqlite3.Connection, trace: dict[str, Any]) -> None:
+def save_retrieval_trace(conn: sqlite3.Connection, trace: dict[str, Any], *, commit: bool = True) -> None:
     query_id = trace["query_id"]
     no_answer = trace.get("no_answer") or {}
     subqueries = trace.get("subqueries") or []
+    model_stack = {key: trace.get(key) for key in (
+        "embedding_model_id", "embedding_model_revision", "embedding_dimension",
+        "reranker_model_id", "reranker_revision", "reranker_score_type",
+        "reranker_precision", "reranker_llama_cpp_revision", "reranker_degraded",
+    )}
     with SQLITE_LOCK:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM retrieval_candidates WHERE query_id = ?", (query_id,))
@@ -1042,9 +1196,9 @@ def save_retrieval_trace(conn: sqlite3.Connection, trace: dict[str, Any]) -> Non
             """
             INSERT INTO retrieval_queries (
                 id, raw_query, normalized_query, rewritten_query, retrieval_mode,
-                created_at, subqueries_json, no_answer_json, ledger_json, table_execution_json
+                created_at, subqueries_json, no_answer_json, ledger_json, table_execution_json, model_stack_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 query_id,
@@ -1057,6 +1211,7 @@ def save_retrieval_trace(conn: sqlite3.Connection, trace: dict[str, Any]) -> Non
                 json.dumps(no_answer, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(trace.get("evidence_ledger") or {}, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(trace.get("table_execution") or {}, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(model_stack, ensure_ascii=False, separators=(",", ":")),
             ),
         )
         stage_map = {
@@ -1130,7 +1285,8 @@ def save_retrieval_trace(conn: sqlite3.Connection, trace: dict[str, Any]) -> Non
                 json.dumps(latency, ensure_ascii=False, separators=(",", ":")),
             ),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
 
 
 def list_retrieval_traces(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
@@ -1180,6 +1336,7 @@ def get_retrieval_trace(conn: sqlite3.Connection, query_id: str) -> dict[str, An
         "no_answer": json.loads(row["no_answer_json"] or "{}"),
         "evidence_ledger": json.loads(row["ledger_json"] or "{}") if "ledger_json" in row.keys() else {},
         "table_execution": json.loads(row["table_execution_json"] or "{}") if "table_execution_json" in row.keys() else {},
+        "model_stack": json.loads(row["model_stack_json"] or "{}") if "model_stack_json" in row.keys() else {},
         "latency": json.loads(latency["payload_json"] or "{}") if latency else {},
         "candidates": candidates,
         "final_context": [json.loads(item["payload_json"]) for item in context_rows],
@@ -1252,18 +1409,35 @@ def save_completed_answer(
     sources: list[dict[str, Any]],
     record: dict[str, Any],
     memory_prompt: str | None = None,
+    fork=None,
 ) -> dict[str, Any]:
     """Commit an assistant message and all of its evidence as one unit."""
+    from . import chat_store
+
     with SQLITE_LOCK:
         try:
+            if fork is not None:
+                chat_store.fork_history(conn, fork, conversation_id)
+            if not conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ? AND archived = 0", (conversation_id,),
+            ).fetchone():
+                raise ValueError("The conversation was closed while generating a response.")
+            if settings.get("trace_persistence") and meta.get("trace"):
+                save_retrieval_trace(conn, meta["trace"], commit=False)
+                conn.execute("""
+                    DELETE FROM retrieval_queries WHERE id IN (
+                        SELECT id FROM retrieval_queries ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 200
+                    )
+                """)
             message = append_message(
                 conn, conversation_id, "assistant", content,
-                model=model, settings=settings, meta=meta, commit=False,
+                model=model, settings=settings, meta=chat_store.compact_meta(meta), commit=False,
             )
             save_message_sources(conn, message["id"], sources, commit=False)
             save_answer_record(
                 conn,
-                {**record, "id": message["id"], "message_id": message["id"], "conversation_id": conversation_id},
+                {**record, "id": message["id"], "message_id": message["id"], "conversation_id": conversation_id,
+                 "meta": {"support_status": record.get("support_status")}},
                 commit=False,
             )
             if memory_prompt is not None:

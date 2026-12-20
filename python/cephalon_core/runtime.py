@@ -21,3 +21,13 @@ class ModelRuntime:
     def exclusive(self):
         with self._lock:
             yield
+
+    @contextmanager
+    def try_exclusive(self):
+        """Let an optional preview fail fast while an answer owns the model."""
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._lock.release()

@@ -11,9 +11,13 @@ from .. import storage
 from ..schemas import RagSettings
 from . import documents
 from . import document_assets
+from . import import_warnings
+from . import index_publication
 from . import observability
-from .retrieval import ensure_vector_table, get_embedding, get_embeddings, vector_table_name
-from .pdf_parser import DocumentBlock
+from . import parser_limits
+from .retrieval import ensure_vector_table, get_document_embedding, get_document_embeddings, vector_table_name
+from ..config import embedding_config_hash as current_embedding_config_hash, embedding_vector_space
+from .pdf_parser import DocumentBlock, parser_version as pdf_parser_version
 from . import table_ingestion
 
 PARENT_TARGET_TOKENS = 520
@@ -21,7 +25,7 @@ PARENT_MAX_TOKENS = 650
 CHILD_TARGET_TOKENS = 110
 CHILD_MAX_TOKENS = 150
 PARSER_VERSION = "cephalon-basic-2026-05"
-CHUNKING_PROFILE = "semantic_parent_child_v2"
+CHUNKING_PROFILE = "semantic_parent_child_v3"
 SUMMARY_PROFILE = "deterministic_parent_summary_v2"
 SUMMARY_MAX_CHARACTERS = 700
 SUMMARY_MAX_CONTENT_UNITS = 5
@@ -122,6 +126,7 @@ async def process_single_file(
     force_text: bool = False,
     existing_doc_id: str | None = None,
     progress: ProgressCallback | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict:
     doc_id = existing_doc_id or str(uuid.uuid4())
     if not os.path.isfile(file_path):
@@ -131,20 +136,29 @@ async def process_single_file(
         _restore_reindex_document_status(app_state, existing_doc_id, "Unsupported file type.")
         return {"status": "failed", "path": file_path, "doc_id": doc_id, "error": "Unsupported file type."}
 
-    persistence_started = False
+    publication = None
     asset_transaction = None
+    parse_warnings = []
     try:
+        parser_limits.check_source(file_path, force_text=force_text)
+        indexed_stat = documents.file_metadata(file_path)
         content_hash = await asyncio.to_thread(documents.get_file_hash, file_path)
         existing = documents.find_existing_doc_by_hash(app_state.sqlite, content_hash)
         if existing and existing_doc_id != existing["id"]:
             return {"status": "skipped", "path": file_path, "doc_id": existing["id"], "reason": "duplicate"}
+        publication = await asyncio.to_thread(
+            index_publication.Publication.begin, app_state.sqlite, doc_id, existing_doc_id is not None,
+        )
 
         await _report_progress(progress, "extracting", 10)
-        extracted = await asyncio.to_thread(documents.extract_document, file_path, force_text=force_text)
+        extracted = await asyncio.to_thread(
+            documents.extract_document, file_path, force_text=force_text, cancelled=cancelled,
+        )
         raw_text = extracted.text
         extraction_mode = extracted.extraction_mode
         parser_version = extracted.parser_version
-        parse_warnings = extracted.warnings
+        parse_warnings = import_warnings.clean(extracted.warnings)
+        warnings_by_page = import_warnings.by_page(parse_warnings)
         typed_table_rows = table_ingestion.persistence_rows(doc_id, extracted.tables) if getattr(app_state.settings, "typed_tables", True) else {
             "tables": [], "columns": [], "rows": [], "cells": []
         }
@@ -240,7 +254,7 @@ async def process_single_file(
                     parser_version,
                     now,
                     "embedded",
-                    json.dumps(parse_warnings, ensure_ascii=False) if parse_warnings else None,
+                    warnings_by_page.get(child.page_number),
                 ))
                 fts_rows.append((chunk_id, doc_id, child_text))
                 # Preserve raw text for FTS, source display, and parent context,
@@ -262,70 +276,64 @@ async def process_single_file(
             raise ValueError("No text chunks produced.")
 
         await _report_progress(progress, "embedding", 65)
-        vectors = await _embed_many(app_state, vector_texts)
+        vectors = await _embed_many(app_state, vector_texts, progress=progress)
         for row, vector in zip(lance_data, vectors, strict=True):
             row["vector"] = vector
 
         await _report_progress(progress, "persisting", 90)
-        if os.path.splitext(file_path)[1].lower() == ".pdf":
+        if extracted.assets:
             asset_transaction = await asyncio.to_thread(
                 document_assets.AssetTransaction.prepare,
                 app_state.settings.data_dir,
                 doc_id,
                 extracted.assets,
+                generation=publication.generation,
             )
-        previous_vectors = None
-        if existing_doc_id:
-            previous_vectors = await asyncio.to_thread(_replace_document_vectors, app_state, doc_id, lance_data)
-        else:
-            await asyncio.to_thread(ensure_vector_table, app_state, lance_data)
-
-        persistence_started = True
-        try:
-            documents.register_ingesting_document(app_state.sqlite, file_path, content_hash, extraction_mode, doc_id, metadata)
-            _replace_document_rows(
-                app_state.sqlite,
-                doc_id,
-                parent_rows,
-                summary_rows,
-                chunk_rows,
-                fts_rows,
-                text_hash=text_hash,
-                chunking_hash=chunking_hash,
-                embedding_config_hash=f"{metadata['embedding_model_id']}:{metadata['embedding_dim']}",
-                parser_version=parser_version,
-                parse_warnings=parse_warnings,
-                asset_rows=asset_transaction.rows if asset_transaction else [],
-                typed_table_rows=typed_table_rows,
-                before_commit=asset_transaction.promote if asset_transaction else None,
-            )
-        except Exception:
-            if asset_transaction is not None:
-                asset_transaction.rollback()
-            if existing_doc_id:
-                await asyncio.to_thread(_restore_document_vectors, app_state, doc_id, previous_vectors or [])
-            else:
-                await asyncio.to_thread(delete_document_vectors, app_state, doc_id)
-            raise
-
-        documents.mark_document_ready(app_state.sqlite, doc_id, child_count)
-        if asset_transaction is not None:
-            asset_transaction.finalize()
-        await _report_progress(progress, "complete", 100)
-        return {"status": "ready", "path": file_path, "doc_id": doc_id, "chunks": child_count, "extraction_mode": extraction_mode}
+        await asyncio.to_thread(publication.stage_vectors, app_state, lance_data, ensure_vector_table)
+        await _report_progress(progress, "publishing", 97)
+        await asyncio.to_thread(
+            _replace_document_rows,
+            app_state.sqlite,
+            doc_id,
+            parent_rows,
+            summary_rows,
+            chunk_rows,
+            fts_rows,
+            publication=publication,
+            path=file_path,
+            indexed_stat=indexed_stat,
+            content_hash=content_hash,
+            extraction_mode=extraction_mode,
+            metadata=metadata,
+            text_hash=text_hash,
+            chunking_hash=chunking_hash,
+            embedding_config_hash=current_embedding_config_hash(),
+            parser_version=parser_version,
+            parse_warnings=parse_warnings,
+            asset_rows=asset_transaction.rows if asset_transaction else [],
+            typed_table_rows=typed_table_rows,
+            page_texts=extracted.page_texts,
+            before_commit=asset_transaction.promote if asset_transaction else None,
+            cancelled=cancelled,
+        )
+    except asyncio.CancelledError:
+        # A to_thread operation may still own staging. Leave the journal for
+        # startup recovery instead of racing the worker to remove its files.
+        raise
     except Exception as exc:
-        if asset_transaction is not None:
-            asset_transaction.rollback()
+        if publication is not None:
+            await asyncio.to_thread(publication.abort, app_state)
+        error = import_warnings.failure(str(exc), parse_warnings)
         if existing_doc_id:
-            previous_count = storage.fetchone(app_state.sqlite, "SELECT COUNT(*) AS count FROM chunks WHERE doc_id = ?", (doc_id,))
             storage.execute(
                 app_state.sqlite,
-                "UPDATE documents SET status = 'ready', chunk_count = ?, last_error = ? WHERE id = ?",
-                (previous_count["count"] if previous_count else 0, str(exc), doc_id),
+                "UPDATE documents SET last_error = ? WHERE id = ? AND active_generation IS ?",
+                (error, doc_id, publication.previous_generation if publication else None),
             )
-        elif persistence_started:
-            documents.mark_document_failed(app_state.sqlite, doc_id, str(exc))
-        return {"status": "failed", "path": file_path, "doc_id": doc_id, "error": str(exc)}
+        return {"status": "failed", "path": file_path, "doc_id": doc_id, "error": error}
+
+    await _report_progress(progress, "complete", 100)
+    return {"status": "ready", "path": file_path, "doc_id": doc_id, "chunks": child_count, "extraction_mode": extraction_mode}
 
 
 def _restore_reindex_document_status(app_state, doc_id: str | None, error: str) -> None:
@@ -348,6 +356,12 @@ def _replace_document_rows(
     chunk_rows: list[tuple],
     fts_rows: list[tuple],
     *,
+    publication: index_publication.Publication,
+    path: str,
+    indexed_stat: tuple[int, int],
+    content_hash: str,
+    extraction_mode: str,
+    metadata: dict,
     text_hash: str,
     chunking_hash: str,
     embedding_config_hash: str,
@@ -355,18 +369,34 @@ def _replace_document_rows(
     parse_warnings: list[str],
     asset_rows: list[tuple],
     typed_table_rows: dict[str, list[tuple]],
+    page_texts: dict[int, str] | None = None,
     before_commit: Callable[[], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
-    with storage.SQLITE_LOCK:
+    with index_publication.WRITER_LOCK, storage.SQLITE_LOCK:
         cursor = sqlite_conn.cursor()
         try:
-            cursor.execute("BEGIN")
-            cursor.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM summary_nodes WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM parent_chunks WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM document_assets WHERE doc_id = ?", (doc_id,))
-            cursor.execute("DELETE FROM tables WHERE doc_id = ?", (doc_id,))
+            cursor.execute("BEGIN IMMEDIATE")
+            publication.check_base(sqlite_conn)
+            # Publish the indexed fingerprint and data in one transaction.
+            # A failed replacement must leave the previous version intact.
+            documents.register_ingesting_document(
+                sqlite_conn, path, content_hash, extraction_mode, doc_id, metadata,
+                indexed_stat=indexed_stat, commit=False,
+            )
+            if publication.replacing:
+                cursor.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM summary_nodes WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM parent_chunks WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM document_assets WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM tables WHERE doc_id = ?", (doc_id,))
+                cursor.execute("DELETE FROM pdf_page_texts WHERE doc_id = ?", (doc_id,))
+            if page_texts:
+                cursor.executemany(
+                    "INSERT INTO pdf_page_texts (doc_id, page_number, text) VALUES (?, ?, ?)",
+                    ((doc_id, number, text) for number, text in page_texts.items()),
+                )
             cursor.executemany(
                 """
                 INSERT INTO parent_chunks (id, doc_id, parent_index, text, summary, token_count, created_at)
@@ -400,6 +430,10 @@ def _replace_document_rows(
                 "INSERT INTO chunks_fts (chunk_id, doc_id, text) VALUES (?, ?, ?)",
                 fts_rows,
             )
+            # FTS5 stores doc_id as UNINDEXED. Counting by that column scans the
+            # entire library, whereas executemany reports this batch's changes.
+            if cursor.rowcount != len(chunk_rows):
+                raise ValueError("Incomplete publication in chunks_fts")
             cursor.executemany(
                 """
                 INSERT INTO document_assets (
@@ -450,7 +484,8 @@ def _replace_document_rows(
                 """
                 UPDATE documents
                 SET text_hash = ?, parser_version = ?, chunking_profile = ?,
-                    chunking_config_hash = ?, embedding_config_hash = ?, parse_warnings = ?
+                    chunking_config_hash = ?, embedding_config_hash = ?,
+                    embedding_vector_space_json = ?, parse_warnings = ?
                 WHERE id = ?
                 """,
                 (
@@ -459,62 +494,43 @@ def _replace_document_rows(
                     CHUNKING_PROFILE,
                     chunking_hash,
                     embedding_config_hash,
+                    json.dumps(embedding_vector_space(), sort_keys=True),
                     json.dumps(parse_warnings, ensure_ascii=False) if parse_warnings else None,
                     doc_id,
                 ),
             )
+            documents.mark_document_ready(sqlite_conn, doc_id, len(chunk_rows), commit=False)
+            publication.publish(sqlite_conn, chunks=len(chunk_rows), summaries=len(summary_rows))
             if before_commit is not None:
                 before_commit()
+            if documents.file_metadata(path) != indexed_stat:
+                raise ValueError("File changed while indexing. Retry after saving the file.")
+            if cancelled is not None and cancelled():
+                raise RuntimeError("Indexing was cancelled before publication.")
             sqlite_conn.commit()
-        except Exception:
+        except BaseException:
             sqlite_conn.rollback()
             raise
 
 
-async def _embed_many(app_state, texts: list[str]) -> list[list[float]]:
+async def _embed_many(app_state, texts: list[str], *, progress: ProgressCallback | None = None) -> list[list[float]]:
     if getattr(app_state, "embedder", None) is None:
-        return [await get_embedding(app_state, text) for text in texts]
-    return await get_embeddings(app_state, texts)
+        return [await get_document_embedding(app_state, text) for text in texts]
+    vectors: list[list[float]] = []
+    last_progress = 65
+    batch_size = max(1, min(128, int(getattr(app_state, "embedding_batch_size", 16))))
+    for start in range(0, len(texts), batch_size):
+        vectors.extend(await get_document_embeddings(app_state, texts[start:start + batch_size]))
+        current_progress = 65 + int(24 * len(vectors) / len(texts))
+        if current_progress > last_progress:
+            await _report_progress(progress, "embedding", current_progress)
+            last_progress = current_progress
+    return vectors
 
 
 async def _report_progress(progress: ProgressCallback | None, stage: str, percent: int) -> None:
     if progress is not None:
         await progress(stage, percent)
-
-
-def _replace_document_vectors(app_state, doc_id: str, rows: list[dict]) -> list[dict]:
-    table_name = vector_table_name(app_state)
-    if table_name not in app_state.lance.table_names():
-        ensure_vector_table(app_state, rows)
-        return []
-
-    table = app_state.lance.open_table(table_name)
-    previous_rows = _document_vector_rows(table, doc_id)
-    table.delete(f"doc_id = {quote_lance_string(doc_id)}")
-    try:
-        table.add(rows)
-    except Exception:
-        if previous_rows:
-            table.add(previous_rows)
-        raise
-    return previous_rows
-
-
-def _restore_document_vectors(app_state, doc_id: str, rows: list[dict]) -> None:
-    delete_document_vectors(app_state, doc_id)
-    if rows:
-        ensure_vector_table(app_state, rows)
-
-
-def _document_vector_rows(table, doc_id: str) -> list[dict]:
-    if hasattr(table, "rows"):
-        return [dict(row) for row in table.rows if row.get("doc_id") == doc_id]
-    return (
-        table.search()
-        .where(f"doc_id = {quote_lance_string(doc_id)}")
-        .limit(100_000)
-        .to_list()
-    )
 
 
 def estimate_tokens(text: str) -> int:
@@ -572,14 +588,20 @@ def _chunking_config(settings: RagSettings) -> dict[str, int | str]:
 def parser_version_for_path(path: str) -> str:
     extension = os.path.splitext(path)[1].lower()
     if extension == ".pdf":
-        return documents.PDF_PARSER_VERSION
+        return pdf_parser_version()
     if extension in {".csv", ".xlsx"}:
         return documents.TABLE_PARSER_VERSION
     return PARSER_VERSION
 
 
-def refresh_document_staleness(app_state, rag_settings: RagSettings | None = None) -> dict:
-    """Refresh persisted stale-index flags without reparsing or re-embedding files."""
+def refresh_document_staleness(
+    app_state, rag_settings: RagSettings | None = None, *, force_hash: bool = False,
+) -> dict:
+    """Observe each source without replacing its indexed fingerprint.
+
+    Reuse only the hash computed for the latest observation. A file may have
+    changed since indexing even when its metadata matches the previous scan.
+    """
     rag_settings = rag_settings or storage.get_rag_settings(app_state.sqlite)
     embedding_metadata_known = (
         hasattr(app_state, "embedding_model_id")
@@ -587,42 +609,39 @@ def refresh_document_staleness(app_state, rag_settings: RagSettings | None = Non
     )
     metadata = storage.active_embedding_metadata(app_state)
     chunking_hash = observability.chunking_config_hash(CHUNKING_PROFILE, _chunking_config(rag_settings))
-    embedding_config_hash = f"{metadata['embedding_model_id']}:{metadata['embedding_dim']}"
+    embedding_config_hash = current_embedding_config_hash()
     rows = storage.fetchall(
         app_state.sqlite,
         "SELECT * FROM documents WHERE type = 'file' AND status = 'ready'",
     )
-    stale_count = 0
     reasons_by_document: dict[str, list[str]] = {}
+    changes = []
 
     for row in rows:
         stored = storage.row_to_dict(row) or {}
         path = str(stored.get("path") or "")
         reasons: list[str] = []
-        current_size = stored.get("size_bytes")
-        current_modified = stored.get("modified_at")
-
-        if not os.path.isfile(path):
+        observed_size = observed_mtime = observed_hash = None
+        try:
+            signature = documents.file_metadata(path)
+            previous = (stored.get("observed_size_bytes"), stored.get("observed_mtime_ns"))
+            if not force_hash and signature == previous and stored.get("observed_content_hash"):
+                observed_hash = stored["observed_content_hash"]
+            else:
+                observed_hash = documents.get_file_hash(path)
+                if documents.file_metadata(path) != signature:
+                    reasons.append("file_changing")
+                    observed_hash = None
+            observed_size, observed_mtime = signature
+        except FileNotFoundError:
             reasons.append("file_missing")
-            current_content_hash = stored.get("content_hash")
-        else:
-            try:
-                current_size, current_modified = documents.file_metadata(path)
-                metadata_changed = (
-                    current_size != stored.get("size_bytes")
-                    or current_modified != stored.get("modified_at")
-                )
-                current_content_hash = (
-                    documents.get_file_hash(path)
-                    if metadata_changed
-                    else stored.get("content_hash")
-                )
-            except OSError:
-                current_content_hash = stored.get("content_hash")
-                reasons.append("file_unreadable")
+            observed_hash = None
+        except OSError:
+            reasons.append("file_unreadable")
+            observed_hash = None
 
         current = {
-            "content_hash": current_content_hash,
+            "content_hash": observed_hash or stored.get("content_hash"),
             "chunking_config_hash": chunking_hash,
             "parser_version": parser_version_for_path(path),
             "embedding_model_id": (
@@ -640,27 +659,50 @@ def refresh_document_staleness(app_state, rag_settings: RagSettings | None = Non
         reasons.extend(reason for reason in detected["reasons"] if reason not in reasons)
         is_stale = bool(reasons)
         if is_stale:
-            stale_count += 1
             reasons_by_document[row["id"]] = reasons
-        storage.execute(
-            app_state.sqlite,
-            """
-            UPDATE documents
-            SET stale_embedding = ?, stale_reasons = ?, size_bytes = ?, modified_at = ?
-            WHERE id = ?
-            """,
-            (
-                int(is_stale),
-                json.dumps(reasons, separators=(",", ":")) if reasons else None,
-                current_size,
-                current_modified,
-                row["id"],
-            ),
+        observed = (
+            int(is_stale), json.dumps(reasons, separators=(",", ":")) if reasons else None,
+            observed_size, observed_mtime, observed_hash,
         )
+        if observed != (
+            stored["stale_embedding"], stored["stale_reasons"], stored["observed_size_bytes"],
+            stored["observed_mtime_ns"], stored["observed_content_hash"],
+        ):
+            changes.append((
+                *observed, row["id"], stored["content_hash"], stored["indexed_mtime_ns"],
+                stored["embedding_config_hash"], stored["chunking_config_hash"],
+                stored["observed_mtime_ns"], stored["observed_content_hash"],
+                stored["active_generation"], stored["stale_embedding"], stored["stale_reasons"],
+            ))
+
+    # File I/O happens outside the lock. A concurrent publication or newer
+    # observation must not be overwritten by this scan's earlier snapshot.
+    if changes:
+        with storage.SQLITE_LOCK, app_state.sqlite:
+            updated = app_state.sqlite.executemany(
+                """
+                UPDATE documents
+                SET stale_embedding = ?, stale_reasons = ?, observed_size_bytes = ?,
+                    observed_mtime_ns = ?, observed_content_hash = ?
+                WHERE id = ? AND status = 'ready' AND content_hash IS ? AND indexed_mtime_ns IS ?
+                    AND embedding_config_hash IS ? AND chunking_config_hash IS ?
+                    AND observed_mtime_ns IS ? AND observed_content_hash IS ?
+                    AND active_generation IS ? AND stale_embedding IS ? AND stale_reasons IS ?
+                """,
+                changes,
+            )
+            if updated.rowcount != len(changes):
+                # A newer writer won. Report its durable state instead of the
+                # earlier observation that we just declined to publish.
+                current = app_state.sqlite.execute("""
+                    SELECT id, stale_reasons FROM documents
+                    WHERE type = 'file' AND status = 'ready' AND stale_embedding = 1
+                """)
+                reasons_by_document = {row["id"]: json.loads(row["stale_reasons"] or "[]") for row in current}
 
     return {
         "checked_document_count": len(rows),
-        "stale_document_count": stale_count,
+        "stale_document_count": len(reasons_by_document),
         "reasons_by_document": reasons_by_document,
     }
 
@@ -752,6 +794,7 @@ async def build_structured_child_chunks(
             and (
                 current[-1].heading_path != block.heading_path
                 or current[-1].page_number != block.page_number
+                or current[-1].provenance.get("column") != block.provenance.get("column")
                 or current[-1].block_type != block.block_type
                 or current_tokens + block_tokens > maximum
             )
@@ -764,6 +807,40 @@ async def build_structured_child_chunks(
             flush()
     flush()
     return drafts
+
+
+def _layout_provenance(blocks: list[DocumentBlock], text: str) -> dict:
+    """Rebase PDF line offsets onto the exact text stored for this child."""
+    if not any(block.provenance.get("line_regions") for block in blocks):
+        return {}
+    original = "\n".join(block.text.strip() for block in blocks)
+    start = 0
+    if original != text:
+        # Semantic splitting replaces inter-sentence spaces with newlines.
+        # Only a unique, length-preserving match defines reliable offsets.
+        normalized = original.replace("\n", " ")
+        piece = text.replace("\n", " ")
+        start = normalized.find(piece)
+        if start < 0 or normalized.find(piece, start + 1) >= 0:
+            # Distinguish an ambiguous alignment from legacy records where
+            # the enclosing block rectangle is the only available geometry.
+            return {"line_regions": []}
+    result = {}
+    if not start and (previous := blocks[0].provenance.get("continues_from")):
+        result["continues_from"] = previous
+    if start + len(text) == len(original) and (following := blocks[-1].provenance.get("continues_to")):
+        result["continues_to"] = following
+    regions = []
+    offset = -start
+    for block in blocks:
+        for left, right, *box in block.provenance.get("line_regions", ()):
+            lo, hi = max(0, left + offset), min(len(text), right + offset)
+            if lo < hi:
+                regions.append((lo, hi, *box))
+        offset += len(block.text.strip()) + 1
+    if regions:
+        result["line_regions"] = regions
+    return result
 
 
 def _child_from_blocks(blocks: list[DocumentBlock], *, text: str | None = None) -> ChildDraft:
@@ -780,8 +857,9 @@ def _child_from_blocks(blocks: list[DocumentBlock], *, text: str | None = None) 
             max(box[2] for box in boxes),
             max(box[3] for box in boxes),
         )
+    child_text = (text if text is not None else "\n".join(block.text.strip() for block in blocks)).strip()
     return ChildDraft(
-        text=(text if text is not None else "\n".join(block.text.strip() for block in blocks)).strip(),
+        text=child_text,
         block_type=next(iter(block_types)) if len(block_types) == 1 else "mixed",
         heading_path=list(paths[0]) if paths else [],
         page_number=min(page_numbers) if page_numbers else None,
@@ -789,7 +867,15 @@ def _child_from_blocks(blocks: list[DocumentBlock], *, text: str | None = None) 
         block_index=min((block.block_index for block in blocks), default=None),
         bounding_box=bounding_box,
         provenance={
+            **(_layout_provenance(blocks, child_text) if same_page else {}),
             "source_block_indices": [block.block_index for block in blocks],
+            "ocr_regions": [
+                {
+                    **block.provenance["ocr"], "page_number": block.page_number,
+                    "bounding_box": block.bounding_box, "element_id": block.element_id,
+                }
+                for block in blocks if "ocr" in block.provenance
+            ],
             "source_block_types": [block.block_type for block in blocks],
             "element_ids": [
                 block.element_id
@@ -874,33 +960,23 @@ async def build_semantic_child_chunks(app_state, parent_text: str, settings: Rag
     current_tokens = 0
     for unit in units:
         unit_tokens = estimate_tokens(unit)
-        should_break = current and current_tokens + unit_tokens > maximum
-        if should_break:
-            chunks.append(" ".join(current).strip())
-            overlap_words = " ".join(current).split()[-overlap:] if overlap else []
-            current = [" ".join(overlap_words)] if overlap_words else []
-            current_tokens = len(overlap_words)
+        if current and (current_tokens >= target or current_tokens + unit_tokens > maximum):
+            # Preserve Markdown rows and question boundaries for evidence checks.
+            # Only carry overlap when there is a new unit and room for both.
+            chunks.append("\n".join(current))
+            carry = min(overlap, maximum - unit_tokens, current_tokens)
+            if carry:
+                start = list(re.finditer(r"\S+", chunks[-1]))[-carry].start()
+                current = [chunks[-1][start:]]
+                current_tokens = carry
+            else:
+                current = []
+                current_tokens = 0
         current.append(unit)
         current_tokens += unit_tokens
-        if current_tokens >= target:
-            chunks.append(" ".join(current).strip())
-            overlap_words = " ".join(current).split()[-overlap:] if overlap else []
-            current = [" ".join(overlap_words)] if overlap_words else []
-            current_tokens = len(overlap_words)
     if current:
-        chunks.append(" ".join(current).strip())
+        chunks.append("\n".join(current))
     return chunks
-
-
-def cosine_similarity(left: list[float], right: list[float]) -> float:
-    if not left or not right or len(left) != len(right):
-        return 0.0
-    dot = sum(a * b for a, b in zip(left, right))
-    left_norm = sum(a * a for a in left) ** 0.5
-    right_norm = sum(b * b for b in right) ** 0.5
-    if not left_norm or not right_norm:
-        return 0.0
-    return dot / (left_norm * right_norm)
 
 
 def summarize_parent(text: str, blocks: list[DocumentBlock] | None = None) -> str:
@@ -1152,16 +1228,13 @@ def contextualize_chunk(
     return "\n".join(parts) + "\n\n" + chunk_text.strip()
 
 
-async def process_directory(app_state, dir_path: str, rag_settings: RagSettings, *, force_text: bool = False) -> list[dict]:
-    results = []
-    for file_path in documents.collect_supported_files(dir_path, force_text=force_text):
-        results.append(await process_single_file(app_state, file_path, rag_settings, force_text=force_text))
-    return results
+def delete_document(app_state, doc_id: str) -> bool:
+    return index_publication.delete_document(app_state, doc_id)
 
 
 def delete_document_vectors(app_state, doc_id: str) -> None:
     table_name = vector_table_name(app_state)
-    if table_name in app_state.lance.table_names():
+    if table_name in app_state.lance.list_tables().tables:
         app_state.lance.open_table(table_name).delete(f"doc_id = {quote_lance_string(doc_id)}")
 
 
@@ -1180,11 +1253,3 @@ def delete_document_rows(app_state, doc_id: str) -> None:
         cursor.execute("DELETE FROM document_tags WHERE doc_id = ?", (doc_id,))
         cursor.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         app_state.sqlite.commit()
-
-
-def mark_reindexing(app_state, doc_id: str) -> str:
-    row = storage.fetchone(app_state.sqlite, "SELECT path FROM documents WHERE id = ? AND type = 'file'", (doc_id,))
-    if not row:
-        raise ValueError("Document not found.")
-    storage.execute(app_state.sqlite, "UPDATE documents SET status = 'queued', last_error = NULL WHERE id = ?", (doc_id,))
-    return row["path"]

@@ -4,7 +4,7 @@ import httpx
 
 
 BASE_URL = os.getenv("CEPHALON_TEST_BASE_URL", "http://127.0.0.1:8765")
-MODEL = os.getenv("CEPHALON_TEST_MODEL", "NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf")
+MODEL = os.getenv("CEPHALON_TEST_MODEL", "Qwen3.5 4B Q5_K_M")
 
 
 def main():
@@ -12,6 +12,8 @@ def main():
     with httpx.stream(
         "POST",
         f"{BASE_URL}/query",
+        headers={"Authorization": "Bearer " + os.environ["CEPHALON_API_TOKEN"]},
+        trust_env=False,
         json={"prompt": "Tell me about the 4-7-8 method.", "history": [], "model": MODEL},
         timeout=180,
     ) as response:

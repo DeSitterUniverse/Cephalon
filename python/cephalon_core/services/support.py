@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import re
 from typing import Any
 
@@ -47,8 +48,10 @@ def classify_citation_support(
         reason = "Citation score is below support threshold."
     return {
         "chunk_id": chunk_id,
-        "source_id": source.source_id,
+        "source_id": source.source_id.upper() if source.source_id else None,
         "doc_id": source.doc_id,
+        "document_version": source.document_version,
+        "span_ids": [span["id"] for span in source.provenance.get("evidence_spans", []) if span.get("id")],
         "doc_name": source.doc_name,
         "source_kind": source.source_kind or "text",
         "table_id": source.table_id,
@@ -64,7 +67,9 @@ def classify_citation_support(
     }
 
 
-def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dict[str, Any]:
+def classify_answer_support(
+    answer_text: str, sources: list[SourceChunk], *, studies: dict[str, str] | None = None,
+) -> dict[str, Any]:
     visible_answer = strip_hidden_reasoning(answer_text)
     raw_tags = [match.group(0) for match in SOURCE_TAG_PATTERN.finditer(visible_answer)]
     cited_source_ids = extract_cited_source_ids(visible_answer)
@@ -89,7 +94,8 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
                 "reason": "Citation tag does not identify a source in the final context.",
             })
         else:
-            citations.append(classify_citation_support(source.chunk_id, sources))
+            # Two different spans can share a chunk anchor.
+            citations.append(classify_citation_support(source.chunk_id, [source]))
 
     if malformed_citations:
         status = "unsupported"
@@ -97,10 +103,8 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         status = "not_applicable"
     elif not citations:
         status = "unsupported"
-    elif any(item["status"] == "unsupported" for item in citations):
+    elif any(str(item["chunk_id"]).startswith("unknown:") for item in citations):
         status = "unsupported"
-    elif any(item["status"] == "weak" for item in citations):
-        status = "weak"
     else:
         status = "supported"
 
@@ -121,7 +125,7 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         if sum(1 for raw in raw_tags if SOURCE_TAG_PATTERN.fullmatch(raw).group(1).upper() == source_id) > 1
     })
     uncited_source_ids = sorted(set(available_source_ids) - set(cited_source_ids))
-    claim_validation = validate_answer_claims(visible_answer, sources)
+    claim_validation = validate_answer_claims(visible_answer, sources, studies=studies)
     claim_ids_by_source: dict[str, list[str]] = {}
     claim_text_by_source: dict[str, list[str]] = {}
     for claim in claim_validation["claims"]:
@@ -133,6 +137,22 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         source = source_by_id.get(str(source_id).upper()) if source_id else None
         citation["claim_ids"] = claim_ids_by_source.get(str(source_id), [])
         citation["claims"] = claim_text_by_source.get(str(source_id), [])
+        # Relevance belongs in diagnostics. Only attached claims can justify
+        # displaying a citation as supported.
+        citation["retrieval_status"] = citation["status"]
+        attached = [claim for claim in claim_validation["claims"] if source_id in claim["source_ids"]]
+        statuses = [claim["source_support"][source_id] for claim in attached]
+        if not attached or "unsupported" in statuses:
+            citation["status"] = "unsupported"
+            citation["reason"] = "No attached claim." if not attached else next((
+                claim["reason"] for claim in attached if claim["status"] == "unsupported"
+            ), "This excerpt does not independently support the attached claim.")
+        elif "weak" in statuses:
+            citation["status"] = "weak"
+            citation["reason"] = "At least one attached claim has incomplete support."
+        else:
+            citation["status"] = "supported"
+            citation["reason"] = "The attached claims passed the evidence checks."
         citation["evidence"] = (
             (source.evidence_text if source.evidence_text is not None else source.snippet)
             if source else None
@@ -156,9 +176,12 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
         "uncited_source_count": len(uncited_source_ids),
         "citation_precision": round(len(valid_source_ids) / len(cited_source_ids), 6) if cited_source_ids else 0.0,
     }
-    if claim_validation["unsupported_claim_count"] > 0:
+    if claim_validation["unsupported_claim_count"] > 0 or any(c["status"] == "unsupported" for c in citations):
         status = "unsupported"
-    elif claim_validation["weak_claim_count"] > 0 and status == "supported":
+    elif status == "supported" and (
+        any(c["status"] == "weak" for c in citations) or claim_validation["weak_claim_count"]
+        or claim_validation["uncited_claim_count"] or claim_validation["truncated"]
+    ):
         status = "weak"
     return {
         "status": status,
@@ -169,10 +192,42 @@ def classify_answer_support(answer_text: str, sources: list[SourceChunk]) -> dic
     }
 
 
-def validate_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[str, Any]:
+def validate_answer_claims(
+    answer_text: str, sources: list[SourceChunk], *, studies: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Return deterministic entailment plus backward-compatible support aliases."""
 
-    return verify_answer_claims(answer_text, sources)
+    return verify_answer_claims(answer_text, sources, studies=studies)
+
+
+def repair_effect(draft_verification: dict, final_verification: dict) -> dict:
+    """Compare deterministic checks without assuming claims stayed in order.
+
+    Match normalized statements, ignoring numeric edits and citation changes.
+    Rewritten statements are reported as removals and additions. A removal
+    does not count as a verified fix.
+    """
+    before = draft_verification.get("deterministic") or draft_verification
+
+    def statements(audit, *, verified=False):
+        keys = Counter()
+        for claim in audit.get("claims", []):
+            if (claim.get("entailment_status") == "entailed") != verified:
+                continue
+            text = re.sub(r"(?<!\w)[+\-−]?\d+(?:[,.]\d+)*", "#", claim.get("text", "").casefold())
+            keys[" ".join(text.split()).rstrip(".!?")] += 1
+        return keys
+
+    initial = statements(before)
+    final = statements(final_verification)
+    remaining = initial & final
+    fixed = (initial - remaining) & (statements(final_verification, verified=True) - statements(before, verified=True))
+    return {
+        "fixed": fixed.total(), "remaining": remaining.total(),
+        "removed": (initial - remaining - fixed).total(), "introduced": (final - remaining).total(),
+        "complete": not (before.get("truncated") or final_verification.get("truncated")),
+        "method": "deterministic_statement_match",
+    }
 
 
 def sources_from_context(context: str) -> list[SourceChunk]:

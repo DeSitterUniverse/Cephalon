@@ -1,10 +1,7 @@
-use gpui::{px, Pixels};
+use gpui_kit::{px, Pixels};
 
-/// The workbench keeps the primary chat surface available at every supported width.
-///
-/// Wide windows can afford two docked secondary panels. Medium windows keep the
-/// details panel docked and turn Library into a drawer. Narrow windows use drawers
-/// for both secondary surfaces so a panel request never becomes a no-op.
+/// Reserve at least 540 logical pixels for the reading column. Secondary
+/// surfaces become drawers when docking them would crowd the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayoutMode {
     Wide,
@@ -13,9 +10,9 @@ pub(crate) enum LayoutMode {
 }
 
 pub(crate) fn layout_mode(width: Pixels) -> LayoutMode {
-    if width < px(1260.) {
+    if width < px(970.) {
         LayoutMode::Narrow
-    } else if width < px(1660.) {
+    } else if width < px(1330.) {
         LayoutMode::Medium
     } else {
         LayoutMode::Wide
@@ -23,31 +20,24 @@ pub(crate) fn layout_mode(width: Pixels) -> LayoutMode {
 }
 
 pub(crate) fn compact_navigation(width: Pixels) -> bool {
-    width < px(1420.)
+    width < px(1360.)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn breakpoint_boundaries_keep_secondary_panels_reachable() {
-        assert_eq!(layout_mode(px(1180.)), LayoutMode::Narrow);
-        assert_eq!(layout_mode(px(1259.)), LayoutMode::Narrow);
-        assert_eq!(layout_mode(px(1260.)), LayoutMode::Medium);
-        assert_eq!(layout_mode(px(1366.)), LayoutMode::Medium);
-        assert_eq!(layout_mode(px(1420.)), LayoutMode::Medium);
-        assert_eq!(layout_mode(px(1499.)), LayoutMode::Medium);
-        assert_eq!(layout_mode(px(1500.)), LayoutMode::Medium);
-        assert_eq!(layout_mode(px(1659.)), LayoutMode::Medium);
-        assert_eq!(layout_mode(px(1660.)), LayoutMode::Wide);
-        assert_eq!(layout_mode(px(1750.)), LayoutMode::Wide);
-        assert_eq!(layout_mode(px(1920.)), LayoutMode::Wide);
-    }
-
-    #[test]
-    fn compact_navigation_has_a_single_boundary() {
-        assert!(compact_navigation(px(1419.)));
-        assert!(!compact_navigation(px(1420.)));
+        for width in [760., 960., 969.] {
+            assert_eq!(layout_mode(px(width)), LayoutMode::Narrow);
+        }
+        for width in [970., 1180., 1329.] {
+            assert_eq!(layout_mode(px(width)), LayoutMode::Medium);
+        }
+        for width in [1330., 1366., 1660., 1920.] {
+            assert_eq!(layout_mode(px(width)), LayoutMode::Wide);
+        }
+        assert!(compact_navigation(px(1359.)));
+        assert!(!compact_navigation(px(1360.)));
     }
 }

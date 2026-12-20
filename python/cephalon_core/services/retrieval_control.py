@@ -4,7 +4,7 @@ The normal path delegates once to the existing retriever. Thorough mode may
 perform one additional deterministic gap query when the request ledger still
 contains missing, partial, or conflicting requirements. This controller never
 calls the chat model: reformulation is lexical, and the second pass reuses the
-existing embedder, hybrid search, Jina reranker, assembly, and compression.
+existing embedder, hybrid search, reranker, assembly, and compression.
 
 The gap round has one query, a 20-second timeout, at most three novel sources,
 and at most 50 percent of the initial context's estimated tokens. Duplicate
@@ -21,7 +21,7 @@ from typing import Any
 
 from ..schemas import RagSettings, SourceChunk
 from . import retrieval
-from .evidence_ledger import build_evidence_ledger, document_identity_matches, is_qualifying_evidence
+from .evidence_ledger import build_evidence_ledger, document_identity_matches, named_evidence_score
 from .prompt_budget import estimate_tokens
 
 
@@ -29,7 +29,6 @@ MAX_GAP_QUERIES = 1
 MAX_GAP_SOURCES = 3
 GAP_CONTEXT_SHARE = 0.50
 GAP_TIMEOUT_SECONDS = 20.0
-MIN_GAP_CONTEXT_TOKENS = 128
 MAX_GAP_TOP_K = 12
 
 GAP_STOPWORDS = {
@@ -76,6 +75,8 @@ async def retrieve_with_gap_control(
         _record_control_trace(meta, control_trace)
         return context, sources, meta
 
+    started = time.perf_counter()
+    deadline = started + GAP_TIMEOUT_SECONDS
     gap_query = _build_gap_query(prompt, gaps)
     control_trace["query"] = gap_query
     control_trace["target_titles"] = [
@@ -102,13 +103,14 @@ async def retrieve_with_gap_control(
         "conversation_memory": False,
         "trace_persistence": False,
     })
-    started = time.perf_counter()
     try:
-        gap_vector = await retrieval.get_embedding(app_state, gap_query)
-        gap_context, gap_sources, gap_meta = await asyncio.wait_for(
-            retrieval.retrieve_context(app_state, gap_query, gap_vector, gap_settings),
-            timeout=GAP_TIMEOUT_SECONDS,
-        )
+        async with asyncio.timeout(deadline - time.perf_counter()):
+            gap_vector = await retrieval.get_query_embedding(app_state, gap_query)
+            if time.perf_counter() >= deadline:
+                raise TimeoutError
+            gap_context, gap_sources, gap_meta = await retrieval.retrieve_context(
+                app_state, gap_query, gap_vector, gap_settings,
+            )
     except asyncio.CancelledError:
         raise
     except TimeoutError:
@@ -126,11 +128,13 @@ async def retrieve_with_gap_control(
         _record_control_trace(meta, control_trace)
         return context, sources, meta
 
-    seen_chunk_ids = _represented_chunk_ids(sources)
+    seen_chunk_ids = represented_chunk_ids(sources)
     token_budget = min(
         settings.parent_max_tokens,
-        max(MIN_GAP_CONTEXT_TOKENS, int(estimate_tokens(context) * GAP_CONTEXT_SHARE)),
+        int(estimate_tokens(context) * GAP_CONTEXT_SHARE),
     )
+    used_ids = {source.source_id for source in sources}
+    next_id = len(sources) + 1
     added: list[SourceChunk] = []
     added_blocks: list[str] = []
     spent_tokens = 0
@@ -142,8 +146,8 @@ async def retrieve_with_gap_control(
             any(document_identity_matches(gap, candidate) for gap in named_gaps),
             any(
                 document_identity_matches(gap, candidate)
-                and is_qualifying_evidence(
-                    candidate.evidence_text if candidate.evidence_text is not None else candidate.snippet
+                and named_evidence_score(
+                    gap, candidate.evidence_text if candidate.evidence_text is not None else candidate.snippet
                 )
                 for gap in named_gaps
             ),
@@ -152,7 +156,9 @@ async def retrieve_with_gap_control(
         reverse=True,
     )
     for candidate in ordered_gap_sources:
-        if len(added) >= MAX_GAP_SOURCES or candidate.chunk_id in seen_chunk_ids:
+        if time.perf_counter() >= deadline or len(added) >= MAX_GAP_SOURCES:
+            break
+        if represented_chunk_ids([candidate]) & seen_chunk_ids:
             continue
         evidence = (
             candidate.evidence_text
@@ -163,24 +169,23 @@ async def retrieve_with_gap_control(
             matching_gaps = [gap for gap in named_gaps if document_identity_matches(gap, candidate)]
             # A targeted named-paper round must not spend its bounded slots on
             # an unrelated document or a bibliography-only fragment.
-            if not matching_gaps or not any(is_qualifying_evidence(evidence) for _ in matching_gaps):
+            if not any(named_evidence_score(gap, evidence) for gap in matching_gaps):
                 continue
-        cost = estimate_tokens(evidence)
+        while f"S{next_id}" in used_ids:
+            next_id += 1
+        source_id = f"S{next_id}"
+        block = retrieval.format_source_context(source_id, candidate.doc_name, candidate.chunk_id, evidence)
+        cost = estimate_tokens("\n\n" + block)
         if not evidence or spent_tokens + cost > token_budget:
             continue
-        candidate.source_id = f"S{len(sources) + len(added) + 1}"
-        candidate.rank = len(sources) + len(added) + 1
-        candidate.retrieval_round = 1
-        candidate.triggering_gap = ",".join(triggering_ids) or None
-        added.append(candidate)
-        added_blocks.append(retrieval.format_source_context(
-            candidate.source_id,
-            candidate.doc_name,
-            candidate.chunk_id,
-            evidence,
-        ))
+        added.append(candidate.model_copy(update={
+            "source_id": source_id, "rank": len(sources) + len(added) + 1,
+            "retrieval_round": 1, "triggering_gap": ",".join(triggering_ids) or None,
+        }))
+        added_blocks.append(block)
+        next_id += 1
         spent_tokens += cost
-        seen_chunk_ids.update(_represented_chunk_ids([candidate]))
+        seen_chunk_ids.update(represented_chunk_ids([candidate]))
 
     control_trace.update({
         "latency_ms": round((time.perf_counter() - started) * 1000, 2),
@@ -192,11 +197,17 @@ async def retrieve_with_gap_control(
         "gap_retrieval_latency_ms": gap_meta.get("retrieval_latency_ms"),
         "gap_context_available": bool(gap_context),
     })
+    if time.perf_counter() >= deadline:
+        control_trace.update(status="timeout", added_source_count=0, added_context_tokens=0)
+        _record_control_trace(meta, control_trace)
+        return context, sources, meta
     if not added:
         _record_control_trace(meta, control_trace)
         return context, sources, meta
 
-    combined_sources = [*sources, *added]
+    # Ledger construction annotates sources. Keep the initial set untouched
+    # if the deadline expires while assessing the candidate evidence.
+    combined_sources = [*(source.model_copy() for source in sources), *added]
     combined_context = "\n\n".join([context, *added_blocks])
     combined_ledger = build_evidence_ledger(
         str(meta.get("query_id") or ""),
@@ -207,7 +218,11 @@ async def retrieve_with_gap_control(
     )
     combined_ledger["state"] = "gap_assessed"
     combined_ledger["gap_retrieval"] = control_trace
-    confidence = retrieval.confidence_from_sources(combined_sources, settings)
+    confidence = retrieval.confidence_from_sources(combined_sources, settings, ledger=combined_ledger)
+    if time.perf_counter() >= deadline:
+        control_trace.update(status="timeout", added_source_count=0, added_context_tokens=0)
+        _record_control_trace(meta, control_trace)
+        return context, sources, meta
     meta.update(confidence)
     meta["evidence_ledger"] = combined_ledger
     meta["retrieval_latency_ms"] = round(
@@ -235,10 +250,13 @@ def _build_gap_query(prompt: str, gaps: list[dict[str, Any]]) -> str:
         title = str(gap.get("requested_title") or "").strip()
         if title and title.casefold() not in {item.casefold() for item in titles}:
             titles.append(title)
-        for need in gap.get("evidence_need", []):
+        for need in gap.get("missing_needs") or gap.get("evidence_need", []):
             if str(need) not in needs:
                 needs.append(str(need))
-        for term in re.findall(r"[\wµμ]+", str(gap.get("text", "")).lower(), flags=re.UNICODE):
+        if title and not gap.get("fact_query"):
+            continue
+        lookup = gap.get("fact_query") or gap.get("text", "")
+        for term in re.findall(r"[\wµμ]+", str(lookup).lower(), flags=re.UNICODE):
             if len(term) >= 3 and term not in GAP_STOPWORDS and term not in material:
                 material.append(term)
     # Evidence hints make a single-question retry distinct from the initial
@@ -249,7 +267,7 @@ def _build_gap_query(prompt: str, gaps: list[dict[str, Any]]) -> str:
         *exact_titles,
         *needs[:4],
         *material[:18],
-        *[hint for hint in hints if hint not in material and hint not in needs],
+        *[hint for hint in hints if not titles and hint not in material and hint not in needs],
     ])
     return query or f"{prompt.strip()} supporting evidence results"
 
@@ -258,7 +276,7 @@ def _normalize_query(query: str) -> str:
     return " ".join(re.findall(r"[\wµμ]+", query.lower(), flags=re.UNICODE))
 
 
-def _represented_chunk_ids(sources: list[SourceChunk]) -> set[str]:
+def represented_chunk_ids(sources: list[SourceChunk]) -> set[str]:
     represented: set[str] = set()
     for source in sources:
         represented.add(source.chunk_id)
@@ -274,4 +292,8 @@ def _record_control_trace(meta: dict[str, Any], control_trace: dict[str, Any]) -
     trace = meta.get("trace") or {}
     trace["gap_retrieval"] = control_trace
     trace["evidence_ledger"] = ledger
+    if "latency_ms" in control_trace:
+        latency_ms = control_trace["latency_ms"]
+        meta["retrieval_latency_ms"] = round(float(meta.get("retrieval_latency_ms") or 0.0) + latency_ms, 2)
+        trace.setdefault("latency", {}).update(gap_ms=latency_ms, total_ms=meta["retrieval_latency_ms"])
     meta["trace"] = trace

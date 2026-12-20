@@ -1,11 +1,11 @@
 """Create a bounded request-scoped ledger from selected retrieval evidence.
 
-The ledger is the control-plane contract shared by context selection, gap
-retrieval, and answer verification.  This first implementation is deliberately
-observability-only: it reads deterministic subqueries and final sources but
-does not change ranking, context, prompts, or generation.
+Context selection, gap retrieval and answer verification share this ledger.
+Only substantive evidence can satisfy a requirement. The same assessment runs
+after prompt packing so an omitted span cannot continue to support a claim.
 
-At most eight requirements and twenty sources are examined. Requirement/source
+Ordinary turns examine eight requirements. Research can compare ten named
+studies within the same twenty-source limit. Requirement/source
 assignment is O(r*s), and potential-conflict comparison is hard-capped at 64
 pairs. Evidence excerpts are capped at 500 characters so a normal trace stays
 well below the 32 KiB operational target.
@@ -18,14 +18,18 @@ from typing import Any
 from unicodedata import normalize
 
 from ..schemas import SourceChunk
+from . import section_overview
+from .table_models import UNIT_SYMBOL, measurement_pattern
 
 
 MAX_REQUIREMENTS = 8
+MAX_RESEARCH_STUDIES = 10
+DISPUTE = re.compile(r"\b(?:conflict\w*|disagree\w*|contradict\w*|inconsisten\w*|counterevidence)\b", re.I)
 MAX_LEDGER_SOURCES = 20
 MAX_EVIDENCE_PER_REQUIREMENT = 4
 MAX_CONFLICT_COMPARISONS = 64
 MAX_EVIDENCE_CHARS = 500
-SUFFICIENT_TERM_COVERAGE = 0.34
+SUFFICIENT_TERM_COVERAGE = 0.50
 PARTIAL_TERM_COVERAGE = 0.12
 MIN_QUALIFYING_WORDS = 18
 
@@ -43,7 +47,7 @@ EVIDENCE_NEED_PATTERNS = {
     ),
     "result": re.compile(
         r"\b(?:result\w*|achiev\w*|improv\w*|outperform\w*|demonstrat\w*|"
-        r"show\w*|find\w*|measur\w*|evaluat\w*|performance|accuracy|"
+        r"show\w*|find\w*|measured|measurements?|evaluated|performance|accuracy|"
         r"recall|precision|report\w*|observ\w*|yield\w*|reduc\w*)\b",
         re.IGNORECASE,
     ),
@@ -62,13 +66,37 @@ EVIDENCE_NEED_PATTERNS = {
 LEDGER_STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for", "from", "how",
     "in", "is", "it", "of", "on", "or", "the", "to", "was", "were", "what", "when", "which", "who",
-    "with", "versus", "vs", "compare", "explain", "describe", "paper", "study",
+    "with", "versus", "vs", "compare", "explain", "describe", "paper", "study", "which", "according",
+    "document", "source", "report", "reported", "sources", "file", "please", "about", "your", "local",
+    "tell", "provide", "give", "would", "could", "can", "me", "this", "that", "say", "issue",
 }
+SCOPE_PREFIX = re.compile(r"^\s*according\s+to\s+[^,;?]+[,;]\s*", re.IGNORECASE)
+SCOPE_SUFFIX = re.compile(r"\s+according\s+to\s+[^?;]+[?]?\s*$", re.IGNORECASE)
+YEAR_OR_ID = re.compile(r"\b(?:\d+|[A-Za-z]+-?\d+)\b")
+QUALIFIED_ID = re.compile(r"\b(?:run|trial|lot|sample|batch|group)\s+([A-Z])\b", re.IGNORECASE)
+QUALIFIERS = re.compile(
+    r"\b(?:oldest|youngest|highest|lowest|maximum|minimum|earliest|latest|median|mean|average)\b", re.IGNORECASE,
+)
+UNIT_REQUEST = re.compile(rf"\b(?:expressed|measured|given|reported)\s+in\s+({UNIT_SYMBOL})", re.IGNORECASE)
 NUMBER_WITH_UNIT_RE = re.compile(r"(?<!\w)(-?\d+(?:\.\d+)?)\s*(%|[a-zA-Zµμ°]+)?")
 NEGATION_RE = re.compile(r"\b(?:no|not|never|neither|without|failed to|did not|does not)\b", re.IGNORECASE)
 QUOTED_TARGET_RE = re.compile(
     r"“([^”\n]{2,240})”|‘([^’\n]{2,240})’|\"([^\"\n]{2,240})\"|'([^'\n]{2,240})'",
     re.UNICODE,
+)
+TARGET_CLAUSE = re.compile(
+    r"\buse\s+(?:the\s+)?(.{2,240}?)\s+as\s+(?:the\s+)?target(?:\s+(?:paper|study|source|document|report))?\b",
+    re.IGNORECASE,
+)
+_EXCLUDED_SOURCE = re.compile(r"\b(?:rather than|instead of|not)\s+(?:in|by|from)\s+", re.I)
+_NEXT_TITLE = re.compile(r"\s*(?:,\s*)?(?:or|and)\s+(?:(?:in|by|from)\s+)?", re.I)
+_FILE_EXT = re.compile(r"\.(?:pdf|txt|md|csv|json|xlsx?|tsv|docx?|pptx?)$", re.I)
+_EDITION = re.compile(
+    r"\b(?:edition|version|revision|revised|updated|draft|pilot|preprint|supplement|appendix|v\d+|part\s+\w+)\b", re.I,
+)
+_DOCUMENT_PREAMBLE = re.compile(
+    r"^\s*(?:among|considering|of|between)\s+(?:[a-z]+\s+){0,5}"
+    r"(?:studies|papers|reports|sources|documents),\s*(?=what|which|how)", re.I,
 )
 EVIDENCE_MARKER_RE = re.compile(
     r"\b(?:introduc\w*|propos\w*|present\w*|develop\w*|contribut\w*|"
@@ -95,19 +123,22 @@ def build_evidence_ledger(
     sources: list[SourceChunk],
     *,
     retrieval_round: int = 0,
+    requirements: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build and return a compact JSON-compatible evidence ledger.
 
-    A direct ``subquery_id`` match is treated as an intentional assignment;
-    otherwise material-term coverage supplies a deterministic fallback.
+    A matching subquery ID records where a candidate came from. It never
+    grants evidence credit. Named papers are assessed topic by topic.
     Conflict records are conservative diagnostics, not factual judgments: they
     require high lexical similarity plus either opposite negation or differing
     numeric values with the same explicit unit.
     """
 
-    requirements = plan_requirements(raw_query, subqueries)
+    if requirements is None:
+        requirements = plan_requirements(raw_query, subqueries)
     evidence: list[dict[str, Any]] = []
     assignments: dict[str, list[dict[str, Any]]] = {item["id"]: [] for item in requirements}
+    identities: dict[str, str] = {}
     for index, source in enumerate(sources[:MAX_LEDGER_SOURCES], start=1):
         evidence_id = f"E{index}"
         # ``None`` means no compression pass populated the field; an explicit
@@ -116,31 +147,49 @@ def build_evidence_ledger(
         # snippet in the latter state.
         text = (source.evidence_text if source.evidence_text is not None else source.snippet or "").strip()
         assigned_ids: list[str] = []
+        # A file whose name contains several aliases still represents a single
+        # study. Prefer the strongest matching title and bind it once.
+        if source.doc_id not in identities:
+            matches = [r for r in requirements if r.get("named_document") and document_identity_matches(r, source)]
+            if matches:
+                closest = max(matches, key=lambda r: len(_identifier_tokens(r["requested_title"]) & _identifier_tokens(source.doc_name)))
+                identities[source.doc_id] = closest["id"]
         for requirement in requirements:
-            coverage = _coverage(requirement, text)
-            direct = requirement["subquery_id"] in _source_subquery_ids(source)
-            document_match = (
-                document_identity_matches(requirement, source)
-                if requirement.get("named_document")
-                else True
-            )
-            qualifying = is_qualifying_evidence(text)
-            eligible = (
-                document_match and (qualifying or coverage >= PARTIAL_TERM_COVERAGE)
-                if requirement.get("named_document")
-                else direct or coverage >= PARTIAL_TERM_COVERAGE
-            )
-            if eligible:
-                # Keep the measured need coverage.  A substantive paragraph
-                # from the right document is still only partial when it
-                # describes a different aspect of that paper; the status gate
-                # below is intentionally not allowed to promote it.
-                score = max(coverage, 0.5 if direct and not requirement.get("named_document") else 0.0)
+            named = requirement.get("named_document")
+            if not text or (named and identities.get(source.doc_id) != requirement["id"]):
+                continue
+            structured = bool(source.table_id and source.table_operation and source.cells)
+            matched_needs = []
+            if named and requirement.get("requested_unit"):
+                qualifying = bool(evidence_need_coverage(requirement, text))
+                matched_needs = ["value"] if qualifying else []
+                score = float(qualifying)
+            elif named and requirement.get("fact_query") and not structured:
+                score = evidence_need_coverage(requirement, text)
+                qualifying = score >= SUFFICIENT_TERM_COVERAGE
+            elif named and not structured:
+                substantive = is_qualifying_evidence(text)
+                matched_needs = [
+                    need for need in requirement["evidence_need"]
+                    if substantive and EVIDENCE_NEED_PATTERNS[need].search(text)
+                ]
+                qualifying = bool(matched_needs)
+                score = evidence_need_coverage(requirement, text)
+            else:
+                score = _fact_coverage(raw_query if named else requirement["text"], text)
+                if structured and named:
+                    matched_needs = [need for need in requirement["evidence_need"] if need == "result"]
+                qualifying = score >= SUFFICIENT_TERM_COVERAGE or structured
+                if structured:
+                    score = 1.0
+            if qualifying or score >= PARTIAL_TERM_COVERAGE:
                 assignments[requirement["id"]].append({
                     "evidence_id": evidence_id,
+                    "source_id": source.source_id,
                     "score": round(score, 6),
                     "qualifying": qualifying,
-                    "document_match": document_match,
+                    "matched_needs": matched_needs,
+                    "structured": structured,
                 })
                 assigned_ids.append(requirement["id"])
         source.evidence_ids = [evidence_id]
@@ -150,6 +199,7 @@ def build_evidence_ledger(
             "source_id": source.source_id,
             "chunk_id": source.chunk_id,
             "doc_id": source.doc_id,
+            "document_version": source.document_version,
             "source_kind": source.source_kind or "text",
             "document_name": source.doc_name,
             "requirement_ids": assigned_ids,
@@ -172,15 +222,28 @@ def build_evidence_ledger(
         for requirement_id in conflict["requirement_ids"]
     }
     requirement_records: list[dict[str, Any]] = []
+    comparison_matrix = []
     for requirement in requirements:
-        ranked = sorted(assignments[requirement["id"]], key=lambda item: item["score"], reverse=True)[:MAX_EVIDENCE_PER_REQUIREMENT]
+        ranked = sorted(
+            assignments[requirement["id"]], key=lambda item: (item["qualifying"], item["score"]), reverse=True,
+        )[:MAX_EVIDENCE_PER_REQUIREMENT]
         best = ranked[0]["score"] if ranked else 0.0
         qualifying = [item for item in ranked if item.get("qualifying")]
+        needs = requirement.get("evidence_need") or []
+        matched = [need for need in needs if any(need in item["matched_needs"] for item in qualifying)]
+        if needs:
+            cells = {}
+            for need in needs:
+                supporting = [item for item in qualifying if need in item["matched_needs"]]
+                cells[need] = {
+                    "status": "sufficient" if supporting else "missing",
+                    "source_ids": [item["source_id"] for item in supporting],
+                    "evidence_ids": [item["evidence_id"] for item in supporting],
+                }
+            comparison_matrix.append({"title": requirement["requested_title"], "cells": cells})
         if requirement["id"] in conflicting_requirements:
             status = "conflicting"
-        elif requirement.get("named_document") and qualifying and max(item["score"] for item in qualifying) >= SUFFICIENT_TERM_COVERAGE:
-            status = "sufficient"
-        elif best >= SUFFICIENT_TERM_COVERAGE and not requirement.get("named_document"):
+        elif qualifying and len(matched) == len(needs):
             status = "sufficient"
         elif ranked:
             status = "partial"
@@ -189,6 +252,8 @@ def build_evidence_ledger(
         requirement_records.append({
             **requirement,
             "status": status,
+            "matched_needs": matched,
+            "missing_needs": [need for need in needs if need not in matched],
             "evidence_ids": [item["evidence_id"] for item in ranked],
             "qualifying_evidence_ids": [item["evidence_id"] for item in qualifying],
             "best_coverage": round(best, 6),
@@ -210,11 +275,12 @@ def build_evidence_ledger(
         "state": "assessed",
         "retrieval_round": retrieval_round,
         "requirements": requirement_records,
+        "comparison_matrix": comparison_matrix,
         "evidence": evidence,
         "conflicts": conflicts,
         "summary": {**counts, "requirement_count": len(requirement_records), "evidence_count": len(evidence)},
         "limits": {
-            "max_requirements": MAX_REQUIREMENTS,
+            "max_requirements": MAX_RESEARCH_STUDIES if len(requirements) > MAX_REQUIREMENTS else MAX_REQUIREMENTS,
             "max_sources": MAX_LEDGER_SOURCES,
             "max_evidence_per_requirement": MAX_EVIDENCE_PER_REQUIREMENT,
             "max_conflict_comparisons": MAX_CONFLICT_COMPARISONS,
@@ -223,7 +289,35 @@ def build_evidence_ledger(
     }
 
 
-def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[dict[str, Any]]:
+def _without_excluded_titles(query: str) -> tuple[str, list[str]]:
+    """Remove quoted source attributions, preserving comparisons of actual facts."""
+    parts = []
+    excluded = []
+    cursor = 0
+    for clause in _EXCLUDED_SOURCE.finditer(query):
+        if clause.start() < cursor or not QUOTED_TARGET_RE.search(query, 0, clause.start()):
+            continue
+        title = QUOTED_TARGET_RE.match(query, clause.end())
+        if not title:
+            continue
+        parts.append(query[cursor:clause.start()])
+        while title and len(excluded) < MAX_REQUIREMENTS:
+            excluded.append(title.group()[1:-1].strip())
+            cursor = title.end()
+            join = _NEXT_TITLE.match(query, cursor)
+            title = QUOTED_TARGET_RE.match(query, join.end()) if join else None
+        if len(excluded) >= MAX_REQUIREMENTS:
+            break
+    return " ".join([*parts, query[cursor:]]), excluded
+
+
+def _quoted_title(match: re.Match) -> str:
+    return match[0][1:-1].strip(" \t\r\n.,;:!?()[]")
+
+
+def plan_requirements(
+    raw_query: str, subqueries: list[dict[str, str]], *, research: bool = False,
+) -> list[dict[str, Any]]:
     """Return bounded requirements, giving each explicitly named paper its own slot.
 
     Quoted titles are treated as document identities, not merely as lexical
@@ -232,20 +326,50 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
     selected context omits one of them.
     """
 
-    named_targets = extract_named_document_targets(raw_query)
+    scoped, excluded = _without_excluded_titles(raw_query)
+    dispute = research and DISPUTE.search(QUOTED_TARGET_RE.sub(" ", scoped))
+    named_targets = extract_named_document_targets(
+        scoped, has_exclusions=bool(excluded), disputed_studies=bool(dispute),
+    )
     if named_targets:
-        evidence_need = requested_evidence_needs(raw_query)
+        # A title identifies the source, never the fact. In particular, a
+        # title containing "results" must not turn a lookup into a synthesis.
+        titles = {title.casefold() for title in named_targets}
+        question = QUOTED_TARGET_RE.sub(
+            lambda match: " " if _quoted_title(match).casefold() in titles else match[0],
+            TARGET_CLAUSE.sub(" ", scoped),
+        )
+        question = " ".join(question.split()).strip(" .;,")
+        if excluded:
+            question = _DOCUMENT_PREAMBLE.sub("", question)
+        section = section_overview.requested(question)
+        evidence_need = [] if section else requested_evidence_needs(question)
+        if dispute and len(named_targets) > 1 and not section and not evidence_need:
+            evidence_need = ["result"]
+        # A broad request for a paper's reported finding has no literal
+        # topic terms. Never apply this rule to a specific value or entity.
+        if not evidence_need and re.search(r"\breport(?:ed|s)?\b", question, re.I) and not (
+            _fact_terms(question) - {"author", "specifically", "precisely", "exactly", "report"}
+        ):
+            evidence_need = ["result"]
+        unit = UNIT_REQUEST.search(question)
+        limit = MAX_RESEARCH_STUDIES if research else MAX_REQUIREMENTS
         return [
             {
                 "id": f"R{index}",
                 "subquery_id": "",
-                "text": f"{title} {' '.join(evidence_need)}",
+                "text": f"{title} {' '.join(evidence_need) or question}",
                 "named_document": True,
                 "requested_title": title,
                 "requested_aliases": document_aliases(title),
-                "evidence_need": evidence_need,
+                **({"study_limit": True} if research and len(named_targets) > limit else {}),
+                **({"excluded_titles": excluded} if excluded else {}),
+                **({"requested_section": section} if section else {}),
+                "evidence_need": ["value"] if unit else evidence_need,
+                **({"requested_unit": unit.group(1)} if unit else {}),
+                **({"fact_query": question} if not evidence_need and not unit else {}),
             }
-            for index, title in enumerate(named_targets[:MAX_REQUIREMENTS], start=1)
+            for index, title in enumerate(named_targets[:limit], start=1)
         ]
 
     components = [item for item in subqueries if item.get("id") != "q0"]
@@ -262,19 +386,34 @@ def plan_requirements(raw_query: str, subqueries: list[dict[str, str]]) -> list[
     ]
 
 
-def extract_named_document_targets(raw_query: str) -> list[str]:
+def extract_named_document_targets(
+    raw_query: str, *, has_exclusions: bool = False, disputed_studies: bool = False,
+) -> list[str]:
     """Extract explicit quoted paper/study targets in first-use order."""
 
-    if not re.search(
-        r"\b(?:target|paper|study|studies|source|synthesi[sz]|contribut|"
+    # "in A, not in B" is itself a source instruction. A unit lookup can
+    # also name a file directly without a noun like "report" or "study".
+    unit = UNIT_REQUEST.search(raw_query)
+    unit_source = unit and re.search(r"""\b(?:in|from|by|for)\s+["“‘']""", raw_query, re.I)
+    if not has_exclusions and not unit_source and not re.search(
+        r"\b(?:target|paper|study|studies|reports\b|the\s+report\b|source|document|according\s+to|synthesi[sz]|contribut|"
         r"result|finding|method|approach|performance|limitation|compare)\w*\b",
         raw_query,
         re.IGNORECASE,
     ):
-        return []
+        if not disputed_studies or len(QUOTED_TARGET_RE.findall(raw_query)) < 2:
+            return []
     targets: list[str] = []
-    for match in QUOTED_TARGET_RE.finditer(raw_query or ""):
-        value = next((group for group in match.groups() if group), "").strip(" \t\r\n.,;:!?()[]")
+    # A quoted identifier in the question is not a second document when an
+    # explicit target clause already identifies the requested files.
+    explicit = list(TARGET_CLAUSE.finditer(raw_query or ""))
+    titles = "\n".join(m.group(1) for m in explicit) if explicit else raw_query
+    if not explicit and unit and unit_source and unit_source.start() >= unit.end():
+        # A quantity before "expressed in <unit> in <file>" may be quoted.
+        # Keep every positive title after the source preposition.
+        titles = raw_query[unit_source.start():]
+    for match in QUOTED_TARGET_RE.finditer(titles or ""):
+        value = _quoted_title(match)
         if len(value) < 2 or value.casefold() in {"paper", "study", "source"}:
             continue
         if value.casefold() not in {item.casefold() for item in targets}:
@@ -283,13 +422,8 @@ def extract_named_document_targets(raw_query: str) -> list[str]:
     # tightly delimited ``use ... as the target`` form so ordinary prose is
     # not accidentally promoted into a document requirement.
     if not targets:
-        unquoted = re.search(
-            r"\buse\s+(?:the\s+)?(.{2,240}?)\s+as\s+(?:the\s+)?target(?:\s+(?:paper|study|source|document))?\b",
-            raw_query or "",
-            re.IGNORECASE,
-        )
-        if unquoted:
-            value = unquoted.group(1).strip(" \t\r\n.,;:!?()[]")
+        for match in explicit:
+            value = match.group(1).strip(" \t\r\n.,;:!?()[]")
             if value and value.casefold() not in {"paper", "study", "source", "document"}:
                 targets.append(value)
     return targets
@@ -304,15 +438,13 @@ def requested_evidence_needs(raw_query: str) -> list[str]:
         needs.append("contribution")
     if re.search(r"result|achiev|performance|finding|improv|outperform", lowered):
         needs.append("result")
-    if re.search(r"method|approach|how|pipeline|technique", lowered):
+    if re.search(r"\b(?:method|approach|pipeline|technique)|\bhow\s+(?:did|do)\s+(?:the authors|they)\b", lowered):
         needs.append("method")
     if re.search(r"limit|challenge|failure|drawback|caveat", lowered):
         needs.append("limitation")
-    return needs or ["contribution", "result", "method", "limitation"]
-
-
-def _source_subquery_ids(source: SourceChunk) -> set[str]:
-    return {value.strip() for value in (source.subquery_id or "").split(",") if value.strip()}
+    if not needs and re.search(r"\b(?:compare|contrast|summari[sz]|synthesi[sz]|overview)", lowered):
+        return ["contribution", "result", "method", "limitation"]
+    return needs
 
 
 def document_aliases(title: str) -> list[str]:
@@ -324,6 +456,77 @@ def document_aliases(title: str) -> list[str]:
     if prefix and prefix.casefold() != clean.casefold():
         aliases.append(prefix)
     return list(dict.fromkeys(alias for alias in aliases if alias))
+
+
+def requires_bound_title(requirement: dict[str, Any]) -> bool:
+    """A shortcut reporting measurements or excluding files needs a unique identity."""
+    return bool(requirement.get("named_document") and (
+        requirement.get("requested_unit") or requirement.get("excluded_titles")
+        or _FILE_EXT.search(requirement.get("requested_title") or "")
+    ))
+
+
+def numbered_title_forms(title: str) -> set[str]:
+    """Allow a filename to join a single name and version, e.g. Helios 2."""
+    main, _, subtitle = title.partition(":")
+    match = re.fullmatch(r"([^\W\d_]{4,})\s*(\d+)", main.strip())
+    if not match:
+        return set()
+    name, number = match.groups()
+    stems = {name.casefold() + join + number for join in (" ", "")}
+    full = {_normalized_identifier(f"{stem} {subtitle}") for stem in stems}
+    return full if _EDITION.search(subtitle) else full | stems
+
+
+def resolve_answer_title(title: str, documents: list[dict[str, Any]]) -> str | None:
+    """Bind a scoped answer more strictly than a search hint.
+
+    Prefer the complete filename, then the exact main title before a
+    subtitle. For truncated downloads require a distinctive ordered title
+    prefix continuing to the end of a numbered filename. An unordered
+    overlap or an extra edition suffix cannot supply a measurement.
+    """
+    aliases = [_normalized_identifier(value) for value in document_aliases(title)]
+    if not aliases or not aliases[0]:
+        return None
+    full = aliases[0]
+    extension = _FILE_EXT.search(title)
+    first = full.split()[0]
+    ascii_slug = re.sub(r"[^a-z0-9]+", " ", full).strip()
+    exact, main, truncated = set(), set(), set()
+    for row in documents:
+        filename = row.get("document_path") or row.get("document_name") or ""
+        if extension and not filename.casefold().endswith(extension.group().casefold()):
+            continue
+        for name in (row.get("document_name"), row.get("document_path")):
+            if not name:
+                continue
+            key = _normalized_identifier(re.split(r"[\\/]", name)[-1])
+            if key == full:
+                exact.add(row["doc_id"])
+            elif extension:
+                continue
+            elif key in aliases[1:]:
+                if not _EDITION.search(full[len(key):]):
+                    main.add(row["doc_id"])
+            else:
+                # An archive may prepend a collection name and sequence ID.
+                start = (" " + key + " ").find(f" {first} ")
+                if start <= 0 or not any(ch.isdigit() for ch in key[:start]):
+                    continue
+                suffix = key[start:]
+                if len(_identifier_tokens(suffix)) < 3:
+                    continue
+                for variant in (full, ascii_slug):
+                    if not variant.startswith(suffix):
+                        continue
+                    # A single missing qualifier can select a different
+                    # edition. Do not infer it from the base document.
+                    rest = variant[len(suffix):]
+                    if not rest or (len(rest.split()) >= 2 and not _EDITION.search(rest)):
+                        truncated.add(row["doc_id"])
+    matches = exact or (main | truncated)
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def document_identity_matches(requirement: dict[str, Any], candidate: SourceChunk | dict[str, Any]) -> bool:
@@ -339,10 +542,30 @@ def document_identity_matches(requirement: dict[str, Any], candidate: SourceChun
     aliases = requirement.get("requested_aliases") or document_aliases(str(requirement.get("requested_title") or ""))
     identities = _candidate_identity_strings(candidate)
     normalized_identities = [_normalized_identifier(value) for value in identities]
+    if excluded := requirement.get("excluded_titles"):
+        requested = _normalized_identifier(requirement["requested_title"])
+        # A short title can also be the prefix of a later edition. Prefer
+        # the longest complete identity over a shared prefix in either order.
+        def matches(name: str) -> bool:
+            return bool(name and any(f" {name} " in f" {value} " for value in normalized_identities))
+
+        for value in excluded:
+            if extension := _FILE_EXT.search(value):
+                if not any(identity.casefold().endswith(extension.group().casefold()) for identity in identities):
+                    continue
+            name = _normalized_identifier(value)
+            if matches(name) and (not matches(requested) or len(requested) <= len(name)):
+                return False
+    if "resolved_doc_id" in requirement:
+        resolved = requirement["resolved_doc_id"]
+        doc_id = candidate.get("doc_id") if isinstance(candidate, dict) else candidate.doc_id
+        return bool(resolved) and doc_id == resolved
+    if requires_bound_title(requirement):
+        return any(_normalized_identifier(alias) in normalized_identities for alias in aliases)
     identity_tokens = set().union(*(_identifier_tokens(value) for value in identities)) if identities else set()
     for alias in aliases:
         normalized_alias = _normalized_identifier(alias)
-        if normalized_alias and any(normalized_alias in value for value in normalized_identities):
+        if normalized_alias and any(f" {normalized_alias} " in f" {value} " for value in normalized_identities):
             return True
         alias_tokens = _identifier_tokens(alias)
         shared = alias_tokens & identity_tokens
@@ -355,6 +578,39 @@ def document_identity_matches(requirement: dict[str, Any], candidate: SourceChun
             # filenames such as ``astronomy-02-oq-208-...``.
             return True
     return False
+
+
+def resolve_title(title: str, documents: list[dict[str, Any]]) -> str | None:
+    """Select an unambiguous filename for an extra search within the reader's scope.
+
+    A truncated download name must share several distinctive terms and beat
+    competing titles by a clear margin. Never break a tie using row order.
+    """
+    normalized = _normalized_identifier(title)
+    terms = _identifier_tokens(title)
+    if not normalized:
+        return None
+    exact, contained, overlaps = set(), set(), {}
+    for row in documents:
+        doc_id = row["doc_id"]
+        for name in (row["document_name"], row["document_path"]):
+            if not name:
+                continue
+            filename = re.split(r"[\\/]", name)[-1]
+            key = _normalized_identifier(filename)
+            if key == normalized:
+                exact.add(doc_id)
+            elif f" {normalized} " in f" {key} ":
+                contained.add(doc_id)
+            overlap = len(terms & _identifier_tokens(filename))
+            overlaps[doc_id] = max(overlaps.get(doc_id, 0), overlap)
+    matches = exact or contained
+    if matches:
+        return next(iter(matches)) if len(matches) == 1 else None
+    ranked = sorted(overlaps.items(), key=lambda item: item[1], reverse=True)
+    if not ranked or ranked[0][1] < 3 or (len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 2):
+        return None
+    return ranked[0][0]
 
 
 def _candidate_identity_strings(candidate: SourceChunk | dict[str, Any]) -> list[str]:
@@ -374,18 +630,19 @@ def _candidate_identity_strings(candidate: SourceChunk | dict[str, Any]) -> list
             value = provenance.get(key)
             if isinstance(value, str):
                 values.append(value)
-    return [value for value in values if value]
+    # A directory containing multiple studies does not name any one study.
+    return [re.split(r"[\\/]", value)[-1] for value in values if value]
 
 
 def _normalized_identifier(value: str) -> str:
-    clean = normalize("NFKC", str(value or "")).casefold()
-    clean = re.sub(r"\.(?:pdf|txt|md|csv|json)$", "", clean)
+    clean = normalize("NFKC", str(value or "")).casefold().replace("_", " ")
+    clean = _FILE_EXT.sub("", clean)
     return " ".join(re.findall(r"[\wµμ]+", clean, flags=re.UNICODE))
 
 
 def _identifier_tokens(value: str) -> set[str]:
     return {
-        token for token in re.findall(r"[\wµμ]+", normalize("NFKC", str(value or "")).casefold(), flags=re.UNICODE)
+        token for token in _normalized_identifier(value).split()
         if len(token) >= 2 and token not in LEDGER_STOPWORDS and token not in {"pdf", "txt", "md"}
     }
 
@@ -429,6 +686,10 @@ def evidence_need_coverage(requirement: dict[str, Any], evidence: str) -> float:
     and can still trigger the single bounded gap query.
     """
 
+    if requirement.get("fact_query"):
+        return _fact_coverage(requirement["fact_query"], evidence, named=True)
+    if requirement.get("requested_unit"):
+        return float(_contains_unit(requirement["requested_unit"], _factual_lines(evidence)))
     needs = [str(value).casefold() for value in requirement.get("evidence_need", [])]
     if not needs:
         return 0.0
@@ -440,6 +701,14 @@ def evidence_need_coverage(requirement: dict[str, Any], evidence: str) -> float:
     return matched / len(dict.fromkeys(needs))
 
 
+def named_evidence_score(requirement: dict[str, Any], text: str) -> float:
+    """Score a passage for reservation, independently of its retrieval rank."""
+    if requirement.get("fact_query") or requirement.get("requested_unit"):
+        score = evidence_need_coverage(requirement, text)
+        return score if score >= SUFFICIENT_TERM_COVERAGE else 0.0
+    return evidence_need_coverage(requirement, text) if is_qualifying_evidence(text) else 0.0
+
+
 def _terms(text: str) -> set[str]:
     return {
         token
@@ -448,14 +717,63 @@ def _terms(text: str) -> set[str]:
     }
 
 
-def _coverage(requirement: dict[str, Any] | str, evidence: str) -> float:
-    if isinstance(requirement, dict) and requirement.get("named_document"):
-        return evidence_need_coverage(requirement, evidence)
-    else:
-        required = _terms(str(requirement))
-    if not required:
+def _fact_terms(text: str) -> set[str]:
+    terms = set()
+    for term in re.findall(r"[\wµμ]+(?:[-.]\w+)*\+*", text.casefold()):
+        if term in LEDGER_STOPWORDS or (len(term) < 2 and not term.isdigit()):
+            continue
+        if len(term) > 4:
+            term = re.sub(r"(?:ings?|ed|(?<!s)s)$", "", term)
+        if term in {"embedding", "embedder", "embedd"}:
+            term = "embed"
+        if term in {"rerank", "ranking", "reranker"}:
+            term = "rank"
+        terms.add(term)
+    return terms
+
+
+def _contains_unit(unit: str, evidence: str) -> bool:
+    return measurement_pattern(unit).search(evidence) is not None
+
+
+def _factual_lines(evidence: str) -> str:
+    if REFERENCE_ONLY_RE.search(evidence):
+        return ""
+    return "\n".join(
+        line for line in evidence.splitlines()
+        if not line.lstrip().startswith("#") and not line.rstrip(" \"'”").endswith("?")
+    )
+
+
+def _fact_coverage(question: str, evidence: str, *, named: bool = False) -> float:
+    """Conservative lexical check, excluding scope labels and question echoes."""
+    question = SCOPE_SUFFIX.sub("", SCOPE_PREFIX.sub("", question))
+    if section := section_overview.requested(question):
+        return float(section_overview.excerpt(evidence, section) is not None)
+    # A demo question or heading inside a document cannot answer itself.
+    evidence = _factual_lines(evidence)
+    required = _fact_terms(question)
+    if not required or not evidence.strip():
         return 0.0
-    return len(required & _terms(evidence)) / len(required)
+    for pattern in (YEAR_OR_ID, QUALIFIED_ID, QUALIFIERS):
+        if not {s.casefold() for s in pattern.findall(question)} <= {s.casefold() for s in pattern.findall(evidence)}:
+            return 0.0
+    for unit in UNIT_REQUEST.findall(question):
+        if not _contains_unit(unit, evidence):
+            return 0.0
+    available = _fact_terms(evidence)
+    # A duration in the same unit says nothing about the applicable policy.
+    # For example, a response deadline cannot establish a refund deadline.
+    topic = required - {"many", "business", "day", "days", "hour", "week", "month", "year", "minute", "second"}
+    if topic and not topic.intersection(available):
+        return 0.0
+    # For a two-term subject, one shared word already hits the 50% cut.
+    # A passage reporting helium pressure cannot establish neon pressure.
+    if named and len(required) == len(topic) == 2 and not required <= available:
+        return 0.0
+    if not available.difference(required):
+        return 0.0
+    return len(required & available) / len(required)
 
 
 def _potential_conflicts(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:

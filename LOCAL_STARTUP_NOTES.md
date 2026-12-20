@@ -1,83 +1,46 @@
-# Local startup notes
+# First launch
 
-Cephalon uses three independent local runtimes:
+From the extracted release folder, run `cephalon-launch.cmd` on Windows or `./cephalon-launch.sh` on Linux. Cephalon opens with the library, saved chats and keyword search available even before you install a model. Files, settings and indexes default to `~/cephalon-data`.
 
-| Runtime | Default port | Owner |
+| Component | Default loopback port | Owner |
 | --- | --- | --- |
-| Chat generation llama.cpp server | 8080 | You |
-| Jina Nano embeddings llama.cpp server | 8090 | Cephalon or you |
-| Cephalon backend | 8765 | Cephalon |
+| Qwen3.5 4B Q5_K_M chat | 8080 | Cephalon, on request |
+| EmbeddingGemma 2 text, Q8_0 | 8090 | Cephalon |
+| Jina reranker v3.5 worker | 8091 | Cephalon |
+| Local Cephalon API | 8765 | Cephalon |
 
-The chat and embedding servers must never be the same process.
+## Scientific research
 
-## Installed desktop release
+Qwen text chat is the default. See [optional local models](docs/rag/operations.md#optional-local-models) for AstaBrief 8B and Qwen Vision. Both are separate downloads. Choose **Settings → Index → Reindex stale** after this upgrade to recover PDF line locations and figure links. For a comparison, select 2–10 current papers and use [Research mode](docs/rag/research-workspace.md). Check all OCR measurements against the original scan.
 
-Launch Cephalon from its shortcut. Its backend sidecar starts automatically at `127.0.0.1:8765`.
+## Install and start Qwen
 
-Start the chat server separately. This Vulkan example is appropriate for a llama.cpp build that lists `Vulkan0`:
+Qwen3.5 4B Q5_K_M is the default local chat model. It uses about 3.15 GB of disk space for weights, plus the llama.cpp runtime. From the extracted directory, use a Python 3.14 environment to run the installer. These commands download the pinned files and verify them. If you already installed the b11456 runtime for embedding, you can skip the last command.
 
-```powershell
-& "C:\AI\llama.cpp\build\bin\Release\llama-server.exe" `
-  -m "C:\AI\models\your-chat-model.gguf" `
-  --device Vulkan0 --gpu-layers 999 `
-  --ctx-size 8192 --host 127.0.0.1 --port 8080 --no-webui
+```sh
+python -m pip install -r requirements-setup.txt
+python scripts/setup_retrieval_models.py qwen
+python scripts/setup_retrieval_models.py llama
 ```
 
-Download the fixed Jina Nano Q8_0 embedder and Jina Reranker v3.5 BF16 GGUF
-from **Settings**, then restart Cephalon. It starts the dedicated embedding
-server on port 8090 with `--device Vulkan0 --gpu-layers 999`, and starts the
-isolated reranker worker when its verified helper and model files are present.
+If you have the pinned files locally, follow the [offline installation steps](docs/rag/operations.md#install-local-qwen). Open **Settings → Model → Local Qwen**, choose **Check installation** if shown, then **Start Qwen**. The model loads on demand with an 8,192-token context and reasoning disabled. The context includes the question, chat history, evidence and answer.
 
-The reranker needs Jina's selected-token and irregular-Qwen3-attention
-llama.cpp changes. Build the pinned helper and set its path before launch:
+## Set up document retrieval
 
-```powershell
-git clone https://github.com/ggml-org/llama.cpp.git C:\AI\llama.cpp-jina-reranker
-git -C C:\AI\llama.cpp-jina-reranker fetch origin pull/26286/head
-git -C C:\AI\llama.cpp-jina-reranker checkout --detach 80c940e5a80555167c4ec37652deca6528810f91
-cmake -S C:\AI\llama.cpp-jina-reranker -B C:\AI\llama.cpp-jina-reranker\build -DGGML_VULKAN=ON -DLLAMA_CURL=OFF
-cmake --build C:\AI\llama.cpp-jina-reranker\build --config Release --target llama-embedding -j 4
-$env:CEPHALON_RERANKER_LLAMA_EMBEDDING_BIN="C:\AI\llama.cpp-jina-reranker\build\bin\Release\llama-embedding.exe"
-```
+Follow the [retrieval setup guide](docs/rag/operations.md#retrieval-setup) for EmbeddingGemma and Jina. They run separately from Qwen. The isolated Jina worker needs `uv`. Building its pinned runtime also requires Git, CMake, a C++ toolchain and the Vulkan SDK.
 
-The backend intentionally has no CPU reranker fallback. If the pinned helper
-cannot be verified, startup reports a retrieval warning instead of silently
-changing ranking semantics. Switching the Vulkan helper does not require
-reindexing.
+Restart Cephalon after installing retrieval runtimes. Check each component under **Settings → Index** before importing a folder. If Jina fails, keyword search remains available and hybrid search can continue with reduced ranking quality. Use **Reindex stale** to check file hashes and update changed files.
 
-## GPU Nano embedding server (optional external ownership)
+## Use your own chat server
 
-The managed embedding server uses Vulkan GPU offload automatically. To operate it yourself, run this before launching Cephalon; it will reuse the healthy endpoint:
+Choose **Settings → Model → External server**, enter your llama.cpp endpoint and context limit, select **Save external endpoint**, then **Connect**. A remote server receives the text you send for inference. Review its address before confirming. To switch back, select **Local Qwen → Reset to recommended Qwen**. Switching chat models does not require reindexing.
 
-```powershell
-& "C:\AI\llama.cpp\build\bin\Release\llama-server.exe" `
-  -m "$env:USERPROFILE\cephalon-data\models\jina-v5-nano-retrieval-q8_0\v5-nano-retrieval-Q8_0.gguf" `
-  --embedding --pooling last --embd-normalize 2 `
-  --device Vulkan0 --gpu-layers 999 `
-  --batch-size 4096 --ubatch-size 4096 `
-  --host 127.0.0.1 --port 8090 --no-webui
-```
+## Use a cloud model
 
-The Nano endpoint must return normalized 768-dimensional vectors. Confirm `http://127.0.0.1:8090/health` before starting the app.
+Choose **Settings → Model → Cloud API**. Select **OpenAI** or **Compatible API**, enter a model ID and review the destination. Select **Review and enter key…**, enter your provider API key, then choose **Allow and save → Connect**. Enter the key again after restarting Cephalon.
 
-## Native GPUI development
+The provider can charge for requests and receives your questions, history, filenames and selected excerpts, including in private chats. Search stays local. See [Cloud chat](docs/rag/operations.md#cloud-chat) for requirements and troubleshooting.
 
-```powershell
-cargo run
-```
+## Local data
 
-The GPUI shell starts the Python backend automatically in development mode.
-Use `CEPHALON_EXTERNAL_BACKEND=1` when the API is already running elsewhere.
-
-## Health and shutdown
-
-Use Settings or these endpoints to inspect runtime health:
-
-```text
-GET /models/status
-GET /runtime/embedder/status
-GET /runtime/reranker/status
-GET /reindex/progress
-```
-
-After testing, stop only the chat and embedding servers you started. Verify their listeners are gone before considering the test complete.
+Archive hides a conversation and its memories until restored. Delete removes the conversation and associated retrieval records, queues cleanup of its vectors and removes feedback linked to its messages. A regenerated branch has an independent copy of earlier messages. External exports and backups remain independent. Private sessions skip chat history storage, memory writes, diagnostics and query caches. An inference server can still log the requests it receives.

@@ -1,0 +1,2 @@
+# Only the explicit model installer accesses the Hugging Face Hub.
+huggingface-hub==2.8.0

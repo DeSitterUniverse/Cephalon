@@ -39,8 +39,20 @@ def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
-def no_answer_diagnostics(sources: list[SourceChunk], thresholds: dict[str, Any] | None = None) -> dict[str, Any]:
+def no_answer_diagnostics(
+    sources: list[SourceChunk],
+    thresholds: dict[str, Any] | None = None,
+    *,
+    ledger: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Separate relevance diagnostics from evidence sufficient for the question.
+
+    A retrieval prior has no cosine interpretation. In degraded mode rely on
+    dense similarity or a lexical hit with a qualifying evidence span. The
+    bounded score is a ranking heuristic, never a calibrated probability.
+    """
     active = {**DEFAULT_NO_ANSWER_THRESHOLDS, **(thresholds or {})}
+    sources = [s for s in sources if (s.evidence_text if s.evidence_text is not None else s.snippet).strip()]
     if not sources:
         return {
             "confidence": 0.0,
@@ -48,6 +60,9 @@ def no_answer_diagnostics(sources: list[SourceChunk], thresholds: dict[str, Any]
             "no_answer": True,
             "reason": "No retrieved sources.",
             "reasons": ["no_sources"],
+            "assessment_mode": "unavailable",
+            "confidence_calibrated": False,
+            "evidence_status": "missing",
             "thresholds": active,
             "agreement": {"hybrid_overlap": False, "source_diversity": 0},
             "top_scores": {},
@@ -57,7 +72,7 @@ def no_answer_diagnostics(sources: list[SourceChunk], thresholds: dict[str, Any]
     vector_scores = [source.vector_score for source in sources if source.vector_score is not None]
     bm25_scores = [source.lexical_score for source in sources if source.lexical_score is not None]
     final_scores = [source.score for source in sources]
-    top_rerank = max(rerank_scores) if rerank_scores else max(final_scores)
+    top_rerank = max(rerank_scores, default=None)
     top_vector = max(vector_scores) if vector_scores else None
     top_bm25 = min(bm25_scores) if bm25_scores else None
     ranked = sorted(final_scores, reverse=True)
@@ -65,42 +80,73 @@ def no_answer_diagnostics(sources: list[SourceChunk], thresholds: dict[str, Any]
     source_diversity = len({source.doc_id for source in sources})
     hybrid_overlap = any(source.vector_score is not None and source.lexical_score is not None for source in sources)
 
-    confidence = 0.25
-    confidence += min(max(top_rerank, 0.0), 1.5) * 0.22
-    if top_vector is not None:
-        confidence += min(max(top_vector, 0.0), 1.0) * 0.18
-    elif top_rerank >= float(active["min_rerank_score"]):
-        confidence += 0.08
-    confidence += min(max(score_gap, 0.0), 1.0) * 0.12
-    confidence += min(source_diversity, 3) * 0.06
-    if hybrid_overlap:
-        confidence += 0.12
-    confidence = round(max(0.0, min(1.0, confidence)), 4)
+    requirements = (ledger or {}).get("requirements") or []
+    sufficient = [r for r in requirements if r["status"] == "sufficient"]
+    conflicts = [r for r in requirements if r["status"] == "conflicting"]
+    supported_parts = any(r.get("matched_needs") for r in requirements)
+    if not requirements:
+        evidence_status = "unassessed"
+    elif conflicts:
+        evidence_status = "conflicting"
+    elif len(sufficient) == len(requirements):
+        evidence_status = "sufficient"
+    elif sufficient or supported_parts:
+        evidence_status = "partial"
+    else:
+        evidence_status = "missing"
+
+    structured = any(s.table_id and s.table_operation and s.cells for s in sources)
+    dense_ok = top_vector is not None and top_vector > 0 and top_vector >= float(active["min_vector_score"])
+    rerank_ok = top_rerank is not None and top_rerank > 0 and top_rerank >= float(active["min_rerank_score"])
+    lexical_ok = bool(bm25_scores) and evidence_status in {"sufficient", "partial", "conflicting"}
+    if structured:
+        mode, strength = "structured", 1.0
+    elif top_rerank is not None:
+        mode, strength = "reranked", max(0.0, top_rerank)
+    else:
+        mode, strength = "degraded", max(0.0, top_vector or 0.0)
+    # Neither document diversity nor an arbitrary scale of prior scores may
+    # allow a set of irrelevant sources to clear the minimum evidence gate.
+    has_signal = structured or rerank_ok or (top_rerank is None and (dense_ok or lexical_ok))
+    confidence = round(min(1.0, 0.3 + 0.7 * strength), 4) if has_signal else 0.0
+    if lexical_ok and mode == "degraded":
+        confidence = max(confidence, 0.35)
 
     reasons: list[str] = []
     if len(sources) < int(active["min_source_count"]):
         reasons.append("too_few_sources")
-    if top_rerank < float(active["min_rerank_score"]):
+    if top_rerank is not None and not rerank_ok:
         reasons.append("low_rerank_score")
-    if top_vector is not None and top_vector < float(active["min_vector_score"]) and top_rerank < float(active["min_rerank_score"]):
+    if top_vector is not None and not dense_ok:
         reasons.append("low_vector_score")
-    if not hybrid_overlap and len(sources) > 1 and confidence < 0.55 and top_rerank < float(active["min_rerank_score"]):
-        reasons.append("low_vector_bm25_agreement")
+    if not has_signal:
+        reasons.append("no_relevance_signal")
+    if evidence_status in {"missing", "partial", "conflicting"}:
+        reasons.append(f"{evidence_status}_evidence")
     if confidence < float(active["min_confidence"]):
         reasons.append("low_confidence")
 
-    blocking_reasons = {"no_sources", "too_few_sources", "low_confidence"}
+    blocking_reasons = {"no_relevance_signal", "missing_evidence", "too_few_sources", "low_confidence"}
     no_answer = any(reason in blocking_reasons for reason in reasons)
     return {
         "confidence": confidence,
-        "uncertainty": "high" if confidence < 0.45 else "medium" if confidence < 0.7 else "low",
+        "confidence_calibrated": False,
+        "assessment_mode": mode,
+        "evidence_status": evidence_status,
+        "uncertainty": "high" if no_answer or conflicts or confidence < 0.45 else "medium" if confidence < 0.7 or evidence_status == "partial" else "low",
         "no_answer": no_answer,
-        "reason": "Weak retrieval evidence." if no_answer else "Retrieved sources are usable.",
+        "reason": (
+            "The requested fact is missing from the supplied evidence." if evidence_status == "missing"
+            else "Weak retrieval evidence." if no_answer
+            else "Sources disagree. Show each account with its citation." if conflicts
+            else "Only part of the question has supporting evidence." if evidence_status == "partial"
+            else "Retrieved sources are usable."
+        ),
         "reasons": reasons,
         "thresholds": active,
         "agreement": {"hybrid_overlap": hybrid_overlap, "source_diversity": source_diversity},
         "top_scores": {
-            "rerank": round(float(top_rerank), 6),
+            "rerank": round(float(top_rerank), 6) if top_rerank is not None else None,
             "vector": round(float(top_vector), 6) if top_vector is not None else None,
             "bm25": round(float(top_bm25), 6) if top_bm25 is not None else None,
             "score_gap": round(float(score_gap), 6),

@@ -4,7 +4,7 @@ import asyncio
 import time
 
 from .. import storage
-from . import retrieval
+from . import conversation_memory, retrieval
 
 
 class MemoryJobManager:
@@ -31,6 +31,8 @@ class MemoryJobManager:
 
     async def _worker(self) -> None:
         while True:
+            if storage.fetchone(self.app_state.sqlite, "SELECT 1 FROM memory_cleanup LIMIT 1"):
+                await asyncio.to_thread(conversation_memory.cleanup, self.app_state)
             job = storage.fetchone(
                 self.app_state.sqlite,
                 """
@@ -43,7 +45,10 @@ class MemoryJobManager:
             )
             self._wake.clear()
             if job is None:
-                await self._wake.wait()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=60)
+                except TimeoutError:
+                    pass
                 continue
             delay = max(0, job["next_attempt_at"] - time.time())
             if delay:

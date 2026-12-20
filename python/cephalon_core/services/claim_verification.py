@@ -1,7 +1,7 @@
 """Verify cited answer claims textually and numerically.
 
 This deterministic verifier is the non-negotiable output boundary beneath the
-optional Gemma semantic audit. It assigns one of five entailment states:
+optional model audit. It assigns one of five entailment states:
 ``entailed``, ``partially_entailed``, ``unsupported``, ``contradicted``, or
 ``citation_missing``. Existing support-status aliases are emitted alongside the
 new states so stored conversations and older clients remain valid.
@@ -14,12 +14,15 @@ executes generated code or model-produced expressions.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from ..schemas import SourceChunk
+from .citation_tags import CitationStream, expand_citations
+from .table_models import HORIZONTAL_SPACE, NEGATIVE_PREFIX, SPACED_DECIMAL, numeric_literal
 
 
 ENTAILMENT_STATES = {
@@ -40,8 +43,32 @@ HIDDEN_THINK_BLOCK_PATTERN = re.compile(
     r"<think\b[^>]*>.*?(?:</think\s*>|$)",
     re.IGNORECASE | re.DOTALL,
 )
-NUMBER_RE = re.compile(r"(?<![\w.-])(-?\d+(?:\.\d+)?)\s*(%|percent|[a-zA-Zµμ°]+)?", re.IGNORECASE)
-NEGATION_RE = re.compile(r"\b(?:no|not|never|neither|without|failed to|did not|does not|was not|were not)\b", re.IGNORECASE)
+_UNIT_NAME = r"[a-zA-Zµμ°ΩÅ]+"
+_SUPERSCRIPT = r"[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+"
+_POWER_DIGITS = str.maketrans("⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹", "-+0123456789")
+_UNIT_POWER = rf"(?:\^[−+-]?\d+|[−-]?\d+|{_SUPERSCRIPT})"
+_UNIT_FACTOR = rf"{_UNIT_NAME}{_UNIT_POWER}?"
+_UNIT_PRODUCT = (
+    rf"{_UNIT_FACTOR}(?:[ \t]*[/·⋅][ \t]*{_UNIT_FACTOR}"
+    rf"|[ \t]+{_UNIT_NAME}{_UNIT_POWER})*"
+)
+
+
+def _number_pattern(decimal_point: str, spacing: str) -> re.Pattern[str]:
+    # U+2212 is an explicit mathematical minus even against a variable.
+    # Do not start again at the unsigned digits of a signed expression.
+    return re.compile(
+        rf"((?:{NEGATIVE_PREFIX}|(?<![\w.−+-])(?:[+-][ \t]*)?)"
+        rf"(?:(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:{decimal_point}\d+)?|\.\d+)(?:[eE][−+-]?\d+)?)"
+        rf"{spacing}*(%|{_UNIT_PRODUCT})?",
+    )
+
+
+NUMBER_RE = _number_pattern(r"\.", r"[ \t]")
+# PDF extraction can leave horizontal whitespace around the decimal point.
+# Preserve the complete source lexeme for the citation and its audit trail.
+_EVIDENCE_NUMBER_RE = _number_pattern(SPACED_DECIMAL, HORIZONTAL_SPACE)
+NEGATION_RE = re.compile(r"\b(?:no|not(?!\s+only\b)|never|neither|without|failed to|\w+n['’]t)\b", re.I)
 CLAIM_STOPWORDS = {
     "about", "after", "again", "also", "because", "before", "being", "between", "could", "does",
     "from", "have", "into", "more", "most", "other", "should", "than", "that", "their", "there",
@@ -67,7 +94,41 @@ UNIT_ALIASES = {
     "grams": "g",
     "kilogram": "kg",
     "kilograms": "kg",
+    "meter": "m",
+    "meters": "m",
+    "metre": "m",
+    "metres": "m",
+    "liter": "L",
+    "liters": "L",
+    "litre": "L",
+    "litres": "L",
 }
+_UNIT_SYMBOL = re.compile(
+    r"(?:da|[qryzafpnµμmcdhkMGTPEZYRQ])?"
+    r"(?:m|s|g|A|K|mol|cd|rad|sr|Hz|N|Pa|J|W|C|V|F|Ω|S|Wb|T|H|lm|lx|Bq|Gy|Sv|kat|L|l|eV|B|b|cal|bar)"
+    r"|min|h|hr|d|kg|rpm|mph|ppm|ppb|ppt|psi|atm|ft|yd|lb|oz|gal|kWh|dB|bpm|bps|px"
+)
+
+
+def _measurement_unit(match: re.Match) -> str:
+    """A standalone lowercase word following a count is usually prose."""
+    unit = match.group(2) or ""
+    if not unit or match.end(1) == match.start(2):
+        return unit
+    if (unit.casefold() in UNIT_ALIASES or _UNIT_SYMBOL.fullmatch(unit)
+            or not unit.isascii() or not unit.isalpha() or unit.isupper() or any(c.isupper() for c in unit[1:])):
+        return unit
+    return ""
+
+
+def _evidence_numbers(text: str):
+    """Accept spaced decimals only for measurements, never two consecutive counts."""
+    for match in _EVIDENCE_NUMBER_RE.finditer(text):
+        if ("." in match[1] and not _measurement_unit(match)
+                and not text.startswith(("±", "+/-"), match.end())):
+            yield from NUMBER_RE.finditer(text, match.start(), match.end())
+        else:
+            yield match
 
 
 @dataclass(frozen=True)
@@ -77,6 +138,7 @@ class NumericValue:
     value: float
     unit: str
     raw: str
+    uncertainty: float | None = None
 
 
 def strip_hidden_reasoning(text: str) -> str:
@@ -91,7 +153,7 @@ def strip_hidden_reasoning(text: str) -> str:
 
     clean = str(text or "")
     clean = HIDDEN_THINK_BLOCK_PATTERN.sub("\n", clean)
-    return THINK_CLOSE_PATTERN.sub("", clean).strip()
+    return expand_citations(THINK_CLOSE_PATTERN.sub("", clean).strip())
 
 
 class VisibleAnswerFilter:
@@ -108,6 +170,7 @@ class VisibleAnswerFilter:
     def __init__(self) -> None:
         self._buffer = ""
         self._in_thinking = False
+        self._citations = CitationStream()
 
     def feed(self, text: str) -> str:
         self._buffer += str(text or "")
@@ -130,27 +193,60 @@ class VisibleAnswerFilter:
                 self._in_thinking = True
                 continue
 
-            # Hold a possible partial opening tag until the next delta. A
-            # normal answer ending in "I think" does not begin with '<'.
-            keep = len(self._OPEN_TAG) - 1
-            if len(self._buffer) > keep:
-                emitted.append(self._buffer[:-keep] if keep else self._buffer)
-                self._buffer = self._buffer[-keep:] if keep else ""
+            # Keep a possible opening tag, including a split attribute list.
+            # Once a tag starts with attributes we already know its body must
+            # be hidden, so do not buffer arbitrary amounts of model output.
+            start = self._buffer.rfind("<")
+            suffix = self._buffer[start:] if start >= 0 else ""
+            if re.match(r"<think\b", suffix, re.I) and len(suffix) > 6:
+                emitted.append(self._buffer[:start])
+                self._buffer = ""
+                self._in_thinking = True
+            elif suffix and self._OPEN_TAG.startswith(suffix.casefold()):
+                emitted.append(self._buffer[:start])
+                self._buffer = suffix
+            else:
+                emitted.append(self._buffer)
+                self._buffer = ""
             break
-        return "".join(emitted)
+        return self._citations.feed("".join(emitted))
 
     def finish(self) -> str:
         if self._in_thinking:
             self._buffer = ""
-            return ""
+            return self._citations.finish()
         pending = self._buffer
         self._buffer = ""
-        if pending.casefold() in self._OPEN_TAG[: len(pending)].casefold():
-            return ""
-        return THINK_CLOSE_PATTERN.sub("", pending)
+        if self._OPEN_TAG.startswith(pending.casefold()):
+            return self._citations.finish()
+        return self._citations.feed(THINK_CLOSE_PATTERN.sub("", pending)) + self._citations.finish()
 
 
-def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[str, Any]:
+def _wrong_study(claim: str, cited: list[SourceChunk], studies: dict[str, str] | None) -> bool:
+    """Test an explicit, leading attribution, never an incidental mention."""
+    if not studies or not cited:
+        return False
+    text = " ".join(claim.split()).casefold()
+    intro = re.match(r"^(?:in|according to) ", text)
+    start = (text[intro.end():] if intro else text).lstrip("\"'“‘*_`")
+    # Try the literal title first. Only fall back to an optional article
+    # when it is not part of a longer study name.
+    names = sorted(studies, key=len, reverse=True)
+    for subject in dict.fromkeys((start, start.removeprefix("the ").lstrip("\"'“‘*_`"))):
+        for name in names:
+            if len(name) < 4 or not subject.startswith(name):
+                continue
+            rest = subject[len(name):].lstrip("\"'”’*_`")
+            if (intro and rest.startswith(",")) or re.match(
+                r"^(?::|\s+(?:report(?:s|ed)?|found|shows?|showed|observed|measured)\b)", rest,
+            ):
+                return all(source.doc_id != studies[name] for source in cited)
+    return False
+
+
+def verify_answer_claims(
+    answer_text: str, sources: list[SourceChunk], *, studies: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Verify at most 32 answer statements against their cited sources."""
 
     visible_answer = strip_hidden_reasoning(answer_text)
@@ -160,19 +256,23 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         if source.source_id
     }
     claims: list[dict[str, Any]] = []
-    for index, statement in enumerate(_claim_statements(visible_answer)[:MAX_VERIFIED_CLAIMS], start=1):
+    truncated = False
+    for statement in _claim_statements(visible_answer):
         clean = statement.strip()
         if not clean or clean.startswith("<think>") or clean.startswith("</think>"):
             continue
         cited_ids = _cited_source_ids(clean)
-        claim_text = SOURCE_TAG_PATTERN.sub("", clean).strip(" -*#\t")
+        claim_text = re.sub(r"^(?:[-*•]\s+|#+\s*)", "", SOURCE_TAG_PATTERN.sub("", clean)).strip(" *#\t")
         claim_terms = _terms(claim_text)
-        if len(claim_terms) < 2:
+        if len(claim_terms) < 2 and not NUMBER_RE.search(claim_text):
             continue
+        if len(claims) >= MAX_VERIFIED_CLAIMS:
+            truncated = True
+            break
         known_sources = [source_by_id[source_id] for source_id in cited_ids if source_id in source_by_id]
         unknown_ids = [source_id for source_id in cited_ids if source_id not in source_by_id]
         evidence_by_source = {
-            source.source_id or "unknown": (
+            source.source_id.upper(): (
                 source.evidence_text if source.evidence_text is not None else source.snippet or ""
             )
             for source in known_sources
@@ -181,10 +281,17 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
             source_id: _term_coverage(claim_terms, _terms(evidence))
             for source_id, evidence in evidence_by_source.items()
         }
-        best_coverage = max(coverage_by_source.values(), default=0.0)
-        combined_evidence = "\n".join(evidence_by_source.values())
+        detached = {
+            sid for sid, passage in evidence_by_source.items()
+            if _detached_finding(claim_text, passage)
+        }
+        best_coverage = max((score for sid, score in coverage_by_source.items() if sid not in detached), default=0.0)
+        numeric_evidence = _subject_evidence(claim_text, evidence_by_source)
+        combined_evidence = "\n".join(numeric_evidence.values())
         numeric = _verify_numbers(claim_text, combined_evidence, known_sources)
-        negation_conflict = _negation_conflict(claim_text, evidence_by_source)
+        polarity_conflict = _polarity_conflict(claim_text, evidence_by_source)
+        wrong_study = _wrong_study(claim_text, known_sources, studies)
+        scalar_lookup = _is_scalar_lookup(claim_text) and numeric["status"] == "entailed"
 
         if not cited_ids:
             entailment = "citation_missing"
@@ -192,15 +299,27 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
         elif unknown_ids:
             entailment = "unsupported"
             reason = "One or more citation tags do not identify supplied evidence."
+        elif not all(text.strip() for text in evidence_by_source.values()):
+            entailment = "unsupported"
+            reason = "One or more sources were excluded from the model-visible evidence."
+        elif wrong_study:
+            entailment = "unsupported"
+            reason = "The named study differs from every document cited for this finding."
         elif numeric["status"] in {"contradicted", "unit_mismatch"}:
             entailment = "contradicted"
             reason = numeric["reason"]
-        elif negation_conflict:
+        elif polarity_conflict:
             entailment = "contradicted"
-            reason = "Highly similar cited evidence has opposite negation polarity."
+            reason = "A matching statement in the cited evidence has opposite polarity."
         elif numeric["status"] in {"unsupported", "missing_cell", "ambiguous_operation"}:
             entailment = "unsupported"
             reason = numeric["reason"]
+        elif detached and len(detached) == len(evidence_by_source):
+            entailment = "unsupported"
+            reason = "The cited finding is stated about a different subject."
+        elif scalar_lookup:
+            entailment = "entailed"
+            reason = "The stated value and unit match the cited evidence."
         elif best_coverage >= ENTAILED_TERM_COVERAGE:
             entailment = "entailed"
             reason = "The cited evidence contains most material terms and passes deterministic checks."
@@ -211,22 +330,61 @@ def verify_answer_claims(answer_text: str, sources: list[SourceChunk]) -> dict[s
             entailment = "unsupported"
             reason = "The cited evidence does not contain enough material support."
 
+        source_support = {}
+        for source in known_sources:
+            sid = source.source_id.upper()
+            status = claim_support_label(entailment)
+            if len(known_sources) > 1 and status != "unsupported":
+                # The best matching passage cannot vouch for another tag.
+                # Recheck numbers locally, even when the terms are identical.
+                local = _verify_numbers(claim_text, numeric_evidence[sid], [source])
+                numerical_support = local["status"] in {"entailed", "not_applicable"}
+                if numeric["status"] == "entailed" and not numerical_support:
+                    # An operand can establish a joint result without stating
+                    # it alone. Confirm the proof actually needs this excerpt.
+                    rest = [s for s in known_sources if s.source_id.upper() != sid]
+                    remaining = "\n".join(numeric_evidence[s.source_id.upper()] for s in rest)
+                    numerical_support = _verify_numbers(claim_text, remaining, rest)["status"] != "entailed"
+                if not numerical_support:
+                    status = "unsupported"
+                elif not scalar_lookup:
+                    if coverage_by_source[sid] < PARTIAL_TERM_COVERAGE:
+                        status = "unsupported"
+                    elif coverage_by_source[sid] < ENTAILED_TERM_COVERAGE:
+                        status = "weak"
+            source_support[sid] = "unsupported" if sid in detached else status
+        source_support.update({sid: "unsupported" for sid in unknown_ids})
         claims.append({
-            "claim_id": f"C{index}",
+            "claim_id": f"C{len(claims) + 1}",
             "text": claim_text,
             "source_ids": cited_ids,
-            "status": _legacy_status(entailment),
+            "source_support": source_support,
+            "span_ids": [
+                span["id"] for source in known_sources
+                for span in source.provenance.get("evidence_spans", []) if span.get("id")
+            ],
+            "invalid_source_ids": unknown_ids + [sid for sid, text in evidence_by_source.items() if not text.strip()],
+            "status": claim_support_label(entailment),
             "entailment_status": entailment,
             "reason": reason,
             "coverage": round(best_coverage, 6),
             "coverage_by_source": {key: round(value, 6) for key, value in coverage_by_source.items()},
             "numeric_verification": numeric,
-            "negation_conflict": negation_conflict,
+            "negation_conflict": polarity_conflict,  # Existing semantic-audit veto.
+            **({"attribution_conflict": True} if wrong_study else {}),
         })
 
     summary = _summary(claims)
+    summary["truncated"] = truncated
     summary["hidden_reasoning_removed"] = visible_answer != str(answer_text or "")
     return summary
+
+
+def _is_scalar_lookup(claim: str) -> bool:
+    """Only the bare scalar or the exact deterministic lookup wrapper qualifies."""
+    value = claim.removeprefix("The named document reports ").strip().removesuffix(".").strip(" *\t")
+    values = _numeric_values(value)
+    return len(values) == 1 and values[0].raw == value
 
 
 def _summary(claims: list[dict[str, Any]]) -> dict[str, Any]:
@@ -235,7 +393,7 @@ def _summary(claims: list[dict[str, Any]]) -> dict[str, Any]:
         for state in sorted(ENTAILMENT_STATES)
     }
     return {
-        "method": "deterministic_entailment_and_numeric_v2",
+        "method": "deterministic_entailment_and_numeric_v3",
         "claim_count": len(claims),
         "entailed_claim_count": counts["entailed"],
         "partially_entailed_claim_count": counts["partially_entailed"],
@@ -251,6 +409,153 @@ def _summary(claims: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_EVIDENCE_BOUNDARY = re.compile(r"(?<=[.!?;])\s+|\n+|,\s+(?:whereas|while|but)\s+", re.I)
+
+
+def _evidence_sentences(text: str):
+    """A space after a PDF decimal point must not detach the reading from its subject."""
+    if not re.search(rf"\.{HORIZONTAL_SPACE}+\d", text):
+        yield from _EVIDENCE_BOUNDARY.split(text)
+        return
+    decimals = {
+        match.start(1) + match[1].index(".") + 1
+        for match in _evidence_numbers(text) if "." in match[1]
+    }
+    start = 0
+    for boundary in _EVIDENCE_BOUNDARY.finditer(text):
+        if boundary.start() not in decimals:
+            yield text[start:boundary.start()]
+            start = boundary.end()
+    yield text[start:]
+
+
+def _detached_finding(claim: str, evidence: str) -> bool:
+    """Detect a past-tense finding explicitly assigned to another actor.
+
+    A sentence that just mentions the claimed subject cannot vouch for a
+    different experiment's result. Leave pronouns and short anaphora alone.
+    """
+    # Numeric attributions are checked against the specific rows below.
+    labels = _subject_terms(claim)[1] if not NUMBER_RE.search(claim) else set()
+    if len(labels) == 1 and not labels <= _subject_terms(evidence)[0]:
+        return True
+    verb = re.search(r"\b\w{3,}ed\b", claim, re.I)
+    if not verb or not _EVIDENCE_BOUNDARY.search(evidence):
+        return False
+
+    def subject(prefix):
+        words = re.sub(r"\b\w+ly\b", "", prefix, flags=re.I)
+        return _terms(words) - {"our", "the", "and", "for", "its", "was", "has", "had"}
+
+    actor = subject(claim[:verb.start()])
+    outcome = _terms(claim[verb.end():]) - {"the", "and", "for"}
+    if not actor or not outcome:
+        return False
+    predicate = re.compile(rf"\b{re.escape(verb.group())}\b", re.I)
+    mentioned = different = False
+    for sentence in _evidence_sentences(evidence):
+        mentioned |= bool(actor & _terms(sentence))
+        match = predicate.search(sentence)
+        if not match or not outcome.intersection(_terms(sentence[match.end():])):
+            continue
+        prefix = sentence[:match.start()].strip()
+        other_labels = _subject_terms(prefix)[1] if labels else set()
+        if other_labels and labels.isdisjoint(other_labels):
+            different = True
+            continue
+        other = subject(prefix)
+        if actor & other or len(other) < 2 or re.match(r"^(?:it|they|this|these|our|we)\b", prefix, re.I):
+            return False
+        different = True
+    return mentioned and different
+
+
+def _subject_rows(passage: str):
+    """Keep Markdown header terms with each row without lending it numbers."""
+    if "|" not in passage:
+        for sentence in _evidence_sentences(passage):
+            yield "", sentence
+        return
+    lines = passage.splitlines()
+    index = 0
+    while index < len(lines):
+        header = lines[index]
+        index += 1
+        if "|" in header and index < len(lines):
+            cells = lines[index].strip().strip("|").split("|")
+            width = len(header.strip().strip("|").split("|"))
+            if width >= 2 and len(cells) == width and all(re.fullmatch(r":?-{3,}:?", cell.strip()) for cell in cells):
+                index += 1
+                while index < len(lines) and len(lines[index].strip().strip("|").split("|")) == width:
+                    yield header, lines[index]
+                    index += 1
+                continue
+        for sentence in _evidence_sentences(header):
+            yield "", sentence
+
+
+_LINKING_WORDS = {"the", "was", "are", "has", "had", "and", "for"}
+_REPORTING_TERMS = {"measur", "observ", "record", "report"}
+
+
+def _subject_terms(text: str) -> tuple[set[str], set[str]]:
+    """Short labels such as A and P2 are significant, but 7 A is a measurement."""
+    prose = NUMBER_RE.sub(lambda m: "" if _measurement_unit(m) else (m.group(2) or ""), text)
+    prose = re.sub(r"^A\s+(?=[A-Za-z])", "", prose.strip())
+    labels = set(re.findall(r"\b[A-Z]{1,2}\d*\b", prose))
+    labels.update(re.findall(r"\b(?i:group|cohort|arm)\s+([A-Z]\w+)\b", prose))
+    return labels | (_terms(prose) - _LINKING_WORDS), labels
+
+
+def _subject_evidence(claim: str, evidence: dict[str, str]) -> dict[str, str]:
+    """Require a direct reading to share its subject's sentence or row."""
+    values = _numeric_values(claim)
+    if not values or _is_scalar_lookup(claim):
+        return evidence
+    subjects, labels = _subject_terms(claim)
+    # Calculations can draw on several rows, sometimes from distinct groups.
+    # For one explicitly labelled group, only its rows may supply the operands.
+    calculation = len(values) != 1 or re.search(r"\b(?:average|mean|sum|total|difference|differed|gap)\b", claim, re.I)
+    if calculation and len(labels) != 1:
+        return evidence
+    shared = []
+    headers = {}
+    for sid, passage in evidence.items():
+        for header, sentence in _subject_rows(passage):
+            # Example questions can restate a subject or suggest a value
+            # without asserting it. Only count declarative evidence here.
+            if not header and sentence.rstrip(' \t"”’').endswith("?"):
+                continue
+            if header not in headers:
+                headers[header] = subjects & _subject_terms(header)[0]
+            hits = headers[header] | (subjects & _subject_terms(sentence)[0])
+            if labels <= hits:
+                shared.append((sid, sentence, hits))
+    selected = {sid: [] for sid in evidence}
+    if calculation:
+        for sid, sentence, _ in shared:
+            selected[sid].append(sentence)
+        return {sid: "\n".join(sentences) for sid, sentences in selected.items()}
+    required = {term for _, _, hits in shared for term in hits}
+    # A count noun is part of the asserted subject. Reducing every
+    # "42 <noun>" to a bare scalar must not license a different outcome.
+    measurement = NUMBER_RE.search(claim)
+    counted = set()
+    if measurement.group(2) and not _measurement_unit(measurement):
+        counted = subjects & _terms(measurement.group(2))
+        required |= counted
+    # A neighbouring sentence saying "temperature was measured" must not
+    # require a reported latency to repeat "measured". Keep substantive
+    # qualifiers and count nouns mandatory, regardless of the claimed value.
+    if not any(hits == required and NUMBER_RE.search(sentence) for _, sentence, hits in shared):
+        if required - _REPORTING_TERMS - labels:
+            required -= _REPORTING_TERMS - counted
+    for sid, sentence, hits in shared:
+        if required <= hits:
+            selected[sid].append(sentence)
+    return {sid: "\n".join(sentences) for sid, sentences in selected.items()}
+
+
 def _verify_numbers(claim: str, evidence: str, sources: list[SourceChunk] | None = None) -> dict[str, Any]:
     claim_values = _numeric_values(claim)
     if not claim_values:
@@ -258,16 +563,22 @@ def _verify_numbers(claim: str, evidence: str, sources: list[SourceChunk] | None
     structured = _verify_structured_numbers(claim, claim_values, sources or [])
     if structured is not None:
         return structured
-    evidence_values = _numeric_values(evidence)
+    evidence_values = _numeric_values(evidence, evidence=True)
     checks: list[dict[str, Any]] = []
     contradicted = False
     unsupported = False
+    unit_mismatch = False
     for claim_value in claim_values:
-        direct = next((value for value in evidence_values if _compatible_units(claim_value.unit, value.unit) and _close(claim_value.value, value.value)), None)
+        direct = next((
+            value for value in evidence_values
+            if _compatible_units(claim_value.unit, value.unit) and _close(claim_value.value, value.value)
+            and (claim_value.uncertainty is None or
+                 (value.uncertainty is not None and _close(claim_value.uncertainty, value.uncertainty)))
+        ), None)
         if direct:
             checks.append({"claim_value": claim_value.raw, "status": "entailed", "method": "direct", "evidence_value": direct.raw})
             continue
-        derived = _derived_value(claim, claim_value, evidence_values)
+        derived = _derived_value(claim, claim_value, evidence_values) if claim_value.uncertainty is None else None
         if derived is not None:
             matches = _close(claim_value.value, derived[0])
             contradicted = contradicted or not matches
@@ -287,12 +598,17 @@ def _verify_numbers(claim: str, evidence: str, sources: list[SourceChunk] | None
                 "method": "recomputed_or_direct_mismatch",
                 "evidence_values": [value.raw for value in comparable[:8]],
             })
+        elif any(_close(claim_value.value, value.value) for value in evidence_values):
+            unit_mismatch = True
+            checks.append({"claim_value": claim_value.raw, "status": "unit_mismatch", "method": "incompatible_unit"})
         else:
             unsupported = True
             checks.append({"claim_value": claim_value.raw, "status": "unsupported", "method": "no_comparable_evidence"})
-    if _direction_conflict(claim, evidence, evidence_values):
+    if _direction_conflict(claim, evidence, claim_values):
         contradicted = True
         checks.append({"status": "contradicted", "method": "direction_mismatch"})
+    if unit_mismatch:
+        return {"status": "unit_mismatch", "reason": "The cited scalar has an incompatible unit.", "checks": checks}
     if contradicted:
         return {"status": "contradicted", "reason": "A numerical claim does not match cited values or deterministic recomputation.", "checks": checks}
     if unsupported:
@@ -308,6 +624,8 @@ def _verify_structured_numbers(
     structured = [source for source in sources if source.table_id or source.cells or source.table_operation]
     if not structured:
         return None
+    if any(value.uncertainty is not None for value in claim_values):
+        return _structured_failure("unsupported", "A scalar cell cannot establish the stated uncertainty.")
     operations = {source.table_operation for source in structured if source.table_operation}
     if len(operations) != 1:
         return _structured_failure("ambiguous_operation", "Cited table sources do not identify one operation.")
@@ -523,22 +841,36 @@ def _structured_failure(status: str, reason: str, **extra) -> dict[str, Any]:
     return {"status": status, "reason": reason, "checks": [], **extra}
 
 
-def _direction_conflict(claim: str, evidence_text: str, evidence_values: list[NumericValue]) -> bool:
-    """Check increase/decrease language only when evidence states from/to order."""
-
-    if "from" not in evidence_text.lower() or " to " not in evidence_text.lower():
-        return False
-    groups = _unit_groups(evidence_values)
-    pair = next((values[:2] for values in groups.values() if len(values) >= 2), None)
-    if not pair:
-        return False
-    delta = pair[1].value - pair[0].value
+def _direction_conflict(claim: str, evidence_text: str, claim_values: list[NumericValue]) -> bool:
+    """Compare ordered endpoints in the relevant sentence, never across readings."""
     lowered = claim.lower()
-    expects_decrease = bool(re.search(r"\b(?:decreas\w*|reduc\w*|lower\w*|faster)\b", lowered))
-    expects_increase = bool(re.search(r"\b(?:increas\w*|higher\w*|grew|slower)\b", lowered))
+    expects_decrease = bool(_DECREASE.search(lowered))
+    expects_increase = bool(_INCREASE.search(lowered))
     if "improv" in lowered and re.search(r"\b(?:latency|time|error|loss)\b", lowered):
         expects_decrease = True
-    return (expects_decrease and delta > 0) or (expects_increase and delta < 0)
+    if not (expects_increase or expects_decrease):
+        return False
+    subjects = _without_predicates(claim, (_INCREASE, _DECREASE)) - _REPORTING_TERMS
+    for _, sentence in _subject_rows(evidence_text):
+        change = re.search(r"\bfrom\s+(.+?)\s+to\s+(.+)", sentence, re.I)
+        if not change or (subjects and subjects.isdisjoint(_subject_terms(sentence)[0])):
+            continue
+        before, after = (_numeric_values(part, evidence=True) for part in change.groups())
+        if not before or not after:
+            continue
+        left, right = before[-1], after[0]
+        if not left.unit or left.unit != right.unit:
+            continue
+        if len(claim_values) == 2:
+            if not all(any(_compatible_units(value.unit, endpoint.unit) and _close(value.value, endpoint.value)
+                           for endpoint in (left, right)) for value in claim_values):
+                continue
+        elif not any(value.unit in {left.unit, "%"} for value in claim_values):
+            continue
+        delta = right.value - left.value
+        if (expects_decrease and delta > 0) or (expects_increase and delta < 0):
+            return True
+    return False
 
 
 def _derived_value(claim: str, target: NumericValue, evidence: list[NumericValue]) -> tuple[float, str] | None:
@@ -565,22 +897,43 @@ def _derived_value(claim: str, target: NumericValue, evidence: list[NumericValue
     return None
 
 
-def _numeric_values(text: str) -> list[NumericValue]:
+def _numeric_values(text: str, *, evidence: bool = False) -> list[NumericValue]:
     values: list[NumericValue] = []
-    for match in NUMBER_RE.finditer(text or ""):
-        unit = _normalize_unit(match.group(2) or "")
-        values.append(NumericValue(float(match.group(1)), unit, match.group(0).strip()))
+    previous = None
+    matches = _evidence_numbers(text or "") if evidence else NUMBER_RE.finditer(text or "")
+    for match in matches:
+        unit = _normalize_unit(_measurement_unit(match))
+        value = float("".join(numeric_literal(match.group(1)).split()))
+        raw = match.group(0).strip() if unit else match.group(1)
+        # In "7 ± 1 mV" the unit applies to 7 and 1 is not a second reading.
+        if previous and text[previous.end():match.start()].strip() in {"±", "+/-", "+/"}:
+            central = values.pop()
+            if central.unit and unit and central.unit != unit:
+                unit = f"{central.unit} ± {unit}"
+            raw = text[previous.start():match.start() + len(raw)]
+            values.append(NumericValue(central.value, unit or central.unit, raw, abs(value)))
+        else:
+            values.append(NumericValue(value, unit, raw))
+        previous = match
+        if len(values) > 32:
+            break
     return values[:32]
 
 
 def _normalize_unit(unit: str) -> str:
-    raw = unit.strip().replace("μ", "µ")
-    # One-letter scientific units are case-sensitive: M, m, K and k cannot be
-    # folded without turning a correct scalar into false supporting evidence.
-    if len(raw) == 1 and raw.isalpha():
-        return raw
+    raw = unit.strip().replace("μ", "µ").replace("⋅", "·").replace("−", "-")
+    raw = re.sub(r"[ \t]*([/·])[ \t]*", r"\1", raw)
+    raw = re.sub(_SUPERSCRIPT, lambda m: "^" + m.group().translate(_POWER_DIGITS), raw)
+    # Spellings may be folded. SI symbols and prefixes must retain their
+    # exact case, including mV vs MV, µA vs µa, and mHz vs MHz.
     lowered = raw.lower()
-    return UNIT_ALIASES.get(lowered, lowered)
+    if lowered in {"and", "or", "for", "of", "to", "in", "by", "was", "were", "is", "are", "from"}:
+        return ""
+    if lowered in {"joule", "joules"}:
+        return "J"
+    if lowered in {"watt", "watts"}:
+        return "W"
+    return UNIT_ALIASES.get(lowered, raw)
 
 
 def _compatible_units(left: str, right: str) -> bool:
@@ -588,6 +941,10 @@ def _compatible_units(left: str, right: str) -> bool:
 
 
 def _close(expected: float, actual: float) -> bool:
+    if not math.isfinite(expected) or not math.isfinite(actual) or expected < 0 < actual or actual < 0 < expected:
+        return False
+    if expected.is_integer() and actual.is_integer():
+        return expected == actual
     tolerance = max(NUMERIC_ABSOLUTE_TOLERANCE, abs(expected) * NUMERIC_RELATIVE_TOLERANCE)
     return abs(expected - actual) <= tolerance
 
@@ -600,14 +957,60 @@ def _unit_groups(values: list[NumericValue]) -> dict[str, list[NumericValue]]:
     return groups
 
 
-def _negation_conflict(claim: str, evidence_by_source: dict[str, str]) -> bool:
-    claim_terms = _terms(claim)
+_INCREASE = re.compile(r"\b(?:increas\w*|higher|grew|rose|rises?|rising|slower)\b", re.I)
+_DECREASE = re.compile(r"\b(?:decreas\w*|reduc\w*|lower\w*|fell|drop(?:s|ped|ping)?|faster)\b", re.I)
+_OPPOSITES = (
+    (_INCREASE, _DECREASE),
+    (re.compile(r"\b(?:improv\w*|better)\b", re.I), re.compile(r"\b(?:worsen\w*|worse)\b", re.I)),
+    (re.compile(r"\bpositive(?:ly)?\b", re.I), re.compile(r"\bnegative(?:ly)?\b", re.I)),
+)
+
+
+def _polarities(text: str) -> tuple[int, ...]:
+    # Mixed statements have no single direction. In particular a reduction
+    # in error can be an improvement, so compare only within the same pair.
+    return tuple(int(bool(up.search(text))) - int(bool(down.search(text))) for up, down in _OPPOSITES)
+
+
+def _without_predicates(text: str, pair: tuple[re.Pattern, re.Pattern]) -> set[str]:
+    for predicate in pair:
+        text = predicate.sub("", text)
+    return _subject_terms(text)[0]
+
+
+def _polarity_conflict(claim: str, evidence_by_source: dict[str, str]) -> bool:
+    """Compare the closest declarative sentences independently for every citation."""
+    claim_terms, labels = _subject_terms(claim)
     claim_negated = bool(NEGATION_RE.search(claim))
+    direction = _polarities(claim)
     for evidence in evidence_by_source.values():
-        evidence_terms = _terms(evidence)
-        union = claim_terms | evidence_terms
-        similarity = len(claim_terms & evidence_terms) / len(union) if union else 0.0
-        if similarity >= CONTRADICTION_TERM_SIMILARITY and claim_negated != bool(NEGATION_RE.search(evidence)):
+        if not claim_negated and not any(direction) and not NEGATION_RE.search(evidence):
+            continue
+        closest = (0.0, False)
+        for header, sentence in _subject_rows(evidence):
+            if not header and sentence.rstrip(' \t"”’').endswith("?"):
+                continue
+            terms, _ = _subject_terms(f"{header} {sentence}")
+            if not labels <= terms:
+                continue
+            negated = any(
+                match.group().casefold() != "without" or claim_terms.intersection(_terms(sentence[match.end():]))
+                for match in NEGATION_RE.finditer(sentence)
+            )
+            left, right = claim_terms, terms
+            opposite = False
+            for pair, a, b in zip(_OPPOSITES, direction, _polarities(sentence)):
+                if a * b < 0:
+                    opposite = True
+                    # Compare the shared subject and outcome independently
+                    # of the two deliberately different predicates.
+                    left = _without_predicates(claim, pair)
+                    right = _without_predicates(f"{header} {sentence}", pair)
+                    break
+            union = left | right
+            similarity = len(left & right) / len(union) if union else 0.0
+            closest = max(closest, (similarity, opposite or claim_negated != negated))
+        if closest[0] >= CONTRADICTION_TERM_SIMILARITY and closest[1]:
             return True
     return False
 
@@ -615,13 +1018,41 @@ def _negation_conflict(claim: str, evidence_by_source: dict[str, str]) -> bool:
 def _claim_statements(answer_text: str) -> list[str]:
     answer_text = strip_hidden_reasoning(answer_text)
     tag = r"\[\[\s*src\s*:\s*[A-Za-z0-9_-]+\s*\]\]"
+    # Resolve emphasis before sentence boundaries, without eating e.g. x**2.
+    # Ordered list ordinals are not measurements. A bare "7. [[src:S1]]" is.
+    answer_text = re.sub(r"(?<!\w)(?:\*\*|__)|(?:\*\*|__)(?!\w)", "", answer_text)
+    answer_text = re.sub(r"(?m)^[ \t]*\d{1,3}[.)][ \t]+(?=[\w*])", "", answer_text)
+    answer_text = re.sub(
+        rf"({tag})[ \t]*(?:,|\band\b)[ \t]*(?={tag})", r"\1", answer_text, flags=re.I,
+    )
     normalized = re.sub(
-        rf"([.!?])\s+((?:{tag}\s*)+)",
+        rf"([.!?])[ \t]*(?:\n[ \t]*)?((?:{tag}[ \t]*)+)",
         lambda match: f"{match.group(1)} {match.group(2).strip()}\n",
         answer_text or "",
         flags=re.IGNORECASE,
     )
-    return [statement for statement in CLAIM_SPLIT_PATTERN.split(normalized) if statement.strip()]
+    # Split at a local citation before the next assertion. Splitting every
+    # "and" would break names and detach numbers from their units.
+    normalized = re.sub(
+        rf"({tag})\s*[,;]?\s+(?:and|but|whereas|while|yet)\s+(?=\w)",
+        r"\1\n",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    statements = []
+    for statement in CLAIM_SPLIT_PATTERN.split(normalized):
+        if not statement.strip():
+            continue
+        # Explicitly separated propositions can share a trailing reference.
+        # Do not borrow one when another local tag already identifies a span.
+        parts = re.split(r"\s*;\s+(?=\w)", statement)
+        trailing = re.search(rf"((?:{tag}\s*)+)[.!?]?$", statement, flags=re.IGNORECASE)
+        if trailing and len(parts) > 1 and not any(SOURCE_TAG_PATTERN.search(p) for p in parts[:-1]):
+            statements.extend(f"{part} {trailing.group(1)}" for part in parts[:-1])
+            statements.append(parts[-1])
+        else:
+            statements.extend(parts)
+    return statements
 
 
 def _cited_source_ids(text: str) -> list[str]:
@@ -630,7 +1061,7 @@ def _cited_source_ids(text: str) -> list[str]:
 
 def _terms(text: str) -> set[str]:
     return {
-        _term_root(term) for term in re.findall(r"[\w.-]+", text.lower(), flags=re.UNICODE)
+        _term_root(term) for term in re.findall(r"[\w]+(?:[.-][\w]+)*", text.lower(), flags=re.UNICODE)
         if len(term) >= 3 and term not in CLAIM_STOPWORDS
     }
 
@@ -645,7 +1076,7 @@ def _term_coverage(claim_terms: set[str], evidence_terms: set[str]) -> float:
     return len(claim_terms & evidence_terms) / len(claim_terms) if claim_terms else 0.0
 
 
-def _legacy_status(entailment: str) -> str:
+def claim_support_label(entailment: str) -> str:
     return {
         "entailed": "supported",
         "partially_entailed": "weak",

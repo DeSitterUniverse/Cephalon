@@ -9,16 +9,15 @@ from cephalon_core import storage
 from cephalon_core.config import Settings
 from cephalon_core.services.evidence_ledger import build_evidence_ledger
 from cephalon_core.services.generation import _deterministic_unit_answer
-from cephalon_core.services import evaluation, support
+from cephalon_core.services import evaluation, evidence_ledger, support, table_planning, table_retrieval
 from cephalon_core.services.table_ingestion import persistence_rows
-from cephalon_core.services.table_models import build_table
+from cephalon_core.services.table_models import build_table, type_value
 from cephalon_core.services.table_planning import (
     TableFilter,
     TablePlan,
     UnsafeTablePlan,
     plan_table_query,
 )
-from cephalon_core.services import table_retrieval
 from cephalon_core.services.table_retrieval import (
     TableExecutionError,
     _sources_for_execution,
@@ -44,7 +43,7 @@ def table_state(
     settings = Settings()
     storage.run_migrations(conn, settings)
     conn.execute(
-        "INSERT INTO documents (id, path, display_name, content_hash, status, type) VALUES (?, ?, ?, 'hash', 'ready', 'file')",
+        "INSERT INTO documents (id, path, display_name, content_hash, status, type, chunk_count) VALUES (?, ?, ?, 'hash', 'ready', 'file', 1)",
         (doc_id, name, name),
     )
     rows = rows or [
@@ -58,7 +57,7 @@ def table_state(
     _insert_rows(conn, persisted)
     if second_document:
         conn.execute(
-            "INSERT INTO documents (id, path, display_name, content_hash, status, type) VALUES ('doc-2', 'other.csv', 'other.csv', 'hash2', 'ready', 'file')"
+            "INSERT INTO documents (id, path, display_name, content_hash, status, type, chunk_count) VALUES ('doc-2', 'other.csv', 'other.csv', 'hash2', 'ready', 'file', 1)"
         )
         other = persistence_rows("doc-2", [build_table(rows, source_type="csv", table_index=0)])
         _insert_rows(conn, other)
@@ -90,6 +89,26 @@ def test_rule_router_resolves_named_document_unit_and_falls_back_on_cross_docume
     fallback = plan_table_query(ambiguous.sqlite, "What is the highest mass value?")
     assert fallback.status == "fallback"
     assert fallback.reason == "cross_document_ambiguity"
+
+
+def test_unit_scan_and_table_plan_share_the_positive_title_and_decline_another_edition():
+    state, table = table_state(name="Delta_River_Survey.csv", second_document=True)
+    state.sqlite.execute(
+        "UPDATE documents SET display_name='Delta River Survey Pilot.csv' WHERE id='doc-2'",
+    )
+    prompt = 'What value is expressed in kg in "Delta River Survey", not in "Delta River Survey Pilot"?'
+    assert plan_table_query(state.sqlite, prompt).plan.table_ids == (table,)
+    assert table_planning.resolve_named_document(state.sqlite, prompt)["id"] == "doc-1"
+    state.sqlite.execute("UPDATE documents SET status='failed' WHERE id='doc-1'")
+    assert plan_table_query(state.sqlite, prompt).status == "fallback"
+    assert table_planning.resolve_named_document(state.sqlite, prompt) is None
+
+
+def test_two_positive_titles_cannot_route_to_one_files_values():
+    state, _ = table_state(second_document=True)
+    prompt = 'Compare the values expressed in kg in "Study results" and "Other".'
+    assert plan_table_query(state.sqlite, prompt).status == "fallback"
+    assert table_planning.resolve_named_document(state.sqlite, prompt) is None
 
 
 def test_direct_lookup_is_bounded_repeatable_and_source_compatible():
@@ -319,10 +338,46 @@ def test_requested_unit_candidates_preserve_central_values_and_case():
         "197.5 ± 3.8 km", "14.0 +/- 3.2 km"
     ]
     assert requested_unit_values("What is expressed in M?", "33M parameters and 40m distance") == ["33M"]
+    assert requested_unit_values("What is expressed in mV?", "14 MV and 8 mV") == ["8 mV"]
     assert requested_unit_values("What is expressed in percent?", "The result was 40 percent (12.5%).") == [
         "40 percent", "12.5%"
     ]
     assert requested_unit_values("What is expressed in M?", "The limit was 0. 02 M.") == ["0.02 M"]
+
+
+@pytest.mark.parametrize("boundary", ["\f", "\v", "\u2028", "\u2029", "\n", "\r\n"])
+def test_section_numbers_do_not_become_the_integral_part_of_a_reading(boundary):
+    assert requested_unit_values("What is expressed in kg?", f"Section 1.{boundary}25 kg") == ["25 kg"]
+
+
+@pytest.mark.parametrize(("wrong", "unit"), [("mV", "MV"), ("MW", "mW"), ("GB", "Gb"), ("m/s", "m"), ("cm2", "cm")])
+def test_plan_execute_and_raw_lookup_require_the_same_complete_unit(wrong, unit):
+    raw = f"7 {wrong}"
+    cell = {"unit": wrong, "normalized_value": "7", "raw_value": raw}
+    assert not table_planning._cell_has_unit(raw, wrong, unit)
+    assert not table_retrieval._unit_values(cell, unit)
+    assert requested_unit_values(f"Value expressed in {unit}?", raw) == []
+    assert not evidence_ledger._contains_unit(unit, raw)
+    assert table_planning._cell_has_unit(raw, wrong, wrong)
+    assert table_retrieval._unit_values(cell, wrong) == [("7", None)]
+
+
+@pytest.mark.parametrize("unit", ["m/s", "cm2", "mm^2", "°C", "%"])
+def test_requested_compound_unit_is_preserved_in_planning_and_verification(unit):
+    prompt = f"Value expressed in {unit}?"
+    raw = f"−1.2e−3 {unit}"
+    assert table_planning._target_unit(prompt) == unit
+    assert evidence_ledger.UNIT_REQUEST.findall(prompt) == [unit]
+    assert evidence_ledger._contains_unit(unit, raw)
+    assert requested_unit_values(prompt, raw) == [raw]
+    assert type_value(raw).normalized_value == "-0.0012"
+
+
+def test_unit_lookup_preserves_quotes_and_recognizes_both_micro_signs():
+    raw = "Noise was 1.4 ± 0.1 µV, with a 2 MV reference."
+    assert table_planning._cell_has_unit(raw, None, "μV")
+    assert table_retrieval._unit_values({"raw_value": raw}, "μV") == [("1.4", "1.4 ± 0.1 µV")]
+    assert requested_unit_values("Value expressed in μV?", raw) == ["1.4 ± 0.1 µV"]
 
 
 def test_named_document_unit_fallback_is_bounded_repeatable_and_provenance_preserving():
@@ -348,6 +403,28 @@ def test_named_document_unit_fallback_is_bounded_repeatable_and_provenance_prese
     assert first_sources[0].page_number == 3
     assert first_sources[0].provenance["element_ids"] == ["box-1"]
     assert first_sources[0].provenance["requested_unit_candidates"] == ["4.2 kg"]
+    assert first_sources[0].evidence_text == "A result of 4.2 kg was reported."
+
+
+def test_long_measurement_scan_cites_original_passages_including_the_late_negative_decimal():
+    from cephalon_core.services import evidence_spans
+
+    state, _ = table_state(name="Laboratory.pdf")
+    text = "Initial load was 12 kg. " + "Waiting for the scale. " * 120 + "Correction was − 0 . 25 kg."
+    state.sqlite.execute(
+        "INSERT INTO chunks(id, doc_id, text, page_number) VALUES ('long', 'doc-1', ?, 6)", (text,),
+    )
+    sources, trace = document_unit_sources(state, 'Which value is expressed in kg in "Laboratory"?')
+    assert trace["candidate_count"] == 2
+    assert len(sources) == 2
+    assert sources[1].provenance["requested_unit_candidates"] == ["− 0.25 kg"]
+    assert "− 0 . 25 kg" in sources[1].evidence_text
+    evidence_spans.bind_visible_evidence(state.sqlite, sources)
+    for source in sources:
+        assert len(source.evidence_text) <= table_retrieval.MAX_DOCUMENT_SOURCE_CHARACTERS
+        span, = source.provenance["evidence_spans"]
+        assert span["resolution"] == "exact" and span["page_number"] == 6
+        assert text[span["start"]:span["end"]] == source.evidence_text
 
 
 def test_deterministic_unit_answer_lists_every_unique_candidate_with_valid_citations():
@@ -535,9 +612,12 @@ def test_all_cell_bearing_operations_reach_exact_gold_citation_scores(payload, e
     source = _sources_for_execution(state.sqlite, execute_plan(state.sqlite, plan), plan)[0]
 
     metrics = evaluation.answer_metrics(
-        item={"gold_evidence": [{"source_kind": "cell", "cell_refs": sorted(expected_refs)}]},
+        item={"gold_evidence": [{
+            "source_kind": "cell", "doc_id": source.doc_id, "document_version": "hash",
+            "table_id": table_id, "cell_refs": sorted(expected_refs),
+        }]},
         answer="Deterministic result. [[src:S1]]",
-        sources=[source.model_dump(mode="json")],
+        sources=[{**source.model_dump(mode="json"), "document_version": "hash"}],
     )
 
     assert set(source.cell_refs) == expected_refs

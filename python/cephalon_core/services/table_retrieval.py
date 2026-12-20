@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -13,6 +14,8 @@ from typing import Any
 
 from .. import storage
 from ..schemas import SourceChunk
+from . import document_scope
+from .table_models import EXPLICIT_UNIT_REQUEST, SPACED_DECIMAL, canonical_unit, measurement_pattern, numeric_literal
 from .table_planning import (
     PlanDecision,
     TableFilter,
@@ -39,33 +42,53 @@ class TableExecutionError(ValueError):
     """A safe plan could not produce an unambiguous bounded result."""
 
 
+def _unit_matches(prompt: str, text: str) -> Iterator[tuple[int, int, str]]:
+    """Retain offsets into the original PDF even for spaced decimal points."""
+    unit_match = EXPLICIT_UNIT_REQUEST.search(prompt)
+    if not unit_match:
+        return
+    pattern = measurement_pattern(unit_match.group(1), spaced_decimal=True)
+    seen = set()
+    for match in pattern.finditer(text):
+        raw = re.sub(rf"(?<=\d){SPACED_DECIMAL}(?=\d)", ".", match.group())
+        value = " ".join(raw.split())
+        if value not in seen:
+            yield match.start(), match.end(), value
+            seen.add(value)
+            if len(seen) >= MAX_REQUESTED_UNIT_CANDIDATES:
+                break
+
+
 def requested_unit_values(prompt: str, text: str) -> list[str]:
     """Extract bounded explicit number-unit spans without choosing among them."""
-    unit_match = re.search(r"\bexpressed\s+in\s+([A-Za-zµμ%]+|percent)\b", prompt)
-    if not unit_match:
-        return []
-    requested = unit_match.group(1)
-    requested = "%" if requested.casefold() == "percent" else requested
-    number = r"[−+\-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?"
-    uncertainty = rf"(?:\s*(?:±|\+/-)\s*{number})?"
-    if requested == "%":
-        suffix = r"(?:%|percent(?:age)?)"
-        flags = re.IGNORECASE
-    else:
-        suffix = rf"{re.escape(requested)}(?![A-Za-zµμ])"
-        flags = 0 if len(requested) == 1 else re.IGNORECASE
-    # PDF text layers often insert spaces around a decimal point (``0. 02``).
-    # Removing only digit-adjacent spacing is deterministic and does not join
-    # unrelated tokens or alter source storage.
-    scan_text = re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", text)
+    return [value for _, _, value in _unit_matches(prompt, text)]
+
+
+def unit_passages(
+    prompt: str, text: str, seen: set[str], *, max_end: int | None = None,
+) -> Iterator[tuple[int, str, list[str]]]:
+    """Cover unique readings with bounded continuous passages of published text."""
+    limit = MAX_DOCUMENT_SOURCE_CHARACTERS
+    stop = len(text) if max_end is None else min(len(text), max_end)
+    left = right = 0
     values = []
-    for match in re.finditer(rf"{number}{uncertainty}\s*{suffix}", scan_text, flags):
-        value = " ".join(match.group(0).split())
-        if value not in values:
-            values.append(value)
-        if len(values) >= MAX_REQUESTED_UNIT_CANDIDATES:
+    for start, end, value in _unit_matches(prompt, text):
+        # A caller can include a lookahead character to verify the last unit.
+        if end > stop:
             break
-    return values
+        if value in seen or end - start > limit:
+            continue
+        if end > right:
+            if values:
+                yield left, text[left:right], values
+            # Leave context on either side. Never crop a matched sign,
+            # decimal or uncertainty to make the passage fit.
+            left = max(0, end - limit, min(start - limit // 3, stop - limit))
+            right = min(stop, left + limit)
+            values = []
+        values.append(value)
+    if values:
+        yield left, text[left:right], values
 
 
 def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], dict[str, Any]]:
@@ -85,7 +108,7 @@ def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], di
     }
     if not getattr(app_state.settings, "table_execution", True):
         return [], _document_scan_trace("disabled", "feature_disabled", started, bounds)
-    if not re.search(r"\bexpressed\s+in\s+([A-Za-zµμ%]+|percent)\b", prompt):
+    if not EXPLICIT_UNIT_REQUEST.search(prompt):
         return [], _document_scan_trace("skipped", "no_requested_unit", started, bounds)
     document = resolve_named_document(app_state.sqlite, prompt)
     if document is None:
@@ -119,56 +142,13 @@ def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], di
                 "fallback", "document_scan_timeout", started, bounds,
                 document_id=document["id"], scanned_chunks=len(rows),
             )
-        values = [
-            value for value in requested_unit_values(prompt, row["text"])
-            if value not in seen_values
-        ]
-        if not values:
-            continue
-        remaining = MAX_REQUESTED_UNIT_CANDIDATES - candidate_count
-        values = values[:remaining]
-        if not values:
-            break
-        seen_values.update(values)
-        candidate_count += len(values)
-        provenance = _json_object(row["provenance_json"])
-        provenance = {
-            **provenance,
-            "document_unit_scan": True,
-            "requested_unit_candidates": values,
-            "document_path": document["path"],
-        }
-        evidence = (
-            "Deterministic requested-unit matches in this named-document text "
-            f"(all remain candidates): {'; '.join(values)}.\n"
-            f"{row['text'][:MAX_DOCUMENT_SOURCE_CHARACTERS]}"
-        )
-        bounding_box = _json_list(row["bounding_box"])
-        heading_path = _json_list(row["heading_path"])
-        rank = len(sources) + 1
-        sources.append(SourceChunk(
-            rank=rank,
-            source_id=f"S{rank}",
-            doc_id=document["id"],
-            doc_name=document["display_name"] or str(document["path"]).rsplit("\\", 1)[-1],
-            chunk_id=row["id"],
-            parent_id=row["parent_id"],
-            source_kind="text",
-            score=1.0,
-            final_score=1.0,
-            snippet=row["text"][:500],
-            evidence_text=evidence,
-            block_type=row["block_type"],
-            section_heading=row["section_heading"],
-            heading_path=heading_path,
-            page_number=row["page_number"],
-            page_end=row["page_end"],
-            block_index=row["block_index"],
-            bounding_box=tuple(bounding_box) if len(bounding_box) == 4 else None,
-            element_ids=provenance.get("element_ids", []),
-            provenance=provenance,
-            context_selection={"decision": "bounded named-document unit fallback", "objective": 1.0},
-        ))
+        for _, evidence, values in unit_passages(prompt, row["text"], seen_values):
+            values = values[:MAX_REQUESTED_UNIT_CANDIDATES - candidate_count]
+            seen_values.update(values)
+            candidate_count += len(values)
+            sources.append(_unit_source(document, row, evidence, values, len(sources) + 1))
+            if candidate_count >= MAX_REQUESTED_UNIT_CANDIDATES or len(sources) >= MAX_DOCUMENT_VALUE_SOURCES:
+                break
         if candidate_count >= MAX_REQUESTED_UNIT_CANDIDATES or len(sources) >= MAX_DOCUMENT_VALUE_SOURCES:
             break
 
@@ -183,6 +163,43 @@ def document_unit_sources(app_state, prompt: str) -> tuple[list[SourceChunk], di
         scanned_chunks=len(rows),
         source_count=len(sources),
         candidate_count=candidate_count,
+    )
+
+
+def _unit_source(document, row, evidence: str, values: list[str], rank: int) -> SourceChunk:
+    provenance = _json_object(row["provenance_json"])
+    provenance = {
+        **provenance,
+        "document_unit_scan": True,
+        "requested_unit_candidates": values,
+        "document_path": document["path"],
+        "index_generation": document["active_generation"],
+    }
+    bounding_box = _json_list(row["bounding_box"])
+    heading_path = _json_list(row["heading_path"])
+    return SourceChunk(
+        rank=rank,
+        source_id=f"S{rank}",
+        doc_id=document["id"],
+        document_version=document["content_hash"],
+        doc_name=document["display_name"] or str(document["path"]).rsplit("\\", 1)[-1],
+        chunk_id=row["id"],
+        parent_id=row["parent_id"],
+        source_kind="text",
+        score=1.0,
+        final_score=1.0,
+        snippet=evidence[:500],
+        evidence_text=evidence,
+        block_type=row["block_type"],
+        section_heading=row["section_heading"],
+        heading_path=heading_path,
+        page_number=row["page_number"],
+        page_end=row["page_end"],
+        block_index=row["block_index"],
+        bounding_box=tuple(bounding_box) if len(bounding_box) == 4 else None,
+        element_ids=provenance.get("element_ids", []),
+        provenance=provenance,
+        context_selection={"decision": "bounded named-document unit fallback", "objective": 1.0},
     )
 
 
@@ -214,16 +231,17 @@ def execute_exact_year_route(
     if not intents:
         return [], [], _exact_year_trace("skipped", "not_a_supported_scientific_record", started, bounds, years=years)
 
+    current, params = document_scope.current_filter()
     tables = storage.fetchall(
         app_state.sqlite,
-        """
-        SELECT tables.*, documents.id AS doc_id, documents.display_name, documents.path
+        f"""
+        SELECT tables.*, documents.display_name, documents.path, documents.content_hash, documents.active_generation
         FROM tables JOIN documents ON documents.id = tables.doc_id
-        WHERE documents.status = 'ready' AND tables.source_type = 'csv'
+        WHERE {current} AND tables.source_type = 'csv'
         ORDER BY documents.path, tables.table_index, tables.id
         LIMIT ?
         """,
-        (bounds["max_tables"] + 1,),
+        (*params, bounds["max_tables"] + 1),
     )
     if len(tables) > bounds["max_tables"]:
         return [], [], _exact_year_trace("fallback", "table_limit", started, bounds, years=years)
@@ -499,6 +517,7 @@ def _exact_year_source(conn, table, columns, result, years: list[int], intent: s
         rank=rank,
         source_id=f"S{rank}",
         doc_id=table["doc_id"],
+        document_version=table["content_hash"],
         doc_name=table["display_name"] or str(table["path"]).rsplit("\\", 1)[-1],
         chunk_id=f"exact-year-{digest}",
         source_kind="cell",
@@ -522,6 +541,7 @@ def _exact_year_source(conn, table, columns, result, years: list[int], intent: s
         ],
         provenance={
             "table_id": table["id"],
+            "index_generation": table["active_generation"],
             "cell_refs": refs,
             "operation": "exact_year_lookup",
             "years": years,
@@ -620,6 +640,8 @@ def execute_table_route(app_state, prompt: str) -> tuple[list[str], list[SourceC
         return [], [], _route_trace("fallback", "no_results", started, decision=decision)
 
     sources = _sources_for_execution(app_state.sqlite, execution, decision.plan)
+    if not sources:
+        return [], [], _route_trace("fallback", "table_changed", started, decision=decision)
     contexts = [
         f"[Source: {source.source_id} | {source.doc_name} | Structured table evidence]\n{source.evidence_text}"
         for source in sources
@@ -672,6 +694,8 @@ def execute_plan(conn, plan: TablePlan) -> TableExecution:
         "route": "typed_table",
         "validated_plan": plan.trace_payload(),
         "selected_table_ids": list(plan.table_ids),
+        "document_versions": {table_id: table["content_hash"] for table_id, table in tables.items()},
+        "index_generations": {table_id: table["active_generation"] for table_id, table in tables.items()},
         "selected_columns": sorted({
             item for item in (*plan.select_columns, plan.value_column, plan.group_column) if item is not None
         }),
@@ -692,13 +716,14 @@ def execute_plan(conn, plan: TablePlan) -> TableExecution:
 
 def _load_tables(conn, table_ids: tuple[str, ...], deadline: float) -> dict[str, dict[str, Any]]:
     placeholders = ",".join("?" for _ in table_ids)
+    current, params = document_scope.current_filter()
     rows = conn.execute(
         f"""
-        SELECT tables.*, documents.display_name, documents.path
+        SELECT tables.*, documents.display_name, documents.path, documents.content_hash, documents.active_generation
         FROM tables JOIN documents ON documents.id = tables.doc_id
-        WHERE tables.id IN ({placeholders}) ORDER BY tables.id
+        WHERE tables.id IN ({placeholders}) AND {current} ORDER BY tables.id
         """,
-        table_ids,
+        (*table_ids, *params),
     ).fetchall()
     result = {}
     for row in rows:
@@ -1012,19 +1037,15 @@ def _unit_values(cell: dict[str, Any], target: str | None) -> list[tuple[str, st
     if not target:
         return []
     stored = cell.get("unit")
-    if stored == target or (len(target) > 1 and stored and stored.casefold() == target.casefold()):
+    if canonical_unit(stored or "") == canonical_unit(target):
         normalized = cell.get("normalized_value")
         if normalized is not None:
             return [(normalized, None)]
     raw = cell.get("raw_value") or ""
-    number = r"[-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
-    flags = 0 if len(target) == 1 else re.IGNORECASE
-    uncertainty = rf"(?:\s*(?:±|\+/-)\s*{number})?"
-    suffix = "%" if target == "%" else rf"{re.escape(target)}(?![A-Za-zµμ])"
     values = []
-    for match in re.finditer(rf"({number}){uncertainty}\s*{suffix}", raw, flags):
+    for match in measurement_pattern(target).finditer(raw):
         try:
-            normalized = _decimal_text(Decimal(match.group(1).replace(",", "")))
+            normalized = _decimal_text(Decimal(numeric_literal(match.group(1))))
         except InvalidOperation:
             continue
         values.append((normalized, match.group(0)))
@@ -1058,13 +1079,20 @@ def _sources_for_execution(conn, execution: TableExecution, plan: TablePlan) -> 
         rows = grouped.get(table_id)
         if not rows:
             continue
-        table = conn.execute(
-            """
-            SELECT tables.*, documents.display_name, documents.path
-            FROM tables JOIN documents ON documents.id = tables.doc_id WHERE tables.id = ?
+        current, params = document_scope.current_filter()
+        table = storage.fetchone(
+            conn,
+            f"""
+            SELECT tables.*, documents.display_name, documents.path, documents.content_hash, documents.active_generation
+            FROM tables JOIN documents ON documents.id = tables.doc_id
+            WHERE tables.id = ? AND {current}
             """,
-            (table_id,),
-        ).fetchone()
+            (table_id, *params),
+        )
+        if (table is None
+                or execution.trace["document_versions"][table_id] != table["content_hash"]
+                or execution.trace["index_generations"][table_id] != table["active_generation"]):
+            return []
         refs = sorted({ref for row in rows for ref in row.get("cell_refs", [])})
         verification_refs = sorted({
             ref for row in rows for ref in row.get("verification_cell_refs", [])
@@ -1092,6 +1120,7 @@ def _sources_for_execution(conn, execution: TableExecution, plan: TablePlan) -> 
             rank=rank,
             source_id=f"S{rank}",
             doc_id=table["doc_id"],
+            document_version=table["content_hash"],
             doc_name=table["display_name"] or str(table["path"]).rsplit("\\", 1)[-1],
             chunk_id=f"table-result-{digest}",
             source_kind="cell" if refs else "table",
@@ -1115,6 +1144,7 @@ def _sources_for_execution(conn, execution: TableExecution, plan: TablePlan) -> 
             table_result=result_payload,
             provenance={
                 "table_id": table_id,
+                "index_generation": table["active_generation"],
                 "cell_refs": refs,
                 "operation": plan.operation,
                 "validated_plan": plan.trace_payload(),

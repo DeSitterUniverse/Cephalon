@@ -2,6 +2,8 @@
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
 
+mod math;
+
 #[derive(Debug, Clone)]
 pub(crate) enum InlineFragment {
     Text(String),
@@ -81,12 +83,12 @@ pub(crate) fn parse_markdown(raw: &str) -> Vec<MarkdownNode> {
             Event::InlineMath(value) => push_node(
                 &mut stack,
                 &mut roots,
-                MarkdownNode::InlineMath(value.into_string()),
+                MarkdownNode::InlineMath(math::display(&value)),
             ),
             Event::DisplayMath(value) => push_node(
                 &mut stack,
                 &mut roots,
-                MarkdownNode::DisplayMath(value.into_string()),
+                MarkdownNode::DisplayMath(math::display(&value)),
             ),
             Event::FootnoteReference(value) => push_node(
                 &mut stack,

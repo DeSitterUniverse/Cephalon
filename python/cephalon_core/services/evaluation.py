@@ -13,10 +13,16 @@ import math
 import re
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, Iterable
 
 from .. import storage
+from ..schemas import SourceChunk
+from .claim_verification import SOURCE_TAG_PATTERN, strip_hidden_reasoning, verify_answer_claims
+from .support import SOURCE_LIKE_PATTERN
+from .table_models import READING_PATTERN, measurement_pattern, numeric_literal
+
+METRICS_VERSION = 2
 
 CITATION_PATTERN = re.compile(r"\[\[src:([A-Za-z0-9_-]+)\]\]", re.IGNORECASE)
 NUMBER_PATTERN = re.compile(
@@ -96,13 +102,13 @@ def retrieval_metrics(
     }
 
 
-def answer_metrics(
+def legacy_answer_metrics(
     *,
     item: dict[str, Any],
     answer: str,
     sources: list[dict[str, Any]],
 ) -> dict[str, float]:
-    """Compute deterministic answer, requirement, citation, and numeric scores."""
+    """Reproduce the v1 grader exclusively for historical comparisons."""
 
     clean_answer = str(answer or "").strip()
     answer_lower = clean_answer.casefold()
@@ -177,6 +183,297 @@ def answer_metrics(
     return metrics
 
 
+def _version(source: dict[str, Any]) -> str:
+    provenance = source.get("provenance") or {}
+    return str(source.get("document_version") or provenance.get("document_version")
+               or source.get("content_hash") or provenance.get("content_hash") or "")
+
+
+def _cell_keys(source: dict[str, Any]) -> set[tuple[str, str, str, str]]:
+    """Addresses repeat across files, versions and even two tables on one page."""
+    return {
+        (str(source.get("doc_id") or ""), _version(source), str(source.get("table_id") or ""), str(ref))
+        for ref in source.get("cell_refs") or [] if ref
+    }
+
+
+def _matches_identity(source: dict[str, Any], target: dict[str, Any]) -> bool:
+    for key in ("doc_id", "table_id"):
+        if target.get(key) is not None and source.get(key) != target[key]:
+            return False
+    if _version(target) and _version(source) != _version(target):
+        return False
+    if target.get("asset_id") and not any(
+        asset.get("asset_id") == target["asset_id"] for asset in source.get("assets") or []
+    ):
+        return False
+    if target.get("cell_refs") and not _cell_keys(target).intersection(_cell_keys(source)):
+        return False
+    return True
+
+
+def _matches_target(source: dict[str, Any], target: dict[str, Any]) -> bool:
+    if not _matches_identity(source, target):
+        return False
+    text = _source_text(source)
+    spans = (source.get("provenance") or {}).get("evidence_spans") or []
+    if target.get("chunk_id") or target.get("page_number") is not None:
+        # A sibling's words cannot qualify the retrieval anchor, or vice versa.
+        locations = spans or [source]
+        matches = [
+            span for span in locations if all(
+                target.get(key) is None or span.get(key) == target[key] for key in ("chunk_id", "page_number")
+            )
+        ]
+        if not matches:
+            return False
+        text = "\n".join(
+            text[span.get("evidence_start", 0):span.get("evidence_end")] for span in matches
+        )
+    return all(str(term).casefold() in text.casefold() for term in target.get("text_contains") or [])
+
+
+_LIGATURES = str.maketrans({"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "ﬅ": "st", "ﬆ": "st"})
+_DISCRETIONARY_HYPHEN = re.compile(r"(?<=[^\W\d_])\u00ad\s*(?=[^\W\d_])")
+_NEGATION = re.compile(r"(?:\b(?:not|no|never|without)|n['’]t)$", re.IGNORECASE)
+
+
+def _layout_text(text: str) -> str:
+    """Normalize only presentation. NFKC and case folding can change SI units and exponents."""
+    text = _DISCRETIONARY_HYPHEN.sub("", text.translate(_LIGATURES))
+    return " ".join(text.split())
+
+
+def _contains_literal(text: str, term: str) -> bool:
+    if not term:
+        return False
+    starts_number = re.match(r"[+−\-]?(?:\d|\.\d)", term)
+    has_number = any(ch.isdigit() for ch in term)
+    # Bound the outside edges as well as preserving the exact interior.
+    # A substring of "−7 ms", "1.7 m", or "7 m/s" is not a literal "7 m".
+    for match in re.finditer(re.escape(term), text):
+        start, end = match.span()
+        before = text[max(0, start - 16):start]
+        after = text[end:end + 4]
+        if (term[0].isalnum() or starts_number) and re.search(r"[\w\-−]$", before):
+            continue
+        if term[-1].isalnum() and re.match(r"[\w⁻⁺]", after):
+            continue
+        if _NEGATION.search(before.rstrip()):
+            continue
+        if starts_number and re.search(r"(?:[+−±\-] ?|\d,|\.)$", before):
+            continue
+        if term[-1].isdigit() and re.match(r"[.,]\d", after):
+            continue
+        if has_number and re.match(r" ?[/^·⋅⁻⁺]", after):
+            continue
+        return True
+    return False
+
+
+def _matches_literal(source: dict[str, Any], target: dict[str, Any]) -> bool:
+    """Find all requested terms together in one cited, correctly located span."""
+    if not target.get("text_contains"):
+        return _matches_target(source, target)
+    if not _matches_identity(source, target):
+        return False
+    terms = [_layout_text(str(term)) for term in target["text_contains"]]
+    text = _source_text(source)
+    spans = (source.get("provenance") or {}).get("evidence_spans") or []
+    for span in spans or [source]:
+        if any(target.get(key) is not None and span.get(key) != target[key] for key in ("chunk_id", "page_number")):
+            continue
+        if spans:
+            if span.get("resolution") not in (None, "exact", "typed"):
+                continue
+            if span.get("doc_id") is not None and span["doc_id"] != source.get("doc_id"):
+                continue
+            if _version(span) and _version(span) != _version(source):
+                continue
+            start, end = span.get("evidence_start"), span.get("evidence_end")
+            if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
+                continue
+            # Slice before normalization so a ligature expansion never shifts a location.
+            excerpt = text[start:end]
+        else:
+            excerpt = text
+        normalized = _layout_text(excerpt)
+        if all(_contains_literal(normalized, term) for term in terms):
+            return True
+    return False
+
+
+def _literal_diagnostics(cited, targets, tag_count) -> dict[str, float]:
+    """Parallel diagnostic on cases with text labels. Never used for the v2 pass.
+
+    Precision and recall retain v2 denominators, including non-text targets
+    in mixed cases. Recovery counts only text targets that failed v2 and
+    now align, divided by all labelled text targets. There is no partial
+    credit for matching a subset of a single target's terms.
+    """
+    text_count = sum(bool(t.get("text_contains")) for t in targets)
+    if not text_count:
+        return {}
+    aligned_sources = set()
+    aligned_targets = recovered = 0
+    for target in targets:
+        matched = {idx for idx, source in enumerate(cited) if _matches_literal(source, target)}
+        if not matched:
+            continue
+        aligned_sources.update(matched)
+        aligned_targets += 1
+        if target.get("text_contains") and not any(_matches_target(s, target) for s in cited):
+            recovered += 1
+    return {
+        "citation_literal_precision": _ratio(len(aligned_sources), tag_count),
+        "citation_literal_recall": _ratio(aligned_targets, len(targets)),
+        "citation_layout_recovery": _ratio(recovered, text_count),
+    }
+
+
+def _source_text(source: dict[str, Any]) -> str:
+    if source.get("evidence_text") is not None:
+        return str(source["evidence_text"])
+    return str(source.get("snippet") or source.get("text") or "")
+
+
+def _claim_source(source: dict[str, Any]) -> SourceChunk:
+    """Accept the compact benchmark payload as well as full streamed records."""
+    return SourceChunk.model_validate({
+        "rank": 0, "doc_id": "", "doc_name": "", "score": 0, "chunk_id": "",
+        "snippet": _source_text(source), **source,
+    })
+
+
+def _numeric_match(assertion: dict[str, Any], text: str) -> bool:
+    expected = float(assertion["expected_value"])
+    tolerance = max(0.0, float(assertion.get("tolerance", 0)))
+    unit = str(assertion.get("unit") or "").strip()
+    pattern = measurement_pattern(unit) if unit else READING_PATTERN
+    for match in pattern.finditer(text):
+        if match.start() and text[match.start() - 1] in "-+−":
+            continue
+        value = match.group(1) if unit else match.group()
+        if abs(float(numeric_literal(value)) - expected) <= tolerance:
+            return True
+    return False
+
+
+def answer_metrics(
+    *, item: dict[str, Any], answer: str, sources: list[dict[str, Any]],
+) -> dict[str, float]:
+    """Score v2 using only cited, model-visible evidence and labelled targets.
+
+    Unknown labels are excluded from aggregates. A labelled question with an
+    empty response or missing citations is a failure, not an excluded case.
+    """
+    visible = strip_hidden_reasoning(answer)
+    text = SOURCE_TAG_PATTERN.sub("", visible).strip()
+    folded = text.casefold()
+    refused = any(marker in folded for marker in REFUSAL_MARKERS) or folded.startswith(REFUSAL_PREFIXES)
+    expected_refusal = bool(item.get("expected_refusal"))
+    metrics: dict[str, float] = {}
+    if expected_refusal:
+        metrics["correct_refusal"] = float(refused)
+    else:
+        metrics["over_refusal"] = float(refused)
+    requirements = item.get("requirements") or []
+    accepted = [str(value).strip().casefold() for value in item.get("accepted_answers") or [] if str(value).strip()]
+    assertions = item.get("numeric_assertions") or []
+    if requirements:
+        metrics["requirement_coverage"] = _ratio(
+            sum(_requirement_matches(r, folded) for r in requirements), len(requirements),
+        )
+    if accepted:
+        metrics["accepted_answer_match"] = float(
+            refused if expected_refusal else any(re.search(rf"(?<!\w){re.escape(a)}(?!\w)", folded) for a in accepted)
+        )
+    if assertions:
+        metrics["numeric_accuracy"] = _ratio(sum(_numeric_match(a, text) for a in assertions), len(assertions))
+
+    ids = {match.group(1).upper() for match in SOURCE_TAG_PATTERN.finditer(visible)}
+    malformed = sum(SOURCE_TAG_PATTERN.fullmatch(m.group()) is None for m in SOURCE_LIKE_PATTERN.finditer(visible))
+    counts = Counter(str(s.get("source_id") or "").upper() for s in sources)
+    cited = [
+        s for s in sources
+        if (sid := str(s.get("source_id") or "").upper()) in ids and counts[sid] == 1
+        and (s.get("evidence_text") is None or _source_text(s).strip())
+    ]
+    tag_count = len(ids) + malformed
+    if tag_count:
+        metrics["citation_id_validity"] = _ratio(len(cited), tag_count)
+        metrics["citation_precision"] = metrics["citation_id_validity"]  # Historical runner alias.
+        metrics["invalid_citation_rate"] = _ratio(tag_count - len(cited), tag_count)
+
+    gold = item.get("gold_evidence") or []
+    docs = set(item.get("expected_doc_ids") or []) or {g["doc_id"] for g in gold if g.get("doc_id")}
+    chunks = set(item.get("expected_chunk_ids") or [])
+    if docs:
+        versions = {doc: {_version(g) for g in gold if g.get("doc_id") == doc and _version(g)} for doc in docs}
+        hits = {s["doc_id"] for s in cited if s.get("doc_id") in docs
+                and (not versions[s["doc_id"]] or _version(s) in versions[s["doc_id"]])}
+        metrics["citation_source_recall"] = _ratio(len(hits), len(docs))
+    if chunks:
+        metrics["citation_chunk_recall"] = _ratio(
+            sum(any(_matches_target(s, {"chunk_id": chunk}) for s in cited) for chunk in chunks), len(chunks),
+        )
+
+    targets = gold or [{"chunk_id": c} for c in chunks] or [{"doc_id": d} for d in docs]
+    labelled = all(any(t.get(k) for k in ("doc_id", "chunk_id", "table_id", "asset_id", "text_contains")) for t in targets)
+    gold_cells = {key for t in gold for key in _cell_keys(t)}
+    if gold_cells or any(t.get("source_kind") == "cell" for t in gold):
+        scoped = bool(gold_cells) and all(all(key) for key in gold_cells)
+        metrics["cell_citation_scorable"] = float(scoped)
+        labelled = labelled and scoped
+        if scoped:
+            cited_cells = {key for s in cited for key in _cell_keys(s)}
+            matching = gold_cells.intersection(cited_cells)
+            metrics["cell_citation_precision"] = _ratio(len(matching), len(cited_cells))
+            metrics["cell_citation_recall"] = _ratio(len(matching), len(gold_cells))
+    if targets and labelled:
+        metrics["citation_evidence_precision"] = _ratio(
+            sum(any(_matches_target(s, t) for t in targets) for s in cited), tag_count,
+        )
+        metrics["citation_evidence_recall"] = _ratio(
+            sum(any(_matches_target(s, t) for s in cited) for t in targets), len(targets),
+        )
+        metrics.update(_literal_diagnostics(cited, targets, tag_count))
+
+    # Correct source identity is necessary but does not prove that the claim
+    # is supported. A wrong number in a compound claim vetoes the joint pass.
+    if not expected_refusal and (targets or tag_count or sources):
+        audit = verify_answer_claims(visible, [_claim_source(s) for s in cited])
+        claims = audit["claims"]
+        metrics["claim_audit_complete"] = float(not audit["truncated"])
+        if tag_count:
+            attached = defaultdict(list)
+            for claim in claims:
+                for sid, status in claim["source_support"].items():
+                    attached[sid].append(status)
+            metrics["citation_support_precision"] = _ratio(
+                sum(all(status == "supported" for status in statuses) for statuses in attached.values()),
+                tag_count,
+            )
+        supported = sum(c["entailment_status"] == "entailed" for c in claims)
+        cited_claims = sum(bool(c["source_ids"]) for c in claims)
+        metrics["claim_support_precision"] = _ratio(supported, cited_claims)
+        metrics["citation_completeness"] = _ratio(supported, len(claims))
+
+    scorable = labelled and bool(expected_refusal or requirements or accepted or assertions)
+    metrics["scorable"] = float(scorable)
+    if scorable:
+        checks = [
+            metrics[name] == 1 for name in (
+                "accepted_answer_match", "requirement_coverage", "numeric_accuracy", "citation_id_validity",
+                "citation_source_recall", "citation_chunk_recall", "citation_evidence_precision",
+                "citation_evidence_recall", "cell_citation_precision", "cell_citation_recall",
+                "claim_support_precision", "citation_completeness", "claim_audit_complete", "citation_support_precision",
+            ) if name in metrics
+        ]
+        metrics["end_to_end_pass"] = float(bool(text) and refused == expected_refusal and all(checks))
+    return metrics
+
+
 def run_eval_set(
     conn,
     eval_items: list[dict[str, Any]],
@@ -193,8 +490,9 @@ def run_eval_set(
     run_id = str(uuid.uuid4())
     started = int(time.time())
     answers_by_id = answers_by_id or {}
-    sources_by_id = sources_by_id or retrieved_by_id
+    sources_by_id = sources_by_id if sources_by_id is not None else retrieved_by_id
     rows = []
+    legacy_metrics = {}
     for item in eval_items:
         item_id = str(item["id"])
         metrics = retrieval_metrics(
@@ -204,6 +502,9 @@ def run_eval_set(
             k=k,
         )
         if item_id in answers_by_id:
+            legacy_metrics[item_id] = legacy_answer_metrics(
+                item=item, answer=answers_by_id[item_id], sources=sources_by_id.get(item_id, []),
+            )
             metrics.update(
                 answer_metrics(
                     item=item,
@@ -224,6 +525,7 @@ def run_eval_set(
     metric_names = sorted({name for row in rows for name in row["metrics"]})
     aggregate = {name: _avg(row["metrics"][name] for row in rows if name in row["metrics"]) for name in metric_names}
     aggregate["case_count"] = len(rows)
+    aggregate["metric_counts"] = dict(Counter(name for row in rows for name in row["metrics"]))
     aggregate["domain_breakdown"] = _grouped_metrics(rows, "domain")
     aggregate["category_breakdown"] = _grouped_metrics(rows, "category")
     storage.save_eval_run(
@@ -234,7 +536,7 @@ def run_eval_set(
             "top_k": k,
             "created_at": started,
             "aggregate": aggregate,
-            "meta": run_meta or {},
+            "meta": {**(run_meta or {}), "metrics_version": METRICS_VERSION, "legacy_metrics_by_id": legacy_metrics},
             "results": rows,
         },
     )

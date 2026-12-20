@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [master]
   pull_request:
 
 jobs:
@@ -13,11 +14,14 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.14'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
       - name: Install Linux GPUI dependencies
         if: runner.os == 'Linux'
         run: |
@@ -26,10 +30,10 @@ jobs:
       - name: Install Python runtime
         run: python scripts/setup_python.py
       - name: Run Python tests
-        run: python -m pytest python/test_backend_stabilization.py python/test_rag_observability.py -q
+        run: python -m pytest python -q
       - name: Check formatting
         run: cargo fmt --check
-      - name: Check native GPUI-CE shell
-        run: cargo check
+      - name: Check native GPUI Kit shell
+        run: cargo check --locked
       - name: Run native Rust tests
-        run: cargo test
+        run: cargo test --locked

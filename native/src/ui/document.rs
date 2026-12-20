@@ -3,12 +3,20 @@
 use super::*;
 
 impl NativeApp {
-    pub(super) fn render_document(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn reindex_button(&self, id: &str, cx: &mut Context<Self>) -> Button {
+        let id = id.to_owned();
+        Button::new("reindex-document")
+            .label("Reindex")
+            .secondary()
+            .compact()
+            .on_click(cx.listener(move |app, _, _, cx| app.reindex_document(id.clone(), cx)))
+    }
+
+    pub(super) fn render_document(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let document = self
             .selected_document
             .as_ref()
-            .and_then(|id| self.data.documents.iter().find(|item| &item.id == id))
-            .cloned();
+            .and_then(|id| self.data.document(id));
         let Some(document) = document else {
             return div()
                 .p_3()
@@ -17,13 +25,34 @@ impl NativeApp {
         };
         let mut tags = div().flex().flex_wrap().gap_1();
         for tag in &document.tags {
+            let target = tag.clone();
             let tag_value = tag.clone();
-            tags = tags.child(ui_button(
-                format!("tag-{}", tag),
-                format!("{} ×", tag),
-                false,
-                cx.listener(move |this, _, _, cx| this.remove_tag(tag_value.clone(), cx)),
-            ));
+            tags = tags.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        Button::new(format!("tag-{tag}"))
+                            .label(format!("#{tag}"))
+                            .compact()
+                            .secondary()
+                            .tooltip("Search this collection")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.set_scope(Scope::Collection(target.clone()), cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("remove-tag-{tag}"))
+                            .icon(gpui_kit::assets::IconName::X)
+                            .ghost()
+                            .compact()
+                            .tooltip(format!("Remove #{tag}"))
+                            .accessibility_label(format!("Remove #{tag}"))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.remove_tag(tag_value.clone(), cx)
+                            })),
+                    ),
+            );
         }
         let mut chunk_preview = div().flex().flex_col().gap_1();
         for (index, chunk) in document.chunk_preview.iter().enumerate() {
@@ -31,6 +60,21 @@ impl NativeApp {
         }
         let document_id = document.id.clone();
         let document_path = document.path.clone();
+        let scope_id = document.id.clone();
+        let selected = self.research.selected.contains(&scope_id);
+        let compare_id = scope_id.clone();
+        let compare = self.research.selected.len() == 1 && !selected;
+        let duplicates = self
+            .data
+            .documents
+            .iter()
+            .filter(|d| {
+                d.id != document.id
+                    && d.content_hash.is_some()
+                    && d.content_hash == document.content_hash
+            })
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>();
         div()
             .flex()
             .flex_col()
@@ -42,10 +86,26 @@ impl NativeApp {
                     .text_color(text())
                     .child(document.name.clone()),
             )
+            .child(div().flex().flex_wrap().gap_1()
+                .child(Button::new("scope-document").primary().label(if selected {"Remove from selection"} else {"Select for questions"})
+                    .disabled(!selected && !document.current())
+                    .on_click(cx.listener(move|app,_,_,cx|{app.research.toggle(scope_id.clone());cx.notify();})))
+                .when(compare && document.current(),|row|row.child(Button::new("compare-document").secondary().label("Compare with selection")
+                    .on_click(cx.listener(move|app,_,window,cx|{
+                        app.research.toggle(compare_id.clone());
+                        if app.input_text(InputTarget::Composer,cx).trim().is_empty() {
+                            app.set_input_text(InputTarget::Composer,"Compare the two selected documents. Cite both sources and identify any gaps or disagreements.",cx);
+                        }
+                        app.inputs.composer.read(cx).focus_handle(cx).focus(window,cx);
+                        cx.notify();
+                    })))))
+            .when(!duplicates.is_empty(),|panel|panel.child(div().text_color(yellow()).child(format!("Identical contents · {}",duplicates.join(", ")))))
+            .when(document.note_count() > 0, |panel| panel.child(self.extraction_notes(document, cx)))
+            .when_some(document.content_hash.clone(),|panel,hash|panel.child(detail_line("Revision",&clamp_text(&hash,14),muted())))
             .child(detail_line(
                 "Status",
                 &document.status,
-                status_color(&document.status),
+                if document.current() && document.note_count() > 0 { yellow() } else { status_color(&document.status) },
             ))
             .child(detail_line("Path", &document.path, muted()))
             .child(detail_line(
@@ -80,7 +140,7 @@ impl NativeApp {
             ))
             .child(detail_line(
                 "Extraction",
-                document.extraction_mode.as_deref().unwrap_or("Unknown"),
+                &document.extraction_mode.as_deref().map(humanize_key).unwrap_or_else(|| "Unknown".into()),
                 muted(),
             ))
             .child(detail_line(
@@ -94,9 +154,12 @@ impl NativeApp {
             .child(if document.stale_embedding {
                 div()
                     .text_color(yellow())
-                    .child("Embedding is stale; reindex this document.")
-            } else {
+                    .child("The index is outdated. Reindex to include this document.")
+            } else if document.current() && document.note_count() > 0 {
+                div().text_color(yellow()).child("Only extracted text is searchable. Review the notes above.")
+            } else if document.current() {
                 div().text_color(green()).child("Index is current.")
+            } else {div().text_color(yellow()).child("Not available for retrieval yet.")
             })
             .child(if let Some(error) = document.last_error.clone() {
                 div().p_2().bg(panel_3()).text_color(red()).child(error)
@@ -133,66 +196,60 @@ impl NativeApp {
                     .flex()
                     .flex_wrap()
                     .gap_1()
-                    .child(input_field(
-                        "new-tag",
-                        self.inputs.tag.clone(),
-                        cx.listener(|this, _, window, cx| {
-                            this.focus_input(InputTarget::Tag, window, cx)
-                        }),
-                    ))
-                    .child(ui_button(
-                        "add-tag",
-                        "Add",
-                        false,
-                        cx.listener(|this, _, _, cx| this.add_tag(cx)),
-                    )),
+                    .child(Input::new(&self.inputs.get(InputTarget::Tag)).id("new-tag"))
+                    .child(
+                        Button::new("add-tag")
+                            .label("Add")
+                            .secondary()
+                            .on_click(cx.listener(|this, _, _, cx| this.add_tag(cx))),
+                    ),
             )
-            .child(input_field(
-                "rename-document",
-                self.inputs.rename.clone(),
-                cx.listener(|this, _, window, cx| {
-                    this.focus_input(InputTarget::Rename, window, cx)
-                }),
-            ))
+            .child(Input::new(&self.inputs.get(InputTarget::RenameDocument)).id("rename-document"))
             .child(
                 div()
                     .flex()
-                    .gap_1()
-                    .child(ui_button(
-                        "open-document",
-                        "Open",
-                        false,
-                        cx.listener({
-                            let path = document_path.clone();
-                            move |this, _, _, cx| this.open_document_path(path.clone(), false, cx)
-                        }),
-                    ))
-                    .child(ui_button(
-                        "reveal-document",
-                        "Reveal",
-                        false,
-                        cx.listener({
-                            let path = document_path.clone();
-                            move |this, _, _, cx| this.open_document_path(path.clone(), true, cx)
-                        }),
-                    ))
-                    .child(ui_button(
-                        "save-document-name",
-                        "Save name",
-                        false,
-                        cx.listener(|this, _, _, cx| this.rename_document(cx)),
-                    ))
-                    .child(ui_button("reindex-document", "Reindex", false, {
-                        let id = document_id.clone();
-                        cx.listener(move |this, _, _, cx| this.reindex_document(id.clone(), cx))
-                    }))
-                    .child(ui_button("delete-document", "Delete", false, {
-                        let id = document_id.clone();
-                        let name = document.name.clone();
-                        cx.listener(move |this, _, window, cx| {
-                            this.ask_delete_document(id.clone(), name.clone(), window, cx)
-                        })
-                    })),
+                    .gap_1().flex_wrap()
+                    .child(
+                        Button::new("open-document")
+                            .label("Open")
+                            .secondary()
+                            .on_click(cx.listener({
+                                let path = document_path.clone();
+                                move |this, _, _, cx| {
+                                    this.open_document_path(path.clone(), false, cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("reveal-document")
+                            .label("Reveal")
+                            .secondary()
+                            .on_click(cx.listener({
+                                let path = document_path.clone();
+                                move |this, _, _, cx| {
+                                    this.open_document_path(path.clone(), true, cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("save-document-name")
+                            .label("Save name")
+                            .secondary()
+                            .on_click(cx.listener(|this, _, _, cx| this.rename_document(cx))),
+                    )
+                    .when(document.parse_warnings.is_empty(), |row| row.child(self.reindex_button(&document_id, cx)))
+                    .child(
+                        Button::new("delete-document")
+                            .label("Delete")
+                            .secondary()
+                            .on_click({
+                                let id = document_id.clone();
+                                let name = document.name.clone();
+                                cx.listener(move |this, _, window, cx| {
+                                    this.ask_delete_document(id.clone(), name.clone(), window, cx)
+                                })
+                            }),
+                    ),
             )
     }
 }

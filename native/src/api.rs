@@ -53,18 +53,24 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn configured() -> Self {
-        let base_url = std::env::var("CEPHALON_API_URL").unwrap_or_else(|_| {
-            let host = std::env::var("CEPHALON_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-            let port = std::env::var("CEPHALON_PORT").unwrap_or_else(|_| "8765".into());
-            format!("http://{host}:{port}")
-        });
-        Self::new(base_url)
+        Self::new(format!("http://{}", crate::backend::backend_addr()))
     }
 
     pub fn new(base_url: impl Into<String>) -> Self {
+        let mut authorization = reqwest::header::HeaderValue::from_str(&format!(
+            "Bearer {}",
+            crate::backend::session_token()
+        ))
+        .expect("validated loopback credential");
+        authorization.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, authorization);
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .default_headers(headers)
                 .connect_timeout(Duration::from_millis(800))
                 // Local retrieval and CPU reranking can take longer than a
                 // normal request, while the backend's model call is bounded
@@ -118,6 +124,17 @@ impl ApiClient {
         self.request_json(Method::POST, "/models/load", Some(json!({"model": ""})))
     }
 
+    pub fn unload_model(&self) -> Result<(), ApiError> {
+        let response = self.request_value(Method::POST, "/models/unload", None)?;
+        if response["status"] != "stopped" {
+            return Err(ApiError {
+                status: None,
+                message: "The local service did not confirm that the model stopped.".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn server_settings(&self) -> Result<LlamaServerSettings, ApiError> {
         self.request_json(Method::GET, "/models/server", None)
     }
@@ -125,24 +142,36 @@ impl ApiClient {
     pub fn update_server_settings(
         &self,
         settings: &LlamaServerSettings,
+        api_key: Option<String>,
     ) -> Result<LlamaServerSettings, ApiError> {
-        self.request_json(
-            Method::PUT,
-            "/models/server",
-            Some(serde_json::to_value(settings).expect("server settings serialize")),
-        )
+        let mut body = settings.update_body();
+        if settings.cloud_api() {
+            // Keep credentials out of the shared settings type, snapshots and
+            // change events. Never surface a validation body that may echo it.
+            body["api_key"] = Value::String(api_key.ok_or_else(|| ApiError {
+                status: None,
+                message: "Enter a key for this provider.".into(),
+            })?);
+            let response = self
+                .client
+                .put(self.url("/models/server"))
+                .json(&body)
+                .send()?;
+            if !response.status().is_success() {
+                return Err(ApiError {
+                    status: Some(response.status().as_u16()),
+                    message:
+                        "Cloud settings could not be saved. Check the API base, model ID and key."
+                            .into(),
+                });
+            }
+            return response.json().map_err(ApiError::from);
+        }
+        self.request_json(Method::PUT, "/models/server", Some(body))
     }
 
     pub fn fixed_retrieval_status(&self) -> Result<FixedRetrievalStatus, ApiError> {
         self.request_json(Method::GET, "/models/status", None)
-    }
-
-    pub fn download_fixed_model(&self, kind: &str) -> Result<Value, ApiError> {
-        self.request_value(
-            Method::POST,
-            "/models/download",
-            Some(json!({"kind": kind})),
-        )
     }
 
     pub fn verify_fixed_model(&self, kind: &str) -> Result<FixedModelInfo, ApiError> {
@@ -184,6 +213,111 @@ impl ApiClient {
             &format!("/documents/{}", path_segment(id)),
             None,
         )
+    }
+
+    pub fn page_preview(&self, request: &PagePreviewRequest) -> Result<PreviewPng, ApiError> {
+        let path = format!("/documents/{}/page-preview", path_segment(&request.doc_id));
+        let response = self
+            .client
+            .post(self.url(&path))
+            .timeout(Duration::from_secs(30))
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
+            .json(request)
+            .send()?;
+        if !response.status().is_success() {
+            return Err(parse_error_response(response));
+        }
+        let headers = response.headers();
+        let page_count = headers
+            .get("X-Page-Count")
+            .and_then(|header| header.to_str().ok())
+            .and_then(|count| count.parse::<i64>().ok())
+            .filter(|count| (request.page_number..=MAX_PDF_PAGES).contains(count));
+        let highlighted = request.bounding_box.is_some()
+            && headers
+                .get("X-Region-Highlighted")
+                .is_some_and(|h| h == "true");
+        let region = headers
+            .get("X-Region-Bounds")
+            .filter(|_| highlighted)
+            .and_then(|header| header.to_str().ok())
+            .and_then(parse_region_pixels);
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(';').next());
+        if content_type != Some("image/png") {
+            return Err(ApiError {
+                status: None,
+                message: "The service returned an unexpected page format.".into(),
+            });
+        }
+        Ok(PreviewPng {
+            bytes: read_page_png(response)?,
+            page_count,
+            highlighted,
+            region,
+        })
+    }
+
+    pub fn read_region(
+        &self,
+        request: &PagePreviewRequest,
+        target: &VisionTarget,
+    ) -> Result<String, ApiError> {
+        use std::io::Read;
+        let invalid = || ApiError {
+            status: None,
+            message: "No matching region reading was returned.".into(),
+        };
+        let bounds = request.bounding_box.ok_or_else(invalid)?;
+        let mut body = json!(request);
+        body["expected_model"] = json!(target.model);
+        body["expected_port"] = json!(target.port);
+        body["confirm_local"] = json!(true);
+        let response = self
+            .client
+            .post(self.url(&format!(
+                "/documents/{}/read-region",
+                path_segment(&request.doc_id)
+            )))
+            .timeout(Duration::from_secs(75))
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
+            .json(&body)
+            .send()?;
+        if !response.status().is_success() {
+            return Err(ApiError {
+                status: Some(response.status().as_u16()),
+                ..invalid()
+            });
+        }
+        #[derive(Deserialize)]
+        struct Reading {
+            model: String,
+            verified: bool,
+            page_number: i64,
+            bounding_box: [f64; 4],
+            interpretation: String,
+        }
+        let mut bytes = Vec::new();
+        response.take(65_537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65_536 {
+            return Err(invalid());
+        }
+        let result: Reading = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if result.verified
+            || result.model != target.model
+            || result.page_number != request.page_number
+            || !result
+                .bounding_box
+                .iter()
+                .zip(bounds)
+                .all(|(a, b)| (a - b).abs() < 1e-6)
+            || result.interpretation.trim().is_empty()
+        {
+            return Err(invalid());
+        }
+        Ok(result.interpretation)
     }
 
     pub fn rename_document(&self, id: &str, display_name: &str) -> Result<Document, ApiError> {
@@ -234,14 +368,29 @@ impl ApiClient {
         )
     }
 
-    pub fn conversations(&self) -> Result<Vec<Conversation>, ApiError> {
-        let response: ConversationsResponse =
-            self.request_json(Method::GET, "/conversations", None)?;
-        Ok(response.conversations)
+    pub fn conversation_titles(
+        &self,
+        archived: bool,
+        before: Option<(i64, &str)>,
+    ) -> Result<ConversationTitles, ApiError> {
+        let mut path = String::from("/conversations");
+        if archived {
+            path.push_str("?archived=true");
+        }
+        if let Some((updated_at, id)) = before {
+            path.push(if archived { '&' } else { '?' });
+            path.push_str(&format!(
+                "before_updated_at={updated_at}&before_id={}",
+                path_segment(id)
+            ));
+        }
+        self.request_json(Method::GET, &path, None)
     }
 
-    pub fn create_conversation(&self) -> Result<Conversation, ApiError> {
-        self.request_json(Method::POST, "/conversations", None)
+    #[cfg(test)]
+    pub fn conversations(&self) -> Result<Vec<Conversation>, ApiError> {
+        self.conversation_titles(false, None)
+            .map(|page| page.conversations)
     }
 
     pub fn conversation(&self, id: &str) -> Result<Conversation, ApiError> {
@@ -376,7 +525,7 @@ impl ApiClient {
                 data_lines.push(value.to_string());
             }
         }
-        if !data_lines.is_empty() {
+        if !terminal_event && !stop.load(Ordering::Relaxed) && !data_lines.is_empty() {
             if let Some(event) = decode_query_event(&event_name, &data_lines.join("\n")) {
                 terminal_event |= matches!(event, QueryEvent::Done | QueryEvent::Error(_));
                 on_event(event);
@@ -501,13 +650,7 @@ fn unix_seconds() -> u64 {
 fn decode_query_event(event_name: &str, data: &str) -> Option<QueryEvent> {
     let value = serde_json::from_str::<Value>(data).unwrap_or_else(|_| json!({"text": data}));
     match event_name {
-        "phase" => Some(QueryEvent::Phase(
-            value
-                .get("phase")
-                .and_then(Value::as_str)
-                .unwrap_or("answering")
-                .to_string(),
-        )),
+        "phase" => Some(QueryEvent::Phase(value)),
         "token" => Some(QueryEvent::Token(
             value
                 .get("text")
@@ -525,6 +668,10 @@ fn decode_query_event(event_name: &str, data: &str) -> Option<QueryEvent> {
                 .unwrap_or_default()
                 .to_string(),
         )),
+        "message" => value
+            .get("assistant_message_id")
+            .and_then(Value::as_str)
+            .map(|id| QueryEvent::Persisted(id.to_owned())),
         "answer_meta" => Some(QueryEvent::AnswerMeta(value)),
         "error" => Some(QueryEvent::Error(
             value
@@ -563,10 +710,11 @@ fn decode_event_stream_event(event_name: &str, data: &str) -> Option<EventStream
 
 #[derive(Debug, Clone)]
 pub enum QueryEvent {
-    Phase(String),
+    Phase(Value),
     Token(String),
     Source(Box<SourceChunk>),
     Conversation(String),
+    Persisted(String),
     AnswerMeta(Value),
     Error(String),
     Done,
@@ -608,13 +756,31 @@ impl EventStreamEvent {
     }
 }
 
+pub(crate) mod reviews;
+pub(crate) mod workbench;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpectedDocumentVersion {
+    pub document_id: String,
+    pub content_hash: String,
+    pub active_generation: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryRequest {
+    pub private: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_document_versions: Option<Vec<ExpectedDocumentVersion>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regenerate_message_id: Option<String>,
     pub prompt: String,
     pub request_id: Option<String>,
     pub model: String,
     pub history: Vec<Message>,
     pub settings: Option<RagSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     pub retrieval_scope: String,
     pub response_effort: String,
@@ -628,6 +794,10 @@ pub struct Message {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Document {
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub active_generation: Option<String>,
     pub id: String,
     pub name: String,
     pub status: String,
@@ -660,13 +830,67 @@ pub struct Document {
     #[serde(default)]
     pub extraction_mode: Option<String>,
     #[serde(default)]
+    pub parse_warning_count: usize,
+    #[serde(default)]
+    pub parse_warnings: Vec<String>,
+    #[serde(default)]
     pub last_retrieved_at: Option<i64>,
     #[serde(default)]
     pub retrieval_count: i64,
 }
 
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PagePreviewRequest {
+    #[serde(skip)]
+    pub doc_id: String,
+    pub document_version: String,
+    pub index_generation: Option<String>,
+    pub page_number: i64,
+    pub bounding_box: Option<[f64; 4]>,
+}
+
+/// Matches the page limit in the PDF parser and preview worker.
+pub const MAX_PDF_PAGES: i64 = 2000;
+
+pub struct PreviewPng {
+    /// Missing or inconsistent metadata disables page navigation.
+    pub page_count: Option<i64>,
+    pub bytes: Vec<u8>,
+    pub highlighted: bool,
+    /// Rendered pixels, distinct from the PDF points in PagePreviewRequest.
+    pub region: Option<[u32; 4]>,
+}
+
+fn parse_region_pixels(value: &str) -> Option<[u32; 4]> {
+    let mut parts = value.split(',');
+    let mut bounds = [0; 4];
+    for coordinate in &mut bounds {
+        *coordinate = parts.next()?.trim().parse().ok()?;
+    }
+    let [left, top, right, bottom] = bounds;
+    (parts.next().is_none() && left < right && top < bottom).then_some(bounds)
+}
+
+fn read_page_png(reader: impl std::io::Read) -> Result<Vec<u8>, ApiError> {
+    use std::io::Read;
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(ApiError {
+            status: None,
+            message: "This preview exceeds the 8 MiB limit.".into(),
+        });
+    }
+    Ok(bytes)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceChunk {
+    #[serde(default)]
+    pub document_version: Option<String>,
+    #[serde(default)]
+    pub version_status: Option<String>,
     #[serde(default)]
     pub rank: i64,
     #[serde(default)]
@@ -794,30 +1018,30 @@ pub struct Conversation {
 
 /// Merge an older conversation page into the currently visible messages.
 ///
-/// The service returns each page in display order, so the result is rebuilt by
-/// message id and then sorted chronologically. This keeps a retry or overlapping
-/// page from duplicating messages already on screen.
+/// Preserve server ordering while deduplicating an overlapping page by message ID.
 pub fn merge_conversation_messages(existing: &mut Vec<StoredMessage>, page: &Conversation) {
-    let mut by_id = std::collections::HashMap::with_capacity(existing.len() + page.messages.len());
-    for message in existing.drain(..) {
-        by_id.insert(message.id.clone(), message);
-    }
-    for message in &page.messages {
-        by_id
-            .entry(message.id.clone())
-            .or_insert_with(|| message.clone());
-    }
-    let mut merged: Vec<_> = by_id.into_values().collect();
-    merged.sort_by(|left, right| {
-        left.created_at
-            .cmp(&right.created_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    // Display order comes from the backend. UUID order is unrelated to turn
+    // order, especially when the user and assistant share a timestamp.
+    let mut seen: std::collections::HashSet<_> =
+        existing.iter().map(|message| message.id.clone()).collect();
+    let mut merged: Vec<_> = page
+        .messages
+        .iter()
+        .filter(|message| seen.insert(message.id.clone()))
+        .cloned()
+        .collect();
+    merged.append(existing);
     *existing = merged;
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HealthResponse {
+    #[serde(default)]
+    pub local_vision: Option<LocalVision>,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub api_version: u32,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -838,10 +1062,58 @@ pub struct HealthResponse {
     pub retrieval_error: Option<String>,
     #[serde(default)]
     pub retrieval_stack: Option<FixedRetrievalStatus>,
+    #[serde(default)]
+    pub ocr: Option<OcrSettings>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LocalVision {
+    configured: bool,
+    model: Option<String>,
+    port: Option<u16>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct VisionTarget {
+    pub model: String,
+    pub port: u16,
+}
+
+impl LocalVision {
+    pub fn target(&self) -> Option<VisionTarget> {
+        let model = self.model.as_deref()?.trim();
+        if !self.configured || model.is_empty() || model.chars().any(char::is_control) {
+            return None;
+        }
+        Some(VisionTarget {
+            model: model.into(),
+            port: self.port.filter(|&p| p >= 1024)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OcrSettings {
+    #[serde(default)]
+    pub status: String,
+    pub message: Option<String>,
+    pub max_pages: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LlamaBackendStatus {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub api_key_set: Option<bool>,
+    #[serde(default)]
+    pub managed: Option<bool>,
+    #[serde(default)]
+    pub model_installed: Option<bool>,
+    #[serde(default)]
+    pub runtime_installed: Option<bool>,
+    #[serde(default)]
+    pub server_status: Option<String>,
     #[serde(default)]
     pub server_url: Option<String>,
     #[serde(default)]
@@ -868,14 +1140,61 @@ pub struct ModelsResponse {
     pub llama_backend: Option<LlamaBackendStatus>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatApi {
+    #[default]
+    LlamaCpp,
+    #[serde(rename = "openai")]
+    OpenAi,
+    Compatible,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManagedModel {
+    #[default]
+    Qwen,
+    #[serde(rename = "qwen_vision")]
+    QwenVision,
+    AstaBrief,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlamaServerSettings {
+    // Legacy backends without this field only support external endpoints.
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default, skip_serializing)]
+    pub managed_model: Option<ManagedModel>,
+    #[serde(default)]
+    pub api_format: ChatApi,
+    #[serde(default)]
+    pub allow_remote: bool,
     #[serde(default)]
     pub server_url: String,
     #[serde(default)]
     pub model_name: String,
     #[serde(default)]
     pub context_tokens: Option<i64>,
+}
+
+impl LlamaServerSettings {
+    pub fn cloud_api(&self) -> bool {
+        !self.managed && self.api_format != ChatApi::LlamaCpp
+    }
+
+    fn update_body(&self) -> Value {
+        if self.managed {
+            // The backend owns the pinned local endpoint, model and context.
+            match self.managed_model.unwrap_or_default() {
+                ManagedModel::Qwen => json!({"managed":true}),
+                model => json!({"managed":true, "managed_model": model}),
+            }
+        } else {
+            serde_json::to_value(self).expect("server settings serialize")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -890,6 +1209,9 @@ pub struct LoadModelResponse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RagSettings {
+    // Preserve backend options this UI doesn't expose across a settings save.
+    #[serde(flatten)]
+    pub additional: serde_json::Map<String, Value>,
     #[serde(default)]
     pub top_k: i64,
     #[serde(default)]
@@ -951,6 +1273,8 @@ pub struct FixedRetrievalStatus {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FixedModelInfo {
     #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub name: String,
@@ -960,6 +1284,30 @@ pub struct FixedModelInfo {
     pub verified: bool,
     #[serde(default)]
     pub selected_backend: Option<String>,
+    #[serde(default)]
+    pub dimension: Option<i64>,
+    #[serde(default)]
+    pub precision: Option<String>,
+    #[serde(default)]
+    pub pooling: Option<String>,
+    #[serde(default)]
+    pub score_type: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<FixedRuntimeInfo>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FixedRuntimeInfo {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1063,9 +1411,11 @@ struct DocumentsResponse {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-struct ConversationsResponse {
+pub struct ConversationTitles {
     #[serde(default)]
-    conversations: Vec<Conversation>,
+    pub conversations: Vec<Conversation>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1082,12 +1432,93 @@ struct EvalRunsResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restoring_managed_qwen_does_not_resubmit_the_old_remote_endpoint() {
+        let mut settings = super::LlamaServerSettings {
+            managed: true,
+            managed_model: None,
+            api_format: super::ChatApi::OpenAi,
+            server_url: "https://external.example".into(),
+            allow_remote: true,
+            model_name: "previous".into(),
+            context_tokens: Some(65536),
+        };
+        assert_eq!(settings.update_body(), serde_json::json!({"managed":true}));
+        assert!(!settings.cloud_api());
+        settings.managed_model = Some(super::ManagedModel::QwenVision);
+        assert_eq!(
+            settings.update_body(),
+            json!({"managed":true, "managed_model":"qwen_vision"})
+        );
+        settings.managed_model = Some(super::ManagedModel::AstaBrief);
+        assert_eq!(
+            settings.update_body(),
+            json!({"managed":true, "managed_model":"astabrief"})
+        );
+        settings.managed = false;
+        assert!(settings.update_body().get("managed_model").is_none());
+        assert!(settings.cloud_api());
+        assert_eq!(settings.update_body()["api_format"], "openai");
+        assert_eq!(settings.update_body()["managed"], false);
+        assert_eq!(
+            settings.update_body()["server_url"],
+            "https://external.example"
+        );
+    }
+    #[test]
+    fn cloud_keys_never_enter_server_settings() {
+        let restored: super::LlamaServerSettings = serde_json::from_value(json!({
+            "managed":false, "api_format":"compatible", "api_key":"mock-key"
+        }))
+        .unwrap();
+        assert!(restored.cloud_api());
+        assert!(restored.update_body().get("api_key").is_none());
+        assert!(!format!("{restored:?}").contains("mock-key"));
+        let legacy: super::LlamaServerSettings = serde_json::from_value(json!({
+            "managed":false, "server_url":"http://localhost:8080"
+        }))
+        .unwrap();
+        assert!(!legacy.cloud_api());
+        assert_eq!(legacy.update_body()["api_format"], "llama_cpp");
+    }
+
     use serde_json::json;
 
     use super::{
         decode_event_stream_event, decode_query_event, merge_conversation_messages, path_segment,
         Conversation, EventStreamEvent, EventStreamRefresh, QueryEvent, StoredMessage,
     };
+
+    #[test]
+    fn png_region_headers_must_be_four_ordered_pixel_coordinates() {
+        assert_eq!(
+            super::parse_region_pixels("12, 7, 400,32"),
+            Some([12, 7, 400, 32])
+        );
+        for invalid in [
+            "1,2,3",
+            "1,2,3,4,5",
+            "0,-1,2,3",
+            "2,3,2,4",
+            "0,8,1,3",
+            "2.5,1,3,4",
+        ] {
+            assert_eq!(super::parse_region_pixels(invalid), None);
+        }
+    }
+
+    #[test]
+    fn preview_streams_stop_at_the_eight_mib_limit() {
+        use std::io::Read;
+        let cap = 8 * 1024 * 1024;
+        assert_eq!(
+            super::read_page_png(std::io::repeat(0).take(cap))
+                .unwrap()
+                .len() as u64,
+            cap
+        );
+        assert!(super::read_page_png(std::io::repeat(0)).is_err());
+    }
 
     #[test]
     fn path_segments_are_url_encoded() {
@@ -1097,6 +1528,10 @@ mod tests {
 
     #[test]
     fn query_sse_packets_keep_typed_events() {
+        assert!(matches!(
+            decode_query_event("message", r#"{"assistant_message_id":"turn-2"}"#),
+            Some(QueryEvent::Persisted(id)) if id == "turn-2"
+        ));
         assert!(matches!(
             decode_query_event("token", r#"{"text":"hello"}"#),
             Some(QueryEvent::Token(text)) if text == "hello"
@@ -1130,6 +1565,25 @@ mod tests {
             decode_event_stream_event("other", r#"{"ok":true}"#),
             Some(EventStreamEvent::Other { name, .. }) if name == "other"
         ));
+    }
+
+    #[test]
+    fn overlapping_pages_preserve_display_order_when_times_tie() {
+        let message = |id: &str| StoredMessage {
+            id: id.into(),
+            created_at: 12,
+            ..Default::default()
+        };
+        let mut messages = vec![message("z1"), message("a1")];
+        let page = Conversation {
+            messages: vec![message("z0"), message("a0"), message("z1")],
+            ..Default::default()
+        };
+        merge_conversation_messages(&mut messages, &page);
+        assert_eq!(
+            messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["z0", "a0", "z1", "a1"]
+        );
     }
 
     #[test]

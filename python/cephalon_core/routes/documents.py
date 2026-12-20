@@ -1,11 +1,13 @@
+import asyncio
+from contextlib import contextmanager
 import os
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from .. import storage
 from ..schemas import DocumentUpdateRequest, TagRequest
-from ..services import document_assets, ingestion
+from ..services import document_assets, document_scope, ingestion, local_vision, parser_worker, pdf_preview, retrieval
 from ..validators import validate_document_id, validate_tag
 
 
@@ -17,6 +19,21 @@ def get_documents(request: Request):
     return {"documents": storage.list_document_payloads(request.app.state.sqlite)}
 
 
+@router.get("/documents/search")
+def search_documents(
+    request: Request,
+    q: str = Query(min_length=1, max_length=512),
+    limit: int = Query(default=20, ge=1, le=100),
+    document_ids: list[str] | None = Query(default=None, max_length=2000),
+):
+    """Local keyword search remains available while inference is offline."""
+    with document_scope.selected_documents(document_ids):
+        sources = retrieval.keyword_search(request.app.state, q, limit)
+        if not document_scope.sources_current(request.app.state.sqlite, sources):
+            raise HTTPException(status_code=409, detail="The library changed. Retry the search.")
+    return {"sources": sources}
+
+
 @router.get("/documents/{doc_id}")
 def get_document(request: Request, doc_id: str):
     doc_id = validate_document_id(doc_id)
@@ -24,6 +41,48 @@ def get_document(request: Request, doc_id: str):
     if not payload:
         raise HTTPException(status_code=404, detail="Document not found.")
     return payload
+
+
+@contextmanager
+def _reader_errors():
+    try:
+        yield
+    except local_vision.VisionUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Confirm the configured local vision server before reading.") from exc
+    except local_vision.VisionFailed as exc:
+        raise HTTPException(status_code=502, detail="Local vision did not return a usable reading.") from exc
+    except pdf_preview.SourceChanged as exc:
+        raise HTTPException(status_code=409, detail="The cited PDF changed or is unavailable. Refresh the source.") from exc
+    except pdf_preview.PreviewBusy as exc:
+        raise HTTPException(status_code=429, detail="Page previews are busy. Retry shortly.") from exc
+    except parser_worker.ParserTimeout as exc:
+        raise HTTPException(status_code=504, detail="PDF preview timed out.") from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Unable to preview this PDF page or region.") from exc
+
+
+@router.post("/documents/{doc_id}/read-region")
+def read_region(request: Request, doc_id: str, body: local_vision.RegionReadRequest):
+    """Interpret one explicitly selected crop without storing a chat or source."""
+    doc_id = validate_document_id(doc_id)
+    with _reader_errors():
+        result = local_vision.read_region(request.app.state, doc_id, body)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/documents/{doc_id}/page-preview", response_class=Response, responses={200: {"content": {"image/png": {}}}})
+def document_page_preview(request: Request, doc_id: str, body: pdf_preview.PagePreviewRequest):
+    """Render an authenticated citation using only the library's registered PDF path."""
+    doc_id = validate_document_id(doc_id)
+    with _reader_errors():
+        preview = pdf_preview.preview(request.app.state.sqlite, doc_id, body)
+    return Response(preview.png, media_type="image/png", headers={
+        "Cache-Control": "no-store",
+        "X-Page-Count": str(preview.page_count),
+        "X-Region-Highlighted": str(preview.bounds is not None).lower(),
+        **({"X-Region-Bounds": ",".join(map(str, preview.bounds))} if preview.bounds else {}),
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 @router.get("/documents/{doc_id}/assets/{asset_id}")
@@ -112,11 +171,6 @@ async def reindex_document(request: Request, doc_id: str):
     )
     if not row:
         raise HTTPException(status_code=404, detail="Document not found.")
-    storage.execute(
-        request.app.state.sqlite,
-        "UPDATE documents SET status = 'queued', last_error = NULL WHERE id = ?",
-        (doc_id,),
-    )
     job = await request.app.state.job_manager.enqueue_ingest(
         row["path"],
         kind="reindex",
@@ -133,14 +187,7 @@ async def reindex_document(request: Request, doc_id: str):
 @router.delete("/documents/{doc_id}")
 async def delete_document(request: Request, doc_id: str):
     doc_id = validate_document_id(doc_id)
-    if not storage.fetchone(
-        request.app.state.sqlite,
-        "SELECT id FROM documents WHERE id = ? AND type = 'file'",
-        (doc_id,),
-    ):
+    if not await asyncio.to_thread(ingestion.delete_document, request.app.state, doc_id):
         raise HTTPException(status_code=404, detail="Document not found.")
-    ingestion.delete_document_vectors(request.app.state, doc_id)
-    ingestion.delete_document_rows(request.app.state, doc_id)
-    document_assets.delete_document_assets(request.app.state.settings.data_dir, doc_id)
     await request.app.state.event_bus.publish("document", {"id": doc_id, "status": "deleted"})
     return {"status": "success"}

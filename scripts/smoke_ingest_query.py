@@ -7,7 +7,7 @@ import httpx
 
 
 BASE_URL = os.getenv("CEPHALON_TEST_BASE_URL", "http://127.0.0.1:8765")
-MODEL = os.getenv("CEPHALON_TEST_MODEL", "NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf")
+MODEL = os.getenv("CEPHALON_TEST_MODEL", "Qwen3.5 4B Q5_K_M")
 
 
 def build_fixture_docs() -> tuple[str, tempfile.TemporaryDirectory[str] | None]:
@@ -40,7 +40,9 @@ def wait_for_job(client: httpx.Client, job_id: str, timeout_s: int = 120) -> dic
 
 def main():
     fixture_docs, temp_docs = build_fixture_docs()
-    with httpx.Client(timeout=30) as client:
+    with httpx.Client(timeout=30, trust_env=False, headers={
+        "Authorization": "Bearer " + os.environ["CEPHALON_API_TOKEN"],
+    }) as client:
         print(f"Ingesting {fixture_docs}...")
         ingest = client.post(f"{BASE_URL}/ingest", json={"path": fixture_docs})
         ingest.raise_for_status()
