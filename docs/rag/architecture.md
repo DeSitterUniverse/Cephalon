@@ -18,6 +18,9 @@ flowchart TD
   E -->|Quick or Balanced| G[One generation completion]
   E -->|Thorough and gap exists| R[One bounded gap retrieval round]
   E -->|Thorough and sufficient| D[Draft completion]
+  E -->|Research| S[Study map and up to four local searches]
+  S --> B[Rebuild study coverage from final evidence]
+  B --> D
   R --> D
   D --> V[Semantic plus deterministic audit]
   V -->|All entailed| O[Return verified draft]
@@ -36,6 +39,11 @@ and model configurations. The embedder uses no Transformers/PyTorch worker.
 The Jina v3.5 reranker uses an isolated NumPy/tokenizers worker and a Vulkan `llama-embedding` helper built from PR #26286 commit `491219a2bfa0a5a51acfc6a233bea911515b2134`. It applies the separate FP32 scoring projector to selected document and query hidden states, then fuses block queries and returns cosine scores in [-1, 1]. It loads no Transformers or PyTorch model. Retrieval and
 context assembly do not load a chat model; the selected chat model is required
 only for answer generation and later model-assisted verification.
+
+[Research mode](adaptive-research.md) checks the final study map against the
+actual passages the model receives. [PDF region reading](pdf-recovery.md)
+runs only on request, outside this pipeline. See the [research workspace](research-workspace.md)
+for review revision checks, citation inspection and report export.
 
 ## Typed table index
 

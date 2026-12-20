@@ -9,6 +9,10 @@ From the extracted release folder, run `cephalon-launch.cmd` on Windows or `./ce
 | Jina reranker v3.5 worker | 8091 | Cephalon |
 | Local Cephalon API | 8765 | Cephalon |
 
+## Scientific research
+
+Qwen text chat is the default. See [optional local models](docs/rag/operations.md#optional-local-models) for AstaBrief 8B and Qwen Vision. Both are separate downloads. Choose **Reindex stale** after this upgrade to recover PDF line locations and figure links. For a comparison, select 2–10 current papers and use [Research mode](docs/rag/research-workspace.md). Check all OCR measurements against the original scan.
+
 ## Install and start Qwen
 
 Qwen3.5 4B Q5_K_M is the default local chat model. It uses about 3.15 GB of disk space for weights, plus the llama.cpp runtime. From the extracted directory, use a Python 3.14 environment to run the installer. These commands download the pinned files and verify them. If you already installed the b11456 runtime for embedding, you can skip the last command.

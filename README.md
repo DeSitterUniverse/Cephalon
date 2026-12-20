@@ -25,6 +25,9 @@ I built this originally for running LLM inference on a large corpus of scientifi
 
 ## What it does
 
+- Compares up to ten selected papers in [Research mode](docs/rag/adaptive-research.md), checks for missing evidence and flags differences in study conditions.
+- Opens [PDF passages and figures](docs/rag/pdf-recovery.md) and can send a confirmed crop to a local vision model. The reading stays separate from cited evidence.
+- Collects quotes and cited answers in an editable [Markdown research report](docs/rag/research-workspace.md) and exports BibTeX for reference managers.
 - Imports common office, text, data, and PDF files into a searchable local library.
 - Preserves useful PDF provenance, including pages, layout, tables, captions, and bounding boxes when available.
 - Combines semantic and keyword search, then shows sources and retrieval diagnostics alongside answers.
@@ -37,14 +40,18 @@ I built this originally for running LLM inference on a large corpus of scientifi
 | Role | Model | Runtime |
 | --- | --- | --- |
 | Chat | [Qwen3.5 4B Q5_K_M](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/tree/e87f176479d0855a907a41277aca2f8ee7a09523) | on-demand llama.cpp Vulkan server, 8,192 tokens, reasoning disabled |
+| Optional local vision | Qwen3.5 4B with F16 projector | explicit PDF crops, one at a time |
+| Experimental local writer | [AstaBrief 8B Q4_K_M](https://huggingface.co/mradermacher/AstaBrief_8B-GGUF/tree/a40b9eb85c6e349898737726b4b9ee69688b63a3) | on-demand llama.cpp, 8,192 tokens, bracketed report citations |
 | Embedder | EmbeddingGemma 2 Text 270M Q8_0 | managed llama.cpp Vulkan server, mean pooling, L2-normalized 768-dimensional vectors |
 | Reranker | Jina Reranker v3.5 | Q8_0 GGUF through pinned llama.cpp PR #26286, Vulkan, listwise cosine scores |
 
 Dense LanceDB and SQLite FTS5 results remain independent and are fused with reciprocal-rank fusion. When the reranker is available, the full fused candidate set is reranked listwise. If the reranker is unavailable, Cephalon continues in clearly marked degraded mode. If the embedder is unavailable, local keyword search and collection reviews still work.
 
+Qwen remains the default. See [optional model setup](docs/rag/operations.md#optional-local-models) and the [scientific validation results](docs/rag/scientific-validation.md) for the comparison, limitations and reproducible checks.
+
 ## Retrieval model provenance
 
-EmbeddingGemma 2 uses the pinned text-only Q8_0 [Unsloth GGUF conversion](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) of [Google's model](https://huggingface.co/google/embeddinggemma-2). Jina v3.5 uses a pinned [official GGUF snapshot](https://huggingface.co/jinaai/jina-reranker-v3.5-GGUF). Install manifests record immutable revisions and hashes. Queries use `task: search result | query: ` and indexed passages use `title: none | text: `. No vision/audio projector is installed.
+EmbeddingGemma 2 uses the pinned text-only Q8_0 [Unsloth GGUF conversion](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) of [Google's model](https://huggingface.co/google/embeddinggemma-2). Jina v3.5 uses a pinned [official GGUF snapshot](https://huggingface.co/jinaai/jina-reranker-v3.5-GGUF). Install manifests record immutable revisions and hashes. Queries use `task: search result | query: ` and indexed passages use `title: none | text: `. The embedder runs without a vision or audio projector.
 
 Review each model repository's license before distributing its files.
 
@@ -134,7 +141,7 @@ Common configuration overrides:
 | -------------------------------------- | ----------------------------------------------- | ------------------------- |
 | `CEPHALON_DATA_DIR`                    | Database, indexes, assets, and application data | `~/cephalon-data`         |
 | `CEPHALON_MODEL_DIR`                   | Model directory                       | `<data directory>/models` |
-| `CEPHALON_CHAT_PORT` | Managed Qwen port | `8080` |
+| `CEPHALON_CHAT_PORT` | Managed chat port | `8080` |
 | `CEPHALON_LLAMA_SERVER_URL` | Opt into an external chat server on first launch | Unset |
 | `CEPHALON_LLAMA_SERVER_CONTEXT_TOKENS` | Chat model context limit override               | Detected when available   |
 | `CEPHALON_EMBEDDER_DEVICE`             | llama.cpp device selection, e.g. `Vulkan0`     | Auto-selected GPU         |
@@ -200,13 +207,14 @@ Run the native app or the smoke scripts in that same shell. When finished, stop 
 | Endpoint                          | Purpose                                                     |
 | --------------------------------- | ----------------------------------------------------------- |
 | `POST /documents/{doc_id}/page-preview` | View a verified current PDF page and highlight its cited region when possible |
+| `POST /documents/{doc_id}/read-region` | Read one confirmed PDF crop with the selected loopback vision server |
 | `GET /documents/search?q=term`    | Search the current index without models                    |
 | `GET /privacy/storage`            | Local chat, trace and memory record counts                  |
 | `POST /reviews`                   | Compare a selection of papers and save each evidence row    |
 | `GET /health`                     | Overall backend and retrieval-stack health                  |
 | `GET /models/server` | Read the selected local or external chat provider |
-| `POST /models/load` | Start Qwen or connect to the saved external endpoint |
-| `POST /models/unload` | Stop Cephalon’s Qwen process and release its memory |
+| `POST /models/load` | Start the selected local model or connect to the configured provider |
+| `POST /models/unload` | Release the managed chat process or disconnect from the selected provider |
 | `GET /models/status`              | Installed models, integrity state, and reindex requirements |
 | `GET /runtime/embedder/status`    | Embedding-server process and health                         |
 | `GET /runtime/reranker/status`    | Reranker worker and queue health                            |

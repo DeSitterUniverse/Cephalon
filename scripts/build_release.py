@@ -30,6 +30,14 @@ def include_setup_tools(package_dir: Path) -> None:
         "python/cephalon_core/__init__.py",
         "python/cephalon_core/config.py",
         "docs/rag/operations.md",
+        "docs/rag/adaptive-research.md",
+        "docs/rag/pdf-recovery.md",
+        "docs/rag/research-workspace.md",
+        "docs/rag/scientific-validation.md",
+        "docs/rag/qasper-sample.json",
+        "docs/rag/scientific-benchmark.md",
+        "docs/rag/terra-comparison.md",
+        "docs/rag/evaluation.md",
         "requirements-setup.txt",
     ):
         destination = package_dir / item

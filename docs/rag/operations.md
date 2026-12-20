@@ -41,9 +41,40 @@ Choose **Stop Qwen** to release chat memory without closing the library. Active 
 
 After installing all three models, run `python scripts/smoke_qwen.py` from a development checkout. This uses a temporary index and separate loopback ports. It checks the managed process, authentication, Balanced and Thorough answers to a Markdown table question, a missing fact, a saved citation, cancellation, private chat and restart.
 
+## Optional local models
+
+The default Qwen chat model and both optional models use the same local
+llama.cpp runtime, port and 8,192-token context. Select one profile at a time
+under **Settings → Chat model**. Cephalon never switches to a cloud provider
+when a local file or model is unavailable. Stop an active answer before
+switching. The retrieval index is independent of the chat model.
+
+```sh
+python scripts/setup_retrieval_models.py qwen-vision
+python scripts/setup_retrieval_models.py astabrief
+```
+
+- **Local Qwen → Use vision projector → Apply Qwen + Vision** adds the
+  [F16 projector](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/tree/e87f176479d0855a907a41277aca2f8ee7a09523)
+  to the text model. The setup command verifies both files. For an offline
+  install use `--from-file PATH` for Qwen and `--projector-file PATH` for
+  `mmproj-F16.gguf` (672,423,616 bytes).
+- **Local AstaBrief → Use AstaBrief** selects an experimental local
+  [scientific writer](https://huggingface.co/allenai/AstaBrief_8B). The pinned
+  [Q4_K_M conversion](https://huggingface.co/mradermacher/AstaBrief_8B-GGUF/tree/a40b9eb85c6e349898737726b4b9ee69688b63a3)
+  is `AstaBrief_8B.Q4_K_M.gguf` (5,027,784,736 bytes). Offline setup accepts
+  `--from-file PATH`. The app waits for the report before displaying it to
+  convert bracketed references into source links. Always inspect those links.
+
+Choose **Check installation** and start the model. The runtime checks the three
+files against the SHA-256 values in `python/cephalon_core/config.py` as needed.
+[Research workspace](research-workspace.md) explains confirmed local image
+reading, pinned reviews and report export. See [scientific validation](scientific-validation.md)
+before changing the default writer.
+
 ## Cloud chat
 
-Local Qwen is the default. Switching chat providers keeps the existing index. Import, embeddings, search, reranking and deterministic citation checks run on this computer. A cloud provider receives the question, relevant chat history and selected evidence, including filenames and excerpts. Thorough mode can send evidence again with a draft, claim audit and correction request. Private chat turns off local history and traces. It still uses the selected provider. Review the destination, data policy and API charges before approving.
+Local Qwen is the default. Switching chat providers keeps the existing index. Import, embeddings, search, reranking and deterministic citation checks run on this computer. A cloud provider receives the question, relevant chat history and selected evidence, including filenames and excerpts. Thorough and Research modes can send evidence again with a draft, claim audit and correction request. Private chat turns off local history and traces. It still uses the selected provider. Review the destination, data policy and API charges before approving.
 
 1. In **Settings → Chat model → Cloud API**, select **OpenAI** or **Compatible API**. For OpenAI, choose Terra or Sol, or enter a [Chat Completions model ID](https://developers.openai.com/api/docs/models). The official base is fixed to `https://api.openai.com/v1`. Cephalon needs a provider API key and does not use a Codex sign-in.
 2. For **Compatible API**, enter the base URL, such as `https://provider.example/api/v1`, and exact model ID. A bare origin defaults to `/v1`. Include the version in any custom path. Leave off `/models` and `/chat/completions`. HTTPS is required except on loopback. Keys belong in the password field only.
@@ -53,7 +84,7 @@ Local Qwen is the default. Switching chat providers keeps the existing index. Im
 
 The compatible endpoint must support bearer authentication, `GET /models` returning `data[].id` and [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) with streaming text and a final `[DONE]` event. Compatible APIs receive `max_tokens` and temperature. OpenAI requests set `store=false`, use `max_completion_tokens` and leave sampling at the model default. Providers can still apply their own retention policies. The inference client bypasses system proxies and declines redirects.
 
-**Balanced** typically makes one completion request. **Thorough** can use three, including a separate structured JSON audit and one repair. An unavailable JSON audit falls back to local checks. The answer limit applies to each draft and answer, including reasoning on providers that count it. The audit has a separate budget of up to 4,096 tokens. Some exact unit lookups and insufficient-evidence responses need no completion. An interrupted or truncated stream raises an error. Cephalon does not retry against another provider.
+**Balanced** typically makes one completion request. **Thorough** and **Research** can use three, including a separate structured JSON audit and one repair. An unavailable JSON audit falls back to local checks. The answer limit applies to each draft and answer, including reasoning on providers that count it. The audit has a separate budget of up to 4,096 tokens. Some exact unit lookups and insufficient-evidence responses need no completion. An interrupted or truncated stream raises an error. Cephalon does not retry against another provider.
 
 ## Retrieval setup
 
@@ -122,7 +153,7 @@ All controls are booleans, default `true`, have no unit, and accept only
 | `layout_evidence` | `CEPHALON_LAYOUT_EVIDENCE` | No structural graph expansion | No |
 | `evidence_ledger` | `CEPHALON_EVIDENCE_LEDGER` | Empty disabled ledger; gap round cannot start | No |
 | `coverage_selection` | `CEPHALON_COVERAGE_SELECTION` | Pre-A6 selection and compression | No |
-| `gap_retrieval` | `CEPHALON_GAP_RETRIEVAL` | Thorough stays single retrieval pass | No |
+| `gap_retrieval` | `CEPHALON_GAP_RETRIEVAL` | Thorough and Research use one retrieval pass | No |
 | `verified_answer_repair` | `CEPHALON_VERIFIED_ANSWER_REPAIR` | Skip repair completions and flag unresolved claims for review | No |
 | n/a | `CEPHALON_TYPED_TABLES` | Typed table rows are not written or routed; table text remains retrievable | Yes when re-enabled |
 | n/a | `CEPHALON_TABLE_EXECUTION` | No typed planning, deterministic execution, or named-document unit scan; hybrid text retrieval remains | No |
@@ -193,7 +224,10 @@ Put `tesseract` on PATH or set `CEPHALON_TESSERACT_BIN` to its full executable p
 Reindex stale files after enabling or disabling OCR. Pages with missing or visibly
 corrupted native text are eligible for OCR, up to 64 pages with a 20-second limit per
 page inside the overall deadline. The stored region, page hash and confidence identify
-the recovered text. Check numerical values against the original scan.
+the recovered text. On mixed pages the reader masks the native text and
+tries up to four uncovered image regions. Check numerical signs, exponents
+and units against the original scan even at high confidence.
+See [PDF recovery](pdf-recovery.md) for the coverage checks and limitations.
 
 To verify a local OCR installation from the development checkout, run
 `python scripts/smoke_ocr.py`. For a portable installation, pass
