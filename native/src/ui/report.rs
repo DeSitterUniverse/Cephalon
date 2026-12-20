@@ -1,7 +1,7 @@
 //! The editor holds one shared Markdown document, separate from chat state.
 //! Only unsaved edits go to recovery. Save as always creates a new file.
 use super::*;
-use gpui_kit::component::input::{Rope, Textarea};
+use gpui_kit::component::input::{InputEditsEvent, Rope, Textarea};
 use std::path::Path;
 
 mod files;
@@ -12,6 +12,8 @@ mod recovery_tests;
 use recovery::Store;
 
 const MAX_REPORT_BYTES: usize = 1_048_576;
+const OVERSIZED: &str = "Over 1 MiB. Copy all to keep your edits, then shorten the draft.";
+const CLEANUP_FAILED: &str = "An old draft may reopen. Retry removing its recovery copy.";
 
 enum Autosave {
     Ready,
@@ -28,7 +30,7 @@ pub(super) struct ReportState {
     revision: u64,
     // Rope snapshots share storage. Typing never serializes the whole report.
     saved: Rope,
-    draft: Option<Rope>,
+    edited: Option<Rope>,
     autosave: Autosave,
 }
 
@@ -38,14 +40,36 @@ impl ReportState {
         window: &Window,
         cx: &mut Context<NativeApp>,
     ) -> Self {
-        let edits = cx.subscribe_in(editor, window, |app, editor, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) && !app.research.private {
+        let edits = cx.subscribe_in(
+            editor,
+            window,
+            |app, editor, event: &InputEditsEvent, window, cx| {
+                if app.research.private {
+                    return;
+                }
+                // NUL would truncate a Windows clipboard copy. Reject the whole
+                // insertion before it can replace the last recoverable document.
+                if event.edits().iter().any(|(edit, after)| {
+                    after
+                        .slice(edit.start_byte..edit.new_end_byte)
+                        .chunks()
+                        .any(|chunk| chunk.contains('\0'))
+                }) {
+                    let state = &app.report_state;
+                    let previous = state.edited.as_ref().unwrap_or(&state.saved).to_string();
+                    editor.update(cx, |editor, cx| editor.set_value(previous, window, cx));
+                    app.notify(
+                        "Text containing a null character was rejected. The draft is unchanged.",
+                        yellow(),
+                        cx,
+                    );
+                    return;
+                }
                 let text = editor.read(cx).text();
-                let draft =
-                    (text.len() > 0 && text != &app.report_state.saved).then(|| text.clone());
-                app.report_state.schedule(draft, cx);
-            }
-        });
+                let edited = (text != &app.report_state.saved).then(|| text.clone());
+                app.report_state.schedule(edited, cx);
+            },
+        );
         Self {
             _edits: edits,
             quit_flush: None,
@@ -53,7 +77,7 @@ impl ReportState {
             task: None,
             revision: 0,
             saved: Rope::new(),
-            draft: None,
+            edited: None,
             autosave: Autosave::Ready,
         }
     }
@@ -63,16 +87,25 @@ impl ReportState {
         self.revision += 1;
     }
 
-    fn schedule(&mut self, draft: Option<Rope>, cx: &mut Context<NativeApp>) {
-        self.advance();
-        self.draft = draft;
-        cx.notify();
-        if self
-            .draft
-            .as_ref()
+    fn draft(&self) -> Option<&Rope> {
+        self.edited.as_ref().filter(|text| text.len() > 0)
+    }
+
+    fn oversized(&self) -> bool {
+        self.draft()
             .is_some_and(|text| text.len() > MAX_REPORT_BYTES)
-        {
-            self.autosave = Autosave::Failed("Over 1 MiB. Shorten the report to resume saving.");
+    }
+
+    fn cleanup_failed(&self) -> bool {
+        self.draft().is_none() && matches!(self.autosave, Autosave::Failed(_))
+    }
+
+    fn schedule(&mut self, edited: Option<Rope>, cx: &mut Context<NativeApp>) {
+        self.advance();
+        self.edited = edited;
+        cx.notify();
+        if self.oversized() {
+            self.autosave = Autosave::Failed(OVERSIZED);
             return;
         }
         let Ok(store) = self.store.clone() else {
@@ -81,7 +114,7 @@ impl ReportState {
         };
         self.autosave = Autosave::Pending;
         let revision = self.revision;
-        let draft = self.draft.clone();
+        let draft = self.draft().cloned();
         let delay = cx.background_executor().timer(Duration::from_millis(400));
         self.task = Some(cx.spawn(async move |this, cx| {
             if draft.is_some() {
@@ -92,10 +125,7 @@ impl ReportState {
                     .await;
             let _ = this.update(cx, |app, cx| {
                 if app.report_state.revision == revision {
-                    app.report_state.autosave = match result {
-                        Ok(()) => Autosave::Ready,
-                        Err(reason) => Autosave::Failed(reason),
-                    };
+                    let _ = app.report_state.finish_recovery(result);
                     cx.notify();
                 }
             });
@@ -106,15 +136,29 @@ impl ReportState {
     // a deleted draft or outrun the final edit when the window disappears.
     fn flush(&mut self, discard: bool) -> Result<(), &'static str> {
         self.advance();
-        let draft = if discard { None } else { self.draft.as_ref() };
-        if draft.is_some_and(|text| text.len() > MAX_REPORT_BYTES) {
-            return Err("The report exceeds 1 MiB.");
-        }
-        match &self.store {
+        let draft = if discard { None } else { self.draft() };
+        let result = match &self.store {
+            _ if draft.is_some_and(|text| text.len() > MAX_REPORT_BYTES) => Err(OVERSIZED),
             Ok(store) => store.update(self.revision, draft.map(ToString::to_string)),
-            Err(reason) if draft.is_some() => Err(reason),
+            Err(reason) if draft.is_some() => Err(*reason),
             Err(_) => Ok(()),
-        }
+        };
+        self.finish_recovery(result)
+    }
+
+    fn finish_recovery(&mut self, result: Result<(), &'static str>) -> Result<(), &'static str> {
+        let result = result.map_err(|reason| {
+            if self.draft().is_none() {
+                CLEANUP_FAILED
+            } else {
+                reason
+            }
+        });
+        self.autosave = match result {
+            Ok(()) => Autosave::Ready,
+            Err(reason) => Autosave::Failed(reason),
+        };
+        result
     }
 
     fn status(&self) -> (&'static str, gpui_kit::Rgba) {
@@ -122,8 +166,9 @@ impl ReportState {
             Autosave::Failed(reason) => (reason, red()),
             _ if let Err(reason) = self.store => (reason, yellow()),
             Autosave::Recovered => ("Unsaved · Recovered from this device", yellow()),
-            Autosave::Pending if self.draft.is_some() => ("Unsaved · Saving locally…", muted()),
-            _ if self.draft.is_some() => ("Unsaved · Restores on restart", muted()),
+            Autosave::Pending if self.draft().is_some() => ("Unsaved · Saving locally…", muted()),
+            Autosave::Pending => ("Removing recovery copy…", muted()),
+            _ if self.draft().is_some() => ("Unsaved · Restores on restart", muted()),
             _ if self.saved.len() > 0 => ("No unsaved changes", green()),
             _ => ("Drafts autosave on this device.", muted()),
         }
@@ -132,7 +177,7 @@ impl ReportState {
 
 impl NativeApp {
     pub(super) fn report_unsaved(&self) -> bool {
-        !self.research.private && self.report_state.draft.is_some()
+        !self.research.private && self.report_state.draft().is_some()
     }
 
     pub(super) fn enable_report_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -184,26 +229,52 @@ impl NativeApp {
         state.advance();
         if recovered && text.len() > 0 {
             state.saved = Rope::new();
-            state.draft = Some(text);
+            state.edited = Some(text);
             state.autosave = Autosave::Recovered;
         } else {
             state.saved = text;
-            state.draft = None;
+            state.edited = None;
             state.autosave = Autosave::Ready;
         }
         cx.notify();
     }
 
+    fn retry_report_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.report_state.cleanup_failed()
+            || (self.report_state.draft().is_none()
+                && matches!(self.report_state.autosave, Autosave::Pending))
+        {
+            let result = self.report_state.flush(false);
+            cx.notify();
+            if let Err(reason) = result {
+                self.notify(reason, red(), cx);
+                return false;
+            }
+        }
+        true
+    }
+
     fn can_close_report(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Err(reason) = self.report_state.flush(false) else {
-            return true;
-        };
-        self.report_state.autosave = Autosave::Failed(reason);
-        cx.notify();
-        if self.report_state.draft.is_none() {
-            // A cleanup failure cannot endanger an already saved file.
+        if self.report_state.flush(false).is_ok() {
             return true;
         }
+        cx.notify();
+        let (title, detail) = if self.report_state.cleanup_failed() {
+            (
+                "Close with an old recovery copy?",
+                "The old draft could reopen next time. Keep editing to retry cleanup.",
+            )
+        } else if self.report_state.oversized() {
+            (
+                "Close without saving all report edits?",
+                "The draft exceeds 1 MiB. Keep editing to copy the full text or shorten the draft.",
+            )
+        } else {
+            (
+                "Close without saving report edits?",
+                "Local recovery failed. Save a copy to keep your latest edits.",
+            )
+        };
         if window.has_active_dialog(cx) {
             return false;
         }
@@ -211,8 +282,8 @@ impl NativeApp {
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let app = app.clone();
             dialog
-                .title("Close without saving report edits?")
-                .description("Local recovery failed. Save a copy to keep your latest edits.")
+                .title(title)
+                .description(detail)
                 .confirm()
                 .ok_text("Close anyway")
                 .ok_variant(ButtonVariant::Danger)
@@ -366,8 +437,7 @@ impl NativeApp {
                         }
                         match app.report_state.flush(true) {
                             Ok(()) => app.load_report(String::new(), false, window, cx),
-                            Err(reason) => {
-                                app.report_state.autosave = Autosave::Failed(reason);
+                            Err(_) => {
                                 app.notify("Could not remove the recovery file. Draft kept.", red(), cx);
                             }
                         }
@@ -375,6 +445,20 @@ impl NativeApp {
                     true
                 })
         });
+    }
+
+    fn copy_report(&mut self, cx: &mut Context<Self>) {
+        if self.research.private {
+            return;
+        }
+        if let Some(draft) = self.report_state.draft() {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(draft.to_string()));
+            self.notify(
+                "Full draft copied. Paste it into another editor to keep it.",
+                green(),
+                cx,
+            );
+        }
     }
 
     pub(super) fn render_report(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -402,12 +486,33 @@ impl NativeApp {
                     .flex()
                     .flex_wrap()
                     .gap_1()
+                    .when(self.report_state.cleanup_failed(), |controls| {
+                        controls.child(
+                            Button::new("report-retry-cleanup")
+                                .compact()
+                                .secondary()
+                                .label("Retry cleanup")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.retry_report_cleanup(cx);
+                                })),
+                        )
+                    })
+                    .when(self.report_state.oversized(), |controls| {
+                        controls.child(
+                            Button::new("report-copy")
+                                .compact()
+                                .primary()
+                                .label("Copy all")
+                                .tooltip("Copy the entire report to the clipboard")
+                                .on_click(cx.listener(|app, _, _, cx| app.copy_report(cx))),
+                        )
+                    })
                     .child(
                         Button::new("report-save")
                             .primary()
                             .compact()
                             .label("Save as…")
-                            .disabled(empty)
+                            .disabled(empty || self.report_state.oversized())
                             .tooltip("Save a new Markdown file (Ctrl+S)")
                             .on_click(cx.listener(|app, _, _, cx| app.save_report(cx))),
                     )

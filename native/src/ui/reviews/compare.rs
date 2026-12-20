@@ -236,7 +236,9 @@ impl NativeApp {
             );
             return;
         }
-        if !self.input_text(InputTarget::Composer, cx).is_empty() || self.recover_draft.is_some() {
+        if !self.input_text(InputTarget::Composer, cx).is_empty()
+            || !self.interrupted_drafts.is_empty()
+        {
             self.notify(
                 "Finish your current draft before preparing a comparison.",
                 yellow(),

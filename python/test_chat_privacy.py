@@ -63,6 +63,44 @@ def test_archive_and_restore_keep_history_delete_removes_related_rows(client):
         assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("archived", [False, True])
+def test_title_pages_seek_across_tied_timestamps_and_a_deleted_cursor(client, archived):
+    db = client.app.state.sqlite
+    insert = "INSERT INTO conversations(id, title, created_at, updated_at, archived) VALUES (?, ?, 0, ?, ?)"
+    # Both tabs have 100 chats and the first page ends in a timestamp tie.
+    with storage.SQLITE_LOCK, db:
+        db.executemany(insert, [
+            (f"{tab}-{i:03}", f"Étude {i}", i // 70, tab)
+            for tab in (0, 1) for i in range(100)
+        ])
+    params = {"archived": archived}
+    first = client.get("/conversations", params=params).json()
+    assert first["has_more"] and len(first["conversations"]) == 50
+    cursor = first["conversations"][-1]
+    assert set(cursor) == {"id", "title", "created_at", "updated_at"}
+    # Inserts and deletions above the next page must not shift its rows.
+    with storage.SQLITE_LOCK, db:
+        db.execute("DELETE FROM conversations WHERE id = ?", (cursor["id"],))
+        db.execute(insert, ("new-1", "New", 10, archived))
+        db.execute(insert, ("new-2", "New", 11, archived))
+    second = client.get("/conversations", params={
+        **params, "before_updated_at": cursor["updated_at"], "before_id": cursor["id"],
+    }).json()
+    assert not second["has_more"]
+    chats = first["conversations"] + second["conversations"]
+    assert [row["id"] for row in chats] == [f"{int(archived)}-{i:03}" for i in reversed(range(100))]
+    assert chats[-1]["title"] == "Étude 0"
+
+
+def test_title_page_limits_and_cursors_are_validated(client):
+    for invalid in (
+        {"limit": 0}, {"limit": 201}, {"before_updated_at": 10}, {"before_id": "only"},
+        {"before_updated_at": 0, "before_id": ""}, {"before_updated_at": 2**63, "before_id": "overflow"},
+    ):
+        assert client.get("/conversations", params=invalid).status_code == 422
+    assert client.get("/conversations", params={"limit": 1}).json() == {"conversations": [], "has_more": False}
+
+
 def test_regenerate_branches_without_modifying_the_original_or_duplicating_the_user(client):
     first = query(client)
     opts = dict(conversation_id=first["conversation_id"], regenerate_message_id=first["assistant_message_id"])

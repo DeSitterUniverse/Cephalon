@@ -133,7 +133,7 @@ impl NativeApp {
             if self.input_text(InputTarget::Composer, cx).is_empty() {
                 self.set_input_text(InputTarget::Composer, draft, cx);
             } else {
-                self.recover_draft = Some(draft);
+                self.interrupted_drafts.push_front(draft);
             }
         }
         if let Some(message) = error {

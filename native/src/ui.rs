@@ -176,7 +176,7 @@ impl InputEntities {
             (InputTarget::ContextTokens, "Context tokens"),
             (InputTarget::EvalQuestion, "Evaluation question"),
             (InputTarget::EvalDocument, "Expected document id"),
-            (InputTarget::ChatFilter, "Filter chat titles…"),
+            (InputTarget::ChatFilter, "Filter loaded titles…"),
             (InputTarget::RenameChat, "Chat title"),
             (InputTarget::RenameDocument, "Document name"),
             (InputTarget::Tag, "Add a tag"),
@@ -423,7 +423,7 @@ pub struct NativeApp {
     chat_scroll: gpui_kit::ListState,
     details_scroll: ScrollHandle,
     pending_turn: Option<session::PendingTurn>,
-    recover_draft: Option<String>,
+    interrupted_drafts: std::collections::VecDeque<String>,
     inputs: InputEntities,
     report_state: report::ReportState,
     _search_subscription: Subscription,
@@ -445,8 +445,8 @@ pub struct NativeApp {
 struct Snapshot {
     health: HealthResponse,
     models: ModelsResponse,
-    documents: Vec<Document>,
-    conversations: Vec<Conversation>,
+    documents: Result<Vec<Document>, ApiError>,
+    titles: Result<crate::api::ConversationTitles, ApiError>,
     settings: Option<RagSettings>,
     server: Option<LlamaServerSettings>,
     retrieval: Option<FixedRetrievalStatus>,
@@ -545,7 +545,7 @@ impl NativeApp {
             chat_scroll: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(192.)),
             details_scroll: ScrollHandle::new(),
             pending_turn: None,
-            recover_draft: None,
+            interrupted_drafts: Default::default(),
             report_state: report::ReportState::new(&inputs.report, window, cx),
             inputs,
             _search_subscription: search_subscription,
@@ -783,6 +783,7 @@ impl NativeApp {
                 .await;
                 let _ = this.update(&mut *cx, |this, cx| {
                     if generation == this.documents_refresh_generation {
+                        this.rows.load_failed = result.is_err();
                         if let Ok((documents, selected)) = result {
                             if let Some(doc) = &selected {
                                 if this.data.document(&doc.id).is_some_and(|old| {
@@ -818,30 +819,29 @@ impl NativeApp {
             self.conversations_refresh_generation.wrapping_add(1);
         let generation = self.conversations_refresh_generation;
         let archived = self.history.archived;
+        self.history.titles_loading = true;
         let api = self.api.clone();
-        cx.spawn(
-            async move |this: gpui_kit::WeakEntity<NativeApp>, cx: &mut gpui_kit::AsyncApp| {
-                let result = smol::unblock(move || {
-                    if archived {
-                        api.archived_conversations()
-                    } else {
-                        api.conversations()
-                    }
-                })
-                .await;
-                let _ = this.update(&mut *cx, |this, cx| {
-                    if generation == this.conversations_refresh_generation {
-                        this.history.list_failed = result.is_err();
-                        match result {
-                            Ok(conversations) => this.data.conversations = conversations,
-                            Err(err) => this.notify(err.to_string(), red(), cx),
-                        }
-                    }
+        cx.spawn(async move |this, cx| {
+            let result = smol::unblock(move || api.conversation_titles(archived, None)).await;
+            let _ = this.update(cx, |app, cx| {
+                if generation == app.conversations_refresh_generation
+                    && archived == app.history.archived
+                {
+                    app.apply_title_result(result);
                     cx.notify();
-                });
-            },
-        )
+                }
+            });
+        })
         .detach();
+        cx.notify();
+    }
+
+    fn apply_title_result(&mut self, result: Result<crate::api::ConversationTitles, ApiError>) {
+        self.history.titles_loading = false;
+        self.history.list_failed = result.is_err();
+        if let Ok(page) = result {
+            self.replace_title_page(page);
+        }
     }
 
     fn refresh_retrieval_status(&mut self, cx: &mut Context<Self>) {
@@ -1030,17 +1030,23 @@ impl NativeApp {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
-        let first_conversation = snapshot.conversations.first().map(|item| item.id.clone());
+        self.apply_title_result(snapshot.titles);
+        let first_conversation = self.data.conversations.first().map(|item| item.id.clone());
         self.data.health = Some(snapshot.health);
         self.data.models = snapshot.models;
         self.model_status = model_status_from_data(&self.data.models, self.data.health.as_ref());
-        self.data.documents = snapshot.documents;
+        self.rows.load_failed = snapshot.documents.is_err();
+        if let Ok(documents) = snapshot.documents {
+            self.data.documents = documents;
+        }
         self.invalidate_document_views();
         self.refresh_jobs(cx);
-        if self.panel == Panel::History && snapshot.conversations.is_empty() {
+        if self.panel == Panel::History
+            && !self.history.list_failed
+            && self.data.conversations.is_empty()
+        {
             self.right_open = false;
         }
-        self.data.conversations = snapshot.conversations;
         self.data.settings = snapshot.settings;
         if let Some(settings) = self.data.settings.clone() {
             self.sync_rag_inputs(&settings, cx);
@@ -2711,8 +2717,8 @@ fn load_snapshot(
     selected_conversation: Option<&str>,
 ) -> Result<Snapshot, ApiError> {
     let models = api.models().unwrap_or_default();
-    let documents = api.documents().unwrap_or_default();
-    let conversations = api.conversations().unwrap_or_default();
+    let documents = api.documents();
+    let titles = api.conversation_titles(false, None);
     let settings = api.settings().ok();
     let server = api.server_settings().ok();
     let retrieval = health
@@ -2722,7 +2728,10 @@ fn load_snapshot(
     let selected = selected_conversation
         .and_then(|id| api.conversation(id).ok())
         .or_else(|| {
-            conversations
+            titles
+                .as_ref()
+                .ok()?
+                .conversations
                 .first()
                 .and_then(|item| api.conversation(&item.id).ok())
         });
@@ -2730,7 +2739,7 @@ fn load_snapshot(
         health,
         models,
         documents,
-        conversations,
+        titles,
         settings,
         server,
         retrieval,

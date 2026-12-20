@@ -60,7 +60,7 @@ impl NativeApp {
         }
         let snapshot = self.inputs.report.read(cx).text().clone();
         if snapshot.len() > MAX_REPORT_BYTES {
-            self.notify("Shorten the report to 1 MiB before saving.", yellow(), cx);
+            self.notify(OVERSIZED, yellow(), cx);
             return;
         }
         let text = snapshot.to_string();
@@ -122,15 +122,10 @@ impl NativeApp {
             );
             return;
         }
-        // Opening resets the history and cancels the queued task. Finish any
-        // pending cleanup first so a saved draft cannot return on restart.
-        if matches!(self.report_state.autosave, Autosave::Pending) {
-            if let Err(reason) = self.report_state.flush(false) {
-                self.report_state.autosave = Autosave::Failed(reason);
-                self.notify(reason, red(), cx);
-                return;
-            }
-            self.report_state.autosave = Autosave::Ready;
+        // Opening replaces the editor and resets its recovery status. Resolve
+        // any pending or failed deletion before that warning could disappear.
+        if !self.retry_report_cleanup(cx) {
+            return;
         }
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: true,

@@ -410,7 +410,7 @@ pub(super) fn loopback_request(
     }
 }
 
-fn serve_json_requests<const N: usize>(
+pub(super) fn serve_json_requests<const N: usize>(
     cx: &mut TestAppContext,
     server: &std::net::TcpListener,
     replies: [(&str, &str, &serde_json::Value); N],

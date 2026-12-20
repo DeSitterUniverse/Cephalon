@@ -1,6 +1,7 @@
 //! Saved, archived and temporary chats. Drafts are kept in memory only.
 use super::*;
-use std::collections::HashMap;
+use crate::api::ConversationTitles;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct History {
@@ -10,12 +11,15 @@ pub(super) struct History {
     pub(super) loading: bool,
     pub(super) load_failed: bool,
     pub(super) list_failed: bool,
+    pub(super) titles_loading: bool,
+    older_failed: bool,
+    title_before: Option<(i64, String)>,
 }
 
 #[derive(Default)]
 pub(super) struct Draft {
     text: String,
-    interrupted: Option<String>,
+    interrupted: std::collections::VecDeque<String>,
 }
 
 impl History {
@@ -33,11 +37,14 @@ impl NativeApp {
     ) {
         // Capture both buffers before Stop schedules an editor update. A delayed
         // restore must never put a private question into another conversation.
-        let interrupted = self
+        let mut interrupted = std::mem::take(&mut self.interrupted_drafts);
+        if let Some(pending) = self
             .pending_turn
             .as_mut()
             .and_then(session::PendingTurn::take_draft)
-            .or_else(|| self.recover_draft.take());
+        {
+            interrupted.push_front(pending);
+        }
         if self.is_typing {
             self.stop_query(cx);
         }
@@ -49,7 +56,7 @@ impl NativeApp {
                 text: self.input_text(InputTarget::Composer, cx),
                 interrupted,
             };
-            if !draft.text.is_empty() || draft.interrupted.is_some() {
+            if !draft.text.is_empty() || !draft.interrupted.is_empty() {
                 if let Some(previous) = self.selected_conversation.take() {
                     self.history.drafts.insert(previous, draft);
                 } else {
@@ -75,9 +82,9 @@ impl NativeApp {
         }
         .unwrap_or_default();
         if draft.text.is_empty() {
-            draft.text = draft.interrupted.take().unwrap_or_default();
+            draft.text = draft.interrupted.pop_front().unwrap_or_default();
         }
-        self.recover_draft = draft.interrupted;
+        self.interrupted_drafts = draft.interrupted;
         self.set_input_text(InputTarget::Composer, draft.text, cx);
         self.set_input_text(InputTarget::RenameChat, "", cx);
         self.panel = Panel::History;
@@ -89,6 +96,7 @@ impl NativeApp {
         }
         if self.history.archived {
             self.history.archived = false;
+            self.replace_title_page(ConversationTitles::default());
             self.refresh_conversations(cx);
         }
         cx.notify();
@@ -121,6 +129,93 @@ impl NativeApp {
             },
         )
         .detach();
+    }
+
+    pub(super) fn replace_title_page(&mut self, page: ConversationTitles) {
+        self.data.conversations.clear();
+        self.history.title_before = None;
+        self.history.list_failed = false;
+        self.append_title_page(page);
+    }
+
+    fn append_title_page(&mut self, mut page: ConversationTitles) {
+        // Advance from the actual response, even when some rows overlap.
+        // A repeated or reversed cursor must never start an endless loop.
+        let next = page
+            .conversations
+            .last()
+            .filter(|_| page.has_more)
+            .map(|chat| (chat.updated_at, chat.id.clone()));
+        let invalid = match (&self.history.title_before, &next) {
+            (_, None) => page.has_more,
+            (Some(previous), Some(next)) => next >= previous,
+            (None, Some(_)) => false,
+        };
+        if invalid {
+            if self.history.title_before.is_some() {
+                self.history.older_failed = true;
+            } else {
+                self.history.list_failed = true;
+            }
+            return;
+        }
+        self.history.older_failed = false;
+        let known: HashSet<_> = self
+            .data
+            .conversations
+            .iter()
+            .map(|chat| chat.id.as_str())
+            .collect();
+        let mut incoming = HashSet::new();
+        page.conversations
+            .retain(|chat| !known.contains(chat.id.as_str()) && incoming.insert(chat.id.clone()));
+        self.data.conversations.extend(page.conversations);
+        self.history.title_before = next;
+    }
+
+    fn load_older_chats(&mut self, cx: &mut Context<Self>) {
+        if self.history.titles_loading || self.history.list_failed {
+            return;
+        }
+        let Some((updated_at, id)) = self.history.title_before.clone() else {
+            return;
+        };
+        self.history.titles_loading = true;
+        self.history.older_failed = false;
+        let generation = self.conversations_refresh_generation;
+        let archived = self.history.archived;
+        let api = self.api.clone();
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let result = smol::unblock(move || {
+                    api.conversation_titles(archived, Some((updated_at, &id)))
+                })
+                .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.finish_older_chats(generation, archived, result);
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_older_chats(
+        &mut self,
+        generation: u64,
+        archived: bool,
+        result: Result<ConversationTitles, ApiError>,
+    ) {
+        if generation != self.conversations_refresh_generation || archived != self.history.archived
+        {
+            return;
+        }
+        self.history.titles_loading = false;
+        match result {
+            Ok(page) => self.append_title_page(page),
+            Err(_) => self.history.older_failed = true,
+        }
     }
 
     pub(super) fn render_history(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -160,7 +255,7 @@ impl NativeApp {
                             })
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.history.archived = !app.history.archived;
-                                app.data.conversations.clear();
+                                app.replace_title_page(ConversationTitles::default());
                                 app.set_input_text(InputTarget::ChatFilter, "", cx);
                                 app.refresh_conversations(cx);
                                 cx.notify();
@@ -170,13 +265,14 @@ impl NativeApp {
             .child(
                 Input::new(&self.inputs.get(InputTarget::ChatFilter))
                     .id("chat-filter")
-                    .aria_label("Filter chat titles"),
+                    .aria_label("Filter loaded chat titles"),
             );
         if self.history.list_failed {
             panel = panel.child(
                 Button::new("retry-chat-list")
                     .secondary()
                     .label("Chats unavailable · Retry")
+                    .disabled(self.history.titles_loading)
                     .on_click(cx.listener(|app, _, _, cx| app.refresh_conversations(cx))),
             );
         }
@@ -220,10 +316,46 @@ impl NativeApp {
                 .collect::<Vec<_>>()
         });
         let count = filtered.as_ref().map_or(chats.len(), Vec::len);
+        let heading = if archived { "Archive" } else { "Recent" };
+        let summary = if filter.is_empty() {
+            format!("{heading} · {count} loaded")
+        } else {
+            format!("{heading} · {count} of {} loaded", chats.len())
+        };
+        let mut toolbar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_1()
+            .child(div().text_size(px(13.)).text_color(muted()).child(summary));
+        if self.history.title_before.is_some() && !self.history.list_failed {
+            let (id, label) = if self.history.older_failed {
+                ("retry-older-chats", "Retry older chats")
+            } else if self.history.titles_loading {
+                ("load-older-chats", "Loading chats…")
+            } else {
+                ("load-older-chats", "Load older chats")
+            };
+            toolbar = toolbar.child(
+                Button::new(id)
+                    .compact()
+                    .secondary()
+                    .label(label)
+                    .disabled(self.history.titles_loading)
+                    .on_click(cx.listener(|app, _, _, cx| app.load_older_chats(cx))),
+            );
+        }
+        panel = panel.child(toolbar);
         if count == 0 {
+            if self.history.list_failed {
+                return panel;
+            }
             return panel.child(div().py_3().text_size(px(14.)).text_color(muted()).child(
-                if !filter.is_empty() {
-                    "No matching chat titles."
+                if self.history.titles_loading {
+                    "Loading chats…"
+                } else if !filter.is_empty() {
+                    "No matching titles in the loaded chats."
                 } else if archived {
                     "No archived chats."
                 } else {
@@ -232,33 +364,24 @@ impl NativeApp {
             ));
         }
         let view = cx.entity();
-        let heading = if archived { "Archive" } else { "Recent" };
-        panel
-            .child(
-                div()
-                    .mt_2()
-                    .text_size(px(13.))
-                    .text_color(muted())
-                    .child(format!("{heading} · {count}")),
-            )
-            .child(
-                gpui_kit::uniform_list("chat-history", count, move |range, _, cx| {
-                    view.update(cx, |app, cx| {
-                        range
-                            .filter_map(|i| {
-                                let index = filtered.as_ref().map_or(i, |indices| indices[i]);
-                                app.data
-                                    .conversations
-                                    .get(index)
-                                    .map(|chat| app.history_row(chat, cx))
-                            })
-                            .collect::<Vec<_>>()
-                    })
+        panel.child(
+            gpui_kit::uniform_list("chat-history", count, move |range, _, cx| {
+                view.update(cx, |app, cx| {
+                    range
+                        .filter_map(|i| {
+                            let index = filtered.as_ref().map_or(i, |indices| indices[i]);
+                            app.data
+                                .conversations
+                                .get(index)
+                                .map(|chat| app.history_row(chat, cx))
+                        })
+                        .collect::<Vec<_>>()
                 })
-                .flex_1()
-                .min_h_0()
-                .w_full(),
-            )
+            })
+            .flex_1()
+            .min_h_0()
+            .w_full(),
+        )
     }
 
     fn history_row(&self, chat: &Conversation, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -336,3 +459,6 @@ impl NativeApp {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

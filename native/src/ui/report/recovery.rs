@@ -80,7 +80,14 @@ impl Store {
             validate_text(text)?;
         }
         check_directory(self.path.parent().ok_or(UNAVAILABLE)?)?;
-        if read_current(&self.path)? != previous.text {
+        let current = read_current(&self.path)?;
+        if current.is_none() && text.is_none() {
+            // A user may have already removed the stale copy after a failed
+            // cleanup. Reconcile ownership without deleting another file.
+            previous.text = None;
+            return Ok(());
+        }
+        if current != previous.text {
             return Err(CONFLICT);
         }
         if previous.text == text {

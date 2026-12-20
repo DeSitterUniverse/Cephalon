@@ -53,6 +53,10 @@ fn malformed_or_externally_modified_recovery_is_preserved() {
     assert!(store.update(2, Some("next".into())).is_err());
     assert!(store.update(3, None).is_err());
     assert_eq!(fs::read(dir.draft()).unwrap(), b"external");
+    fs::remove_file(dir.draft()).unwrap();
+    store.update(4, None).unwrap();
+    store.update(5, Some("new work".into())).unwrap();
+    assert_eq!(fs::read(dir.draft()).unwrap(), b"new work");
     drop(store);
     for bad in [vec![0xff], vec![0], vec![b'A'; MAX_REPORT_BYTES + 1]] {
         fs::write(dir.draft(), &bad).unwrap();
@@ -178,4 +182,129 @@ fn unavailable_recovery_guards_close_and_keeps_the_editor(cx: &mut TestAppContex
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_s_preserves_failed_cleanup_until_open_or_close_can_retry(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = Scratch::new();
+    let copy = dir.0.join("saved.md");
+    {
+        let (store, _) = Store::open(&dir.0).unwrap();
+        store.update(1, Some("Recovered text".into())).unwrap();
+    }
+    let (handle, app) = workspace(cx, 1420., 980.);
+    cx.update_window(handle.into(), |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.restore_report(&dir.0, window, cx);
+            app.choose_panel(Panel::Report, cx);
+        });
+        window.render_frame(cx);
+        app.read(cx)
+            .inputs
+            .report
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        window.press("ctrl-s", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_new_path());
+    // Simulate a cleanup conflict independently of platform file permissions.
+    fs::write(dir.draft(), b"another writer").unwrap();
+    cx.simulate_new_path_selection(|_| Some(copy.clone()));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !app.read_with(cx, |app, _| app.report_state.cleanup_failed()) {
+        cx.run_until_parked();
+        assert!(
+            Instant::now() < deadline,
+            "Expected failed cleanup after Save as"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fs::read(&copy).unwrap(), b"Recovered text");
+    app.update(cx, |app, cx| {
+        assert!(!app.report_unsaved());
+        app.open_report(cx);
+        assert!(app.report_state.cleanup_failed());
+    });
+    assert!(!cx.did_prompt_for_paths());
+    cx.update_window(handle.into(), |_, window, cx| {
+        app.update(cx, |app, cx| assert!(!app.can_close_report(window, cx)));
+        window.render_frame(cx);
+        window.within("dialog").click("cancel", cx);
+        window.click("report-retry-cleanup", cx);
+        assert!(app.read(cx).report_state.cleanup_failed());
+    })
+    .unwrap();
+    assert_eq!(fs::read(dir.draft()).unwrap(), b"another writer");
+
+    // Only the originally owned contents may be deleted by a retry.
+    fs::write(dir.draft(), b"Recovered text").unwrap();
+    app.update(cx, |app, cx| {
+        app.open_report(cx);
+        assert!(matches!(app.report_state.autosave, Autosave::Ready));
+    });
+    assert!(cx.did_prompt_for_paths());
+    assert!(!dir.draft().exists());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        app.update(cx, |app, cx| app.append_report("Later work", window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        app.update(cx, |app, cx| assert!(app.can_close_report(window, cx)));
+    })
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.draft()).unwrap(),
+        "Recovered text\n\n---\n\nLater work"
+    );
+}
+
+#[gpui_kit::test]
+fn oversized_edits_can_be_copied_whole_and_shortening_resumes_recovery(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = Scratch::new();
+    let (handle, app) = workspace(cx, 1420., 980.);
+    let text = format!("{}end", "µ".repeat(MAX_REPORT_BYTES / 2));
+    let editor = app.read_with(cx, |app, _| app.inputs.report.clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        app.update(cx, |app, cx| app.restore_report(&dir.0, window, cx));
+        editor.update(cx, |editor, cx| {
+            editor.replace_all(text.clone(), window, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.update(cx, |app, cx| {
+        assert!(app.report_state.oversized());
+        app.save_report(cx);
+        app.copy_report(cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), text);
+    });
+    assert!(!cx.did_prompt_for_new_path());
+    assert!(!dir.draft().exists());
+    cx.update_window(handle.into(), |_, window, cx| {
+        editor.update(cx, |editor, cx| editor.replace_all("shorter", window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        editor.update(cx, |editor, cx| editor.replace_all("cut\0off", window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(editor.read(cx).value().as_ref(), "shorter");
+        app.update(cx, |app, cx| {
+            assert!(!app.report_state.oversized());
+            assert!(app.can_close_report(window, cx));
+        });
+    })
+    .unwrap();
+    assert_eq!(fs::read(dir.draft()).unwrap(), b"shorter");
 }

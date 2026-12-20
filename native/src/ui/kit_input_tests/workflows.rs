@@ -1,6 +1,18 @@
 //! Workflows crossing multiple panels and failure states.
 use super::*;
 use crate::ui::{ChatMessage, Conversation, InputTarget, Panel};
+use serde_json::json;
+use std::net::TcpListener;
+
+// Opening Settings and applying the startup snapshot perform background
+// requests. Answer them locally and let GPUI accept wakes from the I/O pool.
+fn local_service(cx: &mut TestAppContext) -> (TcpListener, crate::api::ApiClient) {
+    cx.executor().allow_parking();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api = crate::api::ApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    (listener, api)
+}
 
 #[gpui_kit::test]
 fn long_chat_history_only_mounts_visible_rows_and_filters_unicode_titles(cx: &mut TestAppContext) {
@@ -43,6 +55,7 @@ fn changing_chat_during_stream_preserves_both_buffers_without_private_leakage(
     let (_, app) = workspace(cx, 1100., 720.);
     app.update(cx, |app, cx| {
         app.selected_conversation = Some("original".into());
+        app.interrupted_drafts.push_back("oldest".into());
         app.pending_turn = Some(crate::ui::session::PendingTurn::new(
             "first".into(),
             "first ".into(),
@@ -54,7 +67,7 @@ fn changing_chat_during_stream_preserves_both_buffers_without_private_leakage(
     app.update(cx, |app, cx| {
         assert!(!app.is_typing);
         assert_eq!(app.input_text(InputTarget::Composer, cx), "");
-        assert!(app.recover_draft.is_none());
+        assert!(app.interrupted_drafts.is_empty());
         app.set_input_text(InputTarget::Composer, "temporary", cx);
     });
     app.update(cx, |app, cx| {
@@ -62,7 +75,7 @@ fn changing_chat_during_stream_preserves_both_buffers_without_private_leakage(
     });
     app.update(cx, |app, cx| {
         assert_eq!(app.input_text(InputTarget::Composer, cx), "next");
-        assert_eq!(app.recover_draft.as_deref(), Some("first "));
+        assert_eq!(app.interrupted_drafts, ["first ", "oldest"]);
         assert!(app.history.drafts.is_empty());
     });
 }
@@ -120,6 +133,7 @@ fn unavailable_references_do_not_link_to_other_answers(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn main_controls_stay_on_screen_at_layout_and_scale_boundaries(cx: &mut TestAppContext) {
+    let (listener, api) = local_service(cx);
     for (width, height, scale) in [
         (760., 540., 1.),
         (970., 540., 1.25),
@@ -128,11 +142,12 @@ fn main_controls_stay_on_screen_at_layout_and_scale_boundaries(cx: &mut TestAppC
     ] {
         let (handle, app) = workspace(cx, width, height);
         app.update(cx, |app, cx| {
+            app.api = api.clone();
             app.reading_size = 24.;
             app.research.advanced = true;
             app.history.list_failed = true;
             app.history.load_failed = true;
-            app.recover_draft = Some("earlier".into());
+            app.interrupted_drafts.push_back("earlier".into());
             cx.notify();
         });
         cx.update_window(handle.into(), |_, window, cx| {
@@ -157,5 +172,130 @@ fn main_controls_stay_on_screen_at_layout_and_scale_boundaries(cx: &mut TestAppC
             assert!(window.find("refresh-runtimes").visible());
         })
         .unwrap();
+        serve_json_requests(
+            cx,
+            &listener,
+            [
+                ("GET /models/status", "200 OK", &json!({})),
+                ("GET /reindex/progress", "200 OK", &json!({})),
+            ],
+        );
     }
+}
+
+#[gpui_kit::test]
+fn initial_list_failures_are_recoverable_on_wide_and_narrow_windows(cx: &mut TestAppContext) {
+    let (listener, api) = local_service(cx);
+    for width in [1440., 760.] {
+        let (handle, app) = workspace(cx, width, 760.);
+        app.update(cx, |app, cx| {
+            app.api = api.clone();
+            let error = crate::api::ApiError {
+                status: Some(503),
+                message: "Unavailable".into(),
+            };
+            app.apply_snapshot(
+                crate::ui::Snapshot {
+                    health: Default::default(),
+                    models: Default::default(),
+                    documents: Err(error.clone()),
+                    titles: Err(error),
+                    settings: Some(Default::default()),
+                    server: None,
+                    retrieval: None,
+                    conversation: None,
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("first-use-retry").visible());
+            assert!(window.try_find("first-use-import").is_none());
+            if width > 1000. {
+                assert!(window.find("retry-library").visible());
+                assert!(window.find("retry-chat-list").visible());
+            } else {
+                assert!(window.find("welcome-retry-chats").visible());
+            }
+        })
+        .unwrap();
+        serve_json_requests(
+            cx,
+            &listener,
+            [("GET /jobs", "200 OK", &json!({"jobs":[]}))],
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn tab_and_pan_reach_a_citation_in_the_last_table_column(cx: &mut TestAppContext) {
+    let (handle, app) = workspace(cx, 1250., 790.);
+    app.update(cx, |app, cx| {
+        app.messages = vec![ChatMessage::from(&crate::api::StoredMessage {
+            role: "assistant".into(),
+            id: "answer".into(),
+            content: "| A | B | C | D | E | F | G | H | I |\n|---|---|---|---|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | [[src:S9]] |".into(),
+            sources: vec![crate::ui::SourceChunk { doc_name:"Nine".into(), source_id:Some("S9".into()), ..Default::default() }],
+            ..Default::default()
+        })];
+        cx.notify();
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let scroll = "answer-0-0-table-scroll";
+        let citation = "answer-0-0-row-1-cell-8-0";
+        assert!(window.find(scroll).visible());
+        app.read(cx).focus_handle(cx).focus(window, cx);
+        for _ in 0..80 {
+            window.press("tab", cx);
+            if window.find(scroll).focused() == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(window.find(scroll).focused(), Some(true));
+        let start = window.find(citation).bounds().left();
+        assert!(!window.find(citation).visible());
+        window.press("right", cx);
+        assert!(window.find(citation).bounds().left() < start);
+        window.press("end", cx);
+        assert!(window.find(citation).visible());
+        window.press("home", cx);
+        assert_eq!(window.find(citation).bounds().left(), start);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_and_equations_pan_without_resizing_the_chat(cx: &mut TestAppContext) {
+    let (handle, app) = workspace(cx, 1240., 800.);
+    app.update(cx, |app, cx| {
+        let line = "x".repeat(250);
+        app.messages = vec![ChatMessage::from(&crate::api::StoredMessage {
+            role: "assistant".into(),
+            id: "wide".into(),
+            content: format!("~~~\n{line}\n~~~\n\n$${line}$$"),
+            ..Default::default()
+        })];
+        cx.notify();
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for block in [
+            "answer-0-0-horizontal-scroll",
+            "answer-0-1-0-equation-scroll",
+        ] {
+            let bounds = window.find(block).bounds();
+            let content = window.within(block).find("wide-content").bounds();
+            assert!(content.size.width > bounds.size.width, "{block}");
+            window.click(block, cx);
+            window.press("end", cx);
+            let end = window.within(block).find("wide-content").bounds();
+            assert!(end.left() < content.left(), "{block}");
+            assert!(end.right() <= bounds.right() + gpui_kit::px(1.), "{block}");
+            assert_eq!(window.find(block).bounds(), bounds);
+        }
+    })
+    .unwrap();
 }

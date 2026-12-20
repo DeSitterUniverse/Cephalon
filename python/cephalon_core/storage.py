@@ -14,6 +14,7 @@ from .services import import_warnings
 
 
 SQLITE_LOCK = threading.RLock()
+MAX_CONVERSATION_TITLES = 200
 
 VECTOR_SCHEMA = pa.schema([
     pa.field("vector", pa.list_(pa.float32(), EMBEDDING_DIMENSION)),
@@ -727,6 +728,14 @@ def run_migrations(conn: sqlite3.Connection, settings: Settings) -> None:
         """)
         mark_migration(conn, "033_pdf_page_texts")
 
+    if not migration_applied(conn, "034_conversation_title_pages"):
+        executescript(conn, """
+            CREATE INDEX IF NOT EXISTS idx_conversation_titles
+                ON conversations(archived, updated_at DESC, id DESC);
+            DROP INDEX IF EXISTS idx_conversations_updated;
+        """)
+        mark_migration(conn, "034_conversation_title_pages")
+
     execute(
         conn,
         "INSERT OR IGNORE INTO documents (id, path, display_name, content_hash, chunk_count, status, type) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1008,18 +1017,23 @@ def create_conversation(conn: sqlite3.Connection, title: str | None = None) -> d
     return {"id": conversation_id, "title": clean_title, "created_at": now, "updated_at": now}
 
 
-def list_conversations(conn: sqlite3.Connection, limit: int = 50, *, archived: bool = False) -> list[dict[str, Any]]:
-    rows = fetchall(
-        conn,
-        """
-        SELECT id, title, created_at, updated_at
-        FROM conversations
-        WHERE archived = ?
-        ORDER BY updated_at DESC
-        LIMIT ?
-        """,
-        (int(archived), limit),
-    )
+def list_conversations(
+    conn: sqlite3.Connection,
+    limit: int = 50,
+    *,
+    archived: bool = False,
+    before: tuple[int, str] | None = None,
+) -> list[dict[str, Any]]:
+    # Timestamps use whole seconds. Seek by the full sort key, even if the
+    # last chat on the previous page was deleted or moved to another list.
+    query = "SELECT id, title, created_at, updated_at FROM conversations WHERE archived = ?"
+    params = (int(archived),)
+    if before is not None:
+        query += " AND (updated_at, id) < (?, ?)"
+        params += before
+    query += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+    # The API reads one extra title to tell whether another page exists.
+    rows = fetchall(conn, query, (*params, min(max(limit, 0), MAX_CONVERSATION_TITLES + 1)))
     return [row_to_dict(row) for row in rows]
 
 

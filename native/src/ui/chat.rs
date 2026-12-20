@@ -19,6 +19,9 @@ use super::theme::{
 };
 use super::{ChatMessage, NativeApp, Panel};
 
+mod overflow;
+use overflow::WideBlock;
+
 fn is_inline_markdown_node(node: &MarkdownNode) -> bool {
     match node {
         MarkdownNode::Text(_)
@@ -65,15 +68,14 @@ pub(crate) fn code_block(id: &str, value: &str, language: &str) -> gpui_kit::Div
                 .child(language.to_string()),
         );
     }
-    block.child(
-        div()
-            .id(SharedString::from(format!("{id}-horizontal-scroll")))
-            .w_full()
-            .min_w_0()
-            .overflow_x_scroll()
+    block.child(WideBlock {
+        id: format!("{id}-horizontal-scroll"),
+        kind: "Code",
+        body: div()
+            .flex_none()
             .whitespace_nowrap()
-            .child(value.to_string()),
-    )
+            .child(value.to_owned()),
+    })
 }
 
 /// Let the text engine wrap a whole phrase, even across strong or math spans.
@@ -423,14 +425,11 @@ impl NativeApp {
                 _ => {}
             }
         }
-        div().min_w_0().w_full().child(
-            div()
-                .id(format!("{id_prefix}-table-scroll"))
-                .w_full()
-                .min_w_0()
-                .overflow_x_scroll()
-                .child(table),
-        )
+        div().min_w_0().w_full().child(WideBlock {
+            id: format!("{id_prefix}-table-scroll"),
+            kind: "Table",
+            body: table.flex_none(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)] // All arguments are local rendering context; bundling them obscures the row.
@@ -631,20 +630,22 @@ impl NativeApp {
                 .text_color(orange_light())
                 .child(value.clone())
                 .into_any_element(),
-            MarkdownNode::DisplayMath(value) => div()
-                .id(id.to_string())
-                .w_full()
-                .min_w_0()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(panel_2())
-                .overflow_x_scroll()
-                .whitespace_nowrap()
-                .text_color(orange_light())
-                .text_size(px(self.reading_size + 2.))
-                .child(value.clone())
-                .into_any_element(),
+            MarkdownNode::DisplayMath(value) => WideBlock {
+                id: format!("{id}-equation-scroll"),
+                kind: "Equation",
+                body: div()
+                    .flex_none()
+                    .min_w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(panel_2())
+                    .whitespace_nowrap()
+                    .text_color(orange_light())
+                    .text_size(px(self.reading_size + 2.))
+                    .child(value.clone()),
+            }
+            .into_any_element(),
             MarkdownNode::InlineHtml(value) | MarkdownNode::Html(value) => div()
                 .text_color(muted())
                 .font_family(".ZedMono")
@@ -1184,17 +1185,18 @@ impl NativeApp {
                     .when_some(blocker.filter(|_| !self.is_typing), |footer, reason| {
                         footer.child(div().text_size(px(12.)).text_color(yellow()).child(reason))
                     })
-                    .when(self.recover_draft.is_some(), |footer| {
+                    .when(!self.interrupted_drafts.is_empty(), |footer| {
                         footer.child(
                             Button::new("recover-draft")
-                                .label("Restore previous draft")
+                                .label(format!("Restore previous draft · {}",self.interrupted_drafts.len()))
                                 .secondary()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(previous) = this.recover_draft.take() {
+                                    if let Some(previous) = this.interrupted_drafts.pop_front() {
                                         let current =
                                             this.input_text(super::InputTarget::Composer, cx);
-                                        this.recover_draft =
-                                            (!current.is_empty()).then_some(current);
+                                        if !current.is_empty() {
+                                            this.interrupted_drafts.push_back(current);
+                                        }
                                         this.set_input_text(
                                             super::InputTarget::Composer,
                                             previous,

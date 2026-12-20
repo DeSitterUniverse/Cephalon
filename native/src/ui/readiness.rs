@@ -177,7 +177,17 @@ impl NativeApp {
     pub(super) fn render_welcome(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let capabilities = self.data.capabilities();
         let chat_only = self.research.scope == Scope::Chat;
-        let (heading, detail, next) = if chat_only && self.send_blocker().is_none() {
+        let (heading, detail, next) = if !chat_only
+            && self.rows.load_failed
+            && self.data.documents.is_empty()
+        {
+            (
+                "Library unavailable",
+                "Cephalon could not load the document list. Retry the connection to the local service.",
+                Button::new("first-use-retry").label("Reload library")
+                    .on_click(cx.listener(|app,_,_,cx| app.refresh_documents(cx))),
+            )
+        } else if chat_only && self.send_blocker().is_none() {
             (
                 "Start a conversation",
                 "Chat only skips document retrieval. Choose Library or Selected for answers grounded in your papers.",
@@ -189,8 +199,9 @@ impl NativeApp {
         } else if !chat_only && capabilities.embedding != RuntimeState::Ready {
             (
                 "Set up local retrieval",
-                "Your library and saved chats are available. Check the embedder in Settings to start asking questions about documents.",
-                Button::new("first-use-setup").label("Review setup")
+                "Check the embedding model in Settings to start asking questions about documents.",
+                Button::new("first-use-setup")
+                    .label("Review setup")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.choose_panel(Panel::Settings, cx);
                         this.settings_section = settings::Section::Library;
@@ -281,8 +292,22 @@ impl NativeApp {
                     .child(detail),
             )
             .child(next.primary())
-            .when(!chat_only && capabilities.current == 0, |card| {
-                card.child(
+            .when(
+                self.history.list_failed && !(self.right_open && self.panel == Panel::History),
+                |card| {
+                    card.child(
+                        Button::new("welcome-retry-chats")
+                            .secondary()
+                            .label("Saved chats unavailable · Retry")
+                            .disabled(self.history.titles_loading)
+                            .on_click(cx.listener(|app, _, _, cx| app.refresh_conversations(cx))),
+                    )
+                },
+            )
+            .when(
+                !chat_only && !self.rows.load_failed && capabilities.current == 0,
+                |card| {
+                    card.child(
                     div()
                         .w_full()
                         .mt_4()
@@ -325,7 +350,8 @@ impl NativeApp {
                             }),
                         ),
                 )
-            })
+                },
+            )
     }
 }
 

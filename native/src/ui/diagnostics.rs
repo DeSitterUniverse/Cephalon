@@ -51,6 +51,21 @@ impl Verdict {
     }
 }
 
+// The strongest passage can support the claim even when another cited
+// passage does not. Never transfer that verdict to the other links.
+fn citation_label(id: &str, support: &Value) -> String {
+    let status = support
+        .get(id)
+        .or_else(|| support.get(id.to_ascii_uppercase()))
+        .and_then(Value::as_str);
+    match status {
+        Some("unsupported") => format!("Read {id} · Unsupported"),
+        Some("weak") => format!("Read {id} · Weak support"),
+        Some("supported") => format!("Read {id} · Supported"),
+        _ => format!("Read {id}"),
+    }
+}
+
 impl ChatMessage {
     fn checked_claims(&self) -> Option<&[Value]> {
         let support = self.support.as_ref()?;
@@ -444,6 +459,7 @@ impl NativeApp {
                     );
                     continue;
                 }
+                let label = citation_label(id, &claim["source_support"]);
                 let marker = id.to_owned();
                 let answer_id = answer.id.clone();
                 let context =
@@ -452,7 +468,7 @@ impl NativeApp {
                     Button::new(format!("claim-{i}-{id}"))
                         .compact()
                         .secondary()
-                        .label(format!("Read {id}"))
+                        .label(label)
                         .tooltip("Open the saved excerpt and preview the matching PDF page when available")
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.inspect_evidence(marker.clone(), answer_id.clone(), context.clone(), cx)
@@ -478,6 +494,15 @@ impl NativeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn citation_verdicts_are_independent_within_a_claim() {
+        let support = json!({"S1":"supported","S2":"unsupported","S3":"weak"});
+        assert_eq!(citation_label("S1", &support), "Read S1 · Supported");
+        assert_eq!(citation_label("S2", &support), "Read S2 · Unsupported");
+        assert_eq!(citation_label("S3", &support), "Read S3 · Weak support");
+        assert_eq!(citation_label("S4", &support), "Read S4");
+    }
 
     #[test]
     fn unsupported_source_ids_cannot_inflate_verified_counts() {

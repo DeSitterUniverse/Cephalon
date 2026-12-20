@@ -6,6 +6,7 @@ use gpui_kit::uniform_list;
 
 #[derive(Default)]
 pub(super) struct LibraryRows {
+    pub(super) load_failed: bool,
     indices: Vec<usize>,
     dirty: bool,
     filter: String,
@@ -214,7 +215,9 @@ impl NativeApp {
             );
         }
         let list = if count == 0 {
-            let message = if self.data.documents.is_empty() {
+            let message = if self.rows.load_failed && self.data.documents.is_empty() {
+                "The library could not be loaded."
+            } else if self.data.documents.is_empty() {
                 "Imported papers will appear here."
             } else if self.status_filter == "notes" && !has_query {
                 "No files have extraction notes. Select All to see the library."
@@ -327,6 +330,14 @@ impl NativeApp {
                                     cx.notify();
                                 })),
                         ),
+                )
+            })
+            .when(self.rows.load_failed, |panel| {
+                panel.child(
+                    Button::new("retry-library")
+                        .label("Library unavailable · Retry")
+                        .secondary()
+                        .on_click(cx.listener(|app, _, _, cx| app.refresh_documents(cx))),
                 )
             })
             .child(list)

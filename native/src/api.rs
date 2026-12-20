@@ -368,10 +368,29 @@ impl ApiClient {
         )
     }
 
+    pub fn conversation_titles(
+        &self,
+        archived: bool,
+        before: Option<(i64, &str)>,
+    ) -> Result<ConversationTitles, ApiError> {
+        let mut path = String::from("/conversations");
+        if archived {
+            path.push_str("?archived=true");
+        }
+        if let Some((updated_at, id)) = before {
+            path.push(if archived { '&' } else { '?' });
+            path.push_str(&format!(
+                "before_updated_at={updated_at}&before_id={}",
+                path_segment(id)
+            ));
+        }
+        self.request_json(Method::GET, &path, None)
+    }
+
+    #[cfg(test)]
     pub fn conversations(&self) -> Result<Vec<Conversation>, ApiError> {
-        let response: ConversationsResponse =
-            self.request_json(Method::GET, "/conversations", None)?;
-        Ok(response.conversations)
+        self.conversation_titles(false, None)
+            .map(|page| page.conversations)
     }
 
     pub fn conversation(&self, id: &str) -> Result<Conversation, ApiError> {
@@ -1392,9 +1411,11 @@ struct DocumentsResponse {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-struct ConversationsResponse {
+pub struct ConversationTitles {
     #[serde(default)]
-    conversations: Vec<Conversation>,
+    pub conversations: Vec<Conversation>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

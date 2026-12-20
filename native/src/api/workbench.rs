@@ -107,13 +107,10 @@ impl ApiClient {
         )
     }
 
+    #[cfg(test)]
     pub fn archived_conversations(&self) -> Result<Vec<Conversation>, ApiError> {
-        self.request_json::<ConversationsResponse>(
-            Method::GET,
-            "/conversations?archived=true",
-            None,
-        )
-        .map(|response| response.conversations)
+        self.conversation_titles(true, None)
+            .map(|page| page.conversations)
     }
 
     pub fn feedback(&self, body: Value) -> Result<Value, ApiError> {

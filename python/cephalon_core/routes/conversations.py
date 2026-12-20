@@ -1,6 +1,7 @@
 import asyncio
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from .. import chat_store, storage
 from ..services import conversation_memory
@@ -10,8 +11,19 @@ router = APIRouter()
 
 
 @router.get("/conversations")
-def list_conversations(request: Request, archived: bool = False):
-    return {"conversations": storage.list_conversations(request.app.state.sqlite, archived=archived)}
+def list_conversations(
+    request: Request,
+    archived: bool = False,
+    limit: Annotated[int, Query(ge=1, le=storage.MAX_CONVERSATION_TITLES)] = 50,
+    before_updated_at: Annotated[int | None, Query(ge=0, le=2**63 - 1)] = None,
+    before_id: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+):
+    """To load older titles, pass the last returned chat's updated_at and id."""
+    if (before_updated_at is None) != (before_id is None):
+        raise HTTPException(status_code=422, detail="Provide both before_updated_at and before_id.")
+    before = (before_updated_at, before_id) if before_id is not None else None
+    rows = storage.list_conversations(request.app.state.sqlite, limit + 1, archived=archived, before=before)
+    return {"conversations": rows[:limit], "has_more": len(rows) > limit}
 
 
 @router.get("/privacy/storage")

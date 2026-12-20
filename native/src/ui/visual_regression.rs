@@ -18,6 +18,11 @@ fn capture_workbench() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             init_theme(cx);
+            // Avoid sampling the system's fading scrollbar at a random opacity.
+            gpui_kit::component::theme::Theme::set_scrollbar_mode(
+                gpui_kit::component::scroll::ScrollbarMode::Always,
+                cx,
+            );
             bind_form_keys(cx);
             cx.spawn(async move |cx| {
                 let mut last: Option<AnyWindowHandle> = None;
@@ -201,7 +206,7 @@ fn configure(scene: &str, app: &mut NativeApp, window: &mut Window, cx: &mut Con
         "dense" => {
             app.research.advanced = true;
             app.response_effort = Effort::Research;
-            app.recover_draft = Some("Earlier prompt".into());
+            app.interrupted_drafts.push_back("Earlier prompt".into());
         }
         "failure" => {
             app.history.load_failed = true;
@@ -276,7 +281,7 @@ fn seed_answer(app: &mut NativeApp) {
 | 200 nm | 15.6 W/mK | 300 K |
 
 The model uses $\kappa = \frac{1}{3} C_v v^2 \tau$. Boundary scattering shortens the effective relaxation time in thinner films. [[src:S2]]"#.into(),
-            meta:Some(json!({"support":{"claim_validation":{"claims":[{"text":"Conductivity increases with film thickness.", "entailment_status":"entailed", "source_ids":["S1"]},{"text":"Boundary scattering shortens the relaxation time.", "entailment_status":"uncertain","source_ids":["S2"]}]}}})),
+            meta:Some(json!({"support":{"claim_validation":{"claims":[{"text":"Conductivity increases with film thickness.", "entailment_status":"entailed", "source_ids":["S1","S2"],"source_support":{"S1":"supported","S2":"weak"}},{"text":"Boundary scattering shortens the relaxation time.", "entailment_status":"uncertain","source_ids":["S2"]}]}}})),
             sources:app.data.documents.iter().take(2).enumerate().map(|(i,doc)|SourceChunk {
                 doc_id:doc.id.clone(), doc_name:doc.name.clone(), source_id:Some(format!("S{}",i+1)), chunk_id:format!("excerpt-{i}"), page_number:Some(4+i as i64),
                 document_version:Some("saved".into()), provenance:json!({"index_generation":"idx"}), bounding_box:Some(vec![49.,211.,482.,253.]),
