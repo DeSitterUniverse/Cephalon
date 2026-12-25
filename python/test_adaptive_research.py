@@ -297,9 +297,7 @@ def test_study_omission_triggers_one_repair_with_all_passes_capped(monkeypatch):
 
 
 @pytest.fixture
-def library(tmp_path, monkeypatch):
-    for name in ("DATA", "MODEL", "METRICS"):
-        monkeypatch.setenv(f"CEPHALON_{name}_DIR", str(tmp_path / name))
+def library(library_dirs, monkeypatch):
     monkeypatch.setattr(routes, "_ensure_query_model_loaded", lambda *_: None)
     with TestClient(create_app(Settings())) as client:
         client.app.state.retrieval_error = None

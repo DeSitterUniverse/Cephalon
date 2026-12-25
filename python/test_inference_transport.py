@@ -20,7 +20,7 @@ def test_stop_interrupts_prefill_before_response_headers():
             release.wait(5)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         state = SimpleNamespace(llama_server_settings=LlamaServerSettings(server_url=f"http://127.0.0.1:{server.server_port}"))
         cancellation = generation.CompletionCancellation()
 

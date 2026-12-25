@@ -26,9 +26,7 @@ CLOUD = {
 
 
 @pytest.fixture
-def settings(tmp_path, monkeypatch):
-    for name in ("DATA", "MODEL", "METRICS"):
-        monkeypatch.setenv(f"CEPHALON_{name}_DIR", str(tmp_path / name))
+def settings(library_dirs, monkeypatch):
     monkeypatch.delenv("CEPHALON_LLAMA_SERVER_URL", raising=False)
     return Settings()
 
@@ -100,7 +98,7 @@ def provider():
                              b'data: [DONE]\n\n')
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:
             yield {

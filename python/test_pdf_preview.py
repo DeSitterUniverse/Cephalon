@@ -62,12 +62,11 @@ def register(db, path, *, generation=GENERATION):
 
 
 @pytest.fixture
-def reader(tmp_path, monkeypatch):
-    for key in ("DATA", "MODEL", "METRICS"):
-        monkeypatch.setenv(f"CEPHALON_{key}_DIR", str(tmp_path / key))
-    app = create_app(Settings(), api_token=TOKEN)
+def reader(library_dirs):
+    settings = Settings()
+    app = create_app(settings, api_token=TOKEN)
     # Only the sidecar's authenticated document routes need to be exercised.
-    app.state.sqlite = storage.connect_sqlite(Settings())
+    app.state.sqlite = storage.connect_sqlite(settings)
     client = TestClient(app)
     try:
         yield client
@@ -81,6 +80,16 @@ def citation(reader, tmp_path):
     path = tmp_path / "paper.PDF"
     make_pdf(path)
     return path, register(reader.app.state.sqlite, path)
+
+
+@pytest.fixture
+def inline_renderer(monkeypatch):
+    # Exercise the same PDFium renderer for geometry and race cases. Full
+    # preview, crop, malformed input and timeout tests keep the process boundary.
+    def render(request, *, timeout, max_bytes):
+        return pdf_preview.render_worker(request["path"], request["page_preview"], crop_only=request["crop_only"])
+
+    monkeypatch.setattr(parser_worker, "run", render)
 
 
 def test_authentic_highlight_is_translucent_and_uses_page_coordinates(reader, citation, tmp_path):
@@ -116,7 +125,7 @@ def test_authentic_highlight_is_translucent_and_uses_page_coordinates(reader, ci
     assert set(tmp_path.rglob("*")) == files_before
 
 
-def test_large_page_is_scaled_with_matching_box_in_legacy_generation(reader, tmp_path):
+def test_large_page_is_scaled_with_matching_box_in_legacy_generation(reader, tmp_path, inline_renderer):
     path = tmp_path / "large.pdf"
     make_pdf(path, width=1200, height=2000)
     body = register(reader.app.state.sqlite, path, generation=None)
@@ -131,7 +140,7 @@ def test_large_page_is_scaled_with_matching_box_in_legacy_generation(reader, tmp
 
 
 @pytest.mark.parametrize("options", [{"rotation": 90}, {"cropped": True}])
-def test_ambiguous_page_frame_returns_unmarked_page(reader, tmp_path, options):
+def test_ambiguous_page_frame_returns_unmarked_page(reader, tmp_path, options, inline_renderer):
     path = tmp_path / "rotated.pdf"
     make_pdf(path, **options)
     body = register(reader.app.state.sqlite, path)
@@ -167,7 +176,7 @@ def test_same_size_same_timestamp_edit_and_missing_pdf_are_conflicts(reader, cit
 
 
 @pytest.mark.parametrize("change", ["edit", "reindex", "delete"])
-def test_conflict_after_child_returns_never_leaks_old_preview(reader, citation, monkeypatch, change):
+def test_conflict_after_render_never_leaks_old_preview(reader, citation, inline_renderer, monkeypatch, change):
     path, body = citation
     render = parser_worker.run
 
@@ -197,7 +206,7 @@ def test_snapshot_count_must_cover_the_requested_page(reader, citation, monkeypa
     assert result.status_code == 422 and "x-page-count" not in result.headers
 
 
-def test_bad_coordinates_missing_generation_and_caller_paths_are_refused(reader, citation):
+def test_bad_coordinates_missing_generation_and_caller_paths_are_refused(reader, citation, inline_renderer):
     path, body = citation
     for invalid in (
         {"page_number": True}, {"page_number": 0}, {"page_number": 3}, {"page_number": pdf_parser.MAX_PAGES + 1},
@@ -335,7 +344,7 @@ def test_local_vision_requires_auth_opt_in_and_matching_configuration(reader, ci
     ({}, [0, 0, 240, 300]),
     ({}, [10, 10, 248, 42]),
 ])
-def test_local_vision_never_substitutes_the_full_page(reader, tmp_path, changes, box, vision):
+def test_local_vision_never_substitutes_the_full_page(reader, tmp_path, changes, box, vision, inline_renderer):
     path = tmp_path / "scope.pdf"
     make_pdf(path, **changes)
     body = _confirmed(register(reader.app.state.sqlite, path), vision)
@@ -343,7 +352,7 @@ def test_local_vision_never_substitutes_the_full_page(reader, tmp_path, changes,
     assert result.status_code == 422 and not vision.requests
 
 
-def test_local_vision_rechecks_current_source_after_inference(reader, citation, vision, monkeypatch):
+def test_local_vision_rechecks_current_source_after_inference(reader, citation, vision, monkeypatch, inline_renderer):
     path, body = citation
 
     def replace_file(*_args):
@@ -370,7 +379,7 @@ def test_local_vision_rejects_redirects_overflow_invalid_data_and_fabricated_cit
             local_vision._completion(vision.server_port, "vision-test", b"crop", "")
 
 
-def test_managed_visual_read_requires_live_process_and_idle_model_lane(reader, citation, vision, monkeypatch):
+def test_managed_visual_read_requires_live_process_and_idle_model_lane(reader, citation, vision, inline_renderer):
     from types import SimpleNamespace
     from cephalon_core.runtime import ModelRuntime
     from cephalon_core.services import managed_chat

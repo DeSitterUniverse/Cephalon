@@ -13,9 +13,7 @@ from cephalon_core.services import generation, metrics, retrieval
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
-    for name in ("DATA", "MODEL", "METRICS"):
-        monkeypatch.setenv(f"CEPHALON_{name}_DIR", str(tmp_path / name))
+def client(library_dirs, monkeypatch):
     monkeypatch.setattr(routes, "_ensure_query_model_loaded", lambda *_: None)
     monkeypatch.setattr(generation, "stream_response_events", lambda *_args, **_kwargs: iter([("token", "A local result.")]))
     with TestClient(create_app(Settings())) as client:

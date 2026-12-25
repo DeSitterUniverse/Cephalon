@@ -999,11 +999,11 @@ def test_xlsx_formula_uses_cached_value_without_recalculation(tmp_path):
     assert "formula_cached_value_unavailable" not in formula_cell.parse_warnings
 
 
-def test_corrupt_xlsx_fails_without_creating_partial_table(tmp_path):
+def test_xlsx_worker_rejects_corrupt_archive_before_workbook_expansion(tmp_path):
     path = tmp_path / "corrupt.xlsx"
     path.write_bytes(b"not an office archive")
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError, match="Invalid or damaged Office archive"):
         documents.extract_document(str(path))
 
 
@@ -1526,7 +1526,7 @@ def test_cancel_interrupts_a_stalled_urllib_response():
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     server_thread.start()
     cancellation = generation.CompletionCancellation()
 

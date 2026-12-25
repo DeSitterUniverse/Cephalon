@@ -36,9 +36,7 @@ def test_stopping_before_generation_cancels_inflight_retrieval():
 
 
 @pytest.fixture
-def library(tmp_path, monkeypatch):
-    monkeypatch.setenv("CEPHALON_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("CEPHALON_MODEL_DIR", str(tmp_path / "models"))
+def library(library_dirs):
     with TestClient(create_app(Settings())) as client:
         db = client.app.state.sqlite
         db.execute("""

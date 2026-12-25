@@ -26,23 +26,19 @@ def offline(monkeypatch):
     monkeypatch.delenv("CEPHALON_TESSERACT_BIN", raising=False)
 
 
-def test_parser_process_preserves_binary_assets_and_typed_table_identity():
-    native = pdf_parser.parse_pdf(RICH)
-    extracted = documents.extract_document(RICH)
-    assert native.text == extracted.text and native.page_count == extracted.page_count
-    assert native.assets == extracted.assets
-    assert extracted.tables == native.tables
-    assert next(block.structured_table for block in extracted.blocks if block.structured_table) is extracted.tables[0]
-
-
-def test_parser_deadline_and_cancellation_do_not_poison_the_next_request(monkeypatch):
+def test_parser_preserves_assets_and_typed_tables_after_timeout_and_cancellation(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(parser_worker, "TIMEOUT_SECONDS", 0.001)
         with pytest.raises(ValueError, match="parsing exceeded"):
             documents.extract_document(RICH)
     with pytest.raises(ValueError, match="cancelled"):
         documents.extract_document(RICH, cancelled=lambda: True)
-    assert documents.extract_document(RICH).page_count == 2
+    native = pdf_parser.parse_pdf(RICH)
+    extracted = documents.extract_document(RICH)
+    assert native.text == extracted.text and native.page_count == extracted.page_count == 2
+    assert native.assets == extracted.assets
+    assert extracted.tables == native.tables
+    assert next(block.structured_table for block in extracted.blocks if block.structured_table) is extracted.tables[0]
 
 
 @pytest.mark.parametrize(("entry", "data", "error"), [
@@ -52,12 +48,12 @@ def test_parser_deadline_and_cancellation_do_not_poison_the_next_request(monkeyp
     ("xl/worksheets/sheet1.xml", b'<sheet><mergeCell ref="A1:XFD1048576"/></sheet>', "cell limit"),
     ("xl/worksheets/sheet1.xml", b'<!DOCTYPE sheet><sheet/>', "declarations"),
 ])
-def test_office_archive_bounds_apply_before_workbook_expansion(tmp_path, entry, data, error):
+def test_office_archive_limits(tmp_path, entry, data, error):
     path = tmp_path / "fixture.xlsx"
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(entry, data)
     with pytest.raises(ValueError, match=error):
-        documents.extract_document(str(path))
+        parser_limits.check_archive(str(path))
 
 
 def test_bounds_cover_input_archive_counts_uncompressed_size_and_pdf_geometry(tmp_path, monkeypatch):

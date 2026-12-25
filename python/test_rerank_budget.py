@@ -58,9 +58,7 @@ def test_limit_never_reduces_context_quota_or_skips_literal_checks_for_long_prom
 
 
 @pytest.fixture
-def library(tmp_path, monkeypatch):
-    monkeypatch.setenv("CEPHALON_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("CEPHALON_METRICS_DIR", str(tmp_path / "metrics"))
+def library(tmp_path, library_dirs, monkeypatch):
     config = Settings()
     state = SimpleNamespace(
         sqlite=storage.connect_sqlite(config), lance=storage.connect_lance(config), settings=config,

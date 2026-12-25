@@ -20,9 +20,7 @@ from cephalon_core.services import embedding_runtime, jobs
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
-    for key in ("DATA", "MODEL", "METRICS"):
-        monkeypatch.setenv(f"CEPHALON_{key}_DIR", str(tmp_path / key))
+def client(library_dirs, monkeypatch):
     monkeypatch.delenv("CEPHALON_OCR", raising=False)
     monkeypatch.delenv("CEPHALON_TESSERACT_BIN", raising=False)
     monkeypatch.setattr(embedding_runtime, "embed", lambda state, role, texts: [

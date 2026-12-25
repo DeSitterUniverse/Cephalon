@@ -223,15 +223,17 @@ All endpoints are local by default and are served from `http://127.0.0.1:8765`.
 
 ## Validation
 
-Run these checks before packaging or submitting substantial changes. See [local UI checks](docs/native-frontend.md#local-ui-checks) for the Windows screenshot comparison.
+Run the checks for the part you changed. For Python tests alone, install `requirements-test.txt` in a Python 3.14 environment. The full development setup already includes these packages.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest python -q
+.\.venv\Scripts\python.exe -m pytest -q
 cargo fmt --all --check
-cargo check --locked
-cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+To focus on one area, pass a file to pytest (for example, `python/test_pdf_preview.py`) or a name filter to Cargo (`cargo test --locked backend::`). Before packaging, also run `cargo clippy --locked --all-targets -- -D warnings`. See [local UI checks](docs/native-frontend.md#local-ui-checks) for Windows screenshot comparison.
+
+[Python CI](.github/workflows/python-ci.yml) runs the full suite on Linux for relevant pull requests and adds Windows on pushes to `master`. [Native CI](.github/workflows/ci.yml) runs the Rust tests on both platforms for native changes. Changes to `python/main.py` trigger both because the desktop checks the backend entry point. README and screenshot changes alone skip both workflows. Either workflow can also be run manually on both platforms.
 
 ## License
 

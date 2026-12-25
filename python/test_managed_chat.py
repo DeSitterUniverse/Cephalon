@@ -12,9 +12,7 @@ from cephalon_core.services import managed_chat, models
 
 
 @pytest.fixture
-def settings(tmp_path, monkeypatch):
-    for name in ("DATA", "MODEL", "METRICS"):
-        monkeypatch.setenv(f"CEPHALON_{name}_DIR", str(tmp_path / name))
+def settings(library_dirs, monkeypatch):
     monkeypatch.delenv("CEPHALON_LLAMA_SERVER_URL", raising=False)
     monkeypatch.delenv("CEPHALON_LLAMA_SERVER_MODEL", raising=False)
     monkeypatch.setenv("CEPHALON_CHAT_PORT", "28666")

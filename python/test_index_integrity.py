@@ -31,9 +31,7 @@ DISTANT = [0.0, 1.0] + [0.0] * (EMBEDDING_DIMENSION - 2)
 
 
 @pytest.fixture
-def library(tmp_path, monkeypatch):
-    monkeypatch.setenv("CEPHALON_DATA_DIR", str(tmp_path / "index"))
-    monkeypatch.setenv("CEPHALON_METRICS_DIR", str(tmp_path / "metrics"))
+def library(library_dirs, monkeypatch):
     settings = Settings()
     state = SimpleNamespace(
         sqlite=storage.connect_sqlite(settings), lance=storage.connect_lance(settings),
